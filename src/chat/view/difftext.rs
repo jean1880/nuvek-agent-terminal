@@ -111,7 +111,7 @@ impl DiffText {
         &self.root
     }
 
-    /// Shows `text`, with `notes` under it (empty: no note line).
+    /// Shows `text` with `notes` under it.
     pub fn set(&self, text: &str, notes: &[String]) {
         *self.comments.text.borrow_mut() = Rc::from(text);
         self.buffer.set_text(text);
@@ -121,8 +121,7 @@ impl DiffText {
         self.sync_comment();
     }
 
-    /// Lets the diff take review comments, each handed to `handler`: shows "Comment", gives the
-    /// view a caret (lines can be chosen by keyboard, Shift+arrows) and binds Ctrl+Alt+M. Once.
+    /// Lets the diff take review comments.
     pub fn allow_comments(&self, handler: CommentHandler) {
         if self.comments.handler.replace(Some(handler)).is_some() {
             return;
@@ -174,8 +173,7 @@ impl DiffText {
         self.sync_comment();
     }
 
-    /// Whether the diff on show takes comments: `None` when it does, else why not (said as the
-    /// button's tooltip, the button off).
+    /// Sets whether the diff on show takes comments.
     pub fn set_commentable(&self, why_not: Option<&str>) {
         *self.comments.why_not.borrow_mut() = why_not.map(str::to_owned);
         self.sync_comment();
@@ -185,13 +183,13 @@ impl DiffText {
         sync_button(&self.comments, &self.view, &self.comment);
     }
 
-    /// Starts a comment on the selection, as "Comment" does; the popover it opened (tests).
+    /// Starts a comment on the selection and returns its popover.
     #[cfg(test)]
     pub fn comment_on(&self) -> Option<gtk4::Popover> {
         comment_on(&self.comments, &self.view, &self.root)
     }
 
-    /// The Comment button: shown, on, and its tooltip (tests).
+    /// Returns the Comment button's state and tooltip.
     #[cfg(test)]
     pub fn comment_button(&self) -> (bool, bool, Option<String>) {
         (
@@ -201,7 +199,7 @@ impl DiffText {
         )
     }
 
-    /// Selects rows `first..=last` (tests).
+    /// Selects rows `first..=last`.
     #[cfg(test)]
     pub fn select_rows(&self, first: i32, last: i32) {
         if let (Some(from), Some(mut to)) = (
@@ -213,28 +211,27 @@ impl DiffText {
         }
     }
 
-    /// What is shown (tests).
+    /// Returns the shown text.
     #[cfg(test)]
     pub fn text(&self) -> String {
         let (start, end) = self.buffer.bounds();
         self.buffer.text(&start, &end, false).to_string()
     }
 
-    /// The notes line (tests).
+    /// Returns the notes line.
     #[cfg(test)]
     pub fn notes(&self) -> String {
         self.notes.text().to_string()
     }
 
-    /// Whether the buffer is highlighted as a diff (tests).
+    /// Returns the buffer's highlight language, if any.
     #[cfg(test)]
     pub fn language(&self) -> Option<String> {
         self.buffer.language().map(|l| l.id().to_string())
     }
 }
 
-/// Turns "Comment" on only while the diff takes comments, its view is on screen (a popover
-/// needs a mapped parent) and has a selection; its tooltip says why not otherwise.
+/// Updates the Comment button's state and tooltip.
 fn sync_button(comments: &Comments, view: &sourceview5::View, button: &gtk4::Button) {
     if comments.handler.borrow().is_none() {
         return;
@@ -249,9 +246,7 @@ fn sync_button(comments: &Comments, view: &sourceview5::View, button: &gtk4::But
     }));
 }
 
-/// Starts a comment on the selected rows (or the caret's): the reason when they take none, else
-/// the note editor at the selection, whose note goes to the handler. Nothing while the diff
-/// takes no comments or is off screen.
+/// Starts a comment on the selected rows.
 fn comment_on(
     comments: &Comments,
     view: &sourceview5::View,

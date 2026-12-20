@@ -20,8 +20,7 @@ const MAX_THREAD_ID: usize = 64;
 
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 
-/// The baseline ref of fork thread `thread`; `None` for an id that could not safely name a ref
-/// (anything but ASCII letters, digits and inner `-`).
+/// Returns the baseline ref name of a fork thread.
 pub fn fork_ref(thread: &str) -> Option<String> {
     let fits = !thread.is_empty()
         && thread.len() <= MAX_THREAD_ID
@@ -32,14 +31,14 @@ pub fn fork_ref(thread: &str) -> Option<String> {
     fits.then(|| format!("{FORK_REF_ROOT}/{thread}"))
 }
 
-/// Whether `refname` is a fork baseline (spared by checkpoint pruning).
+/// Returns whether `refname` is a fork baseline.
 pub fn is_fork_ref(refname: &str) -> bool {
     refname
         .strip_prefix(FORK_REF_ROOT)
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// A baseline taken at a fork ([`take_fork_baseline`]).
+/// A baseline taken at a fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkBaseline {
     pub toplevel: PathBuf,
@@ -82,9 +81,7 @@ fn snapshot_tag(what: &str) -> String {
     )
 }
 
-/// Snapshots the working tree `dir` is in and records it as a commit, naming no ref yet
-/// ([`keep_fork_baseline`] does, once the fork's thread exists). Leaves the user's index, HEAD,
-/// working tree and stash exactly as they were.
+/// Snapshots the working tree and records it as a commit.
 pub fn take_fork_baseline(dir: &Path) -> Result<BaselineOutcome, String> {
     let Some(repo) = discover(dir)? else {
         return Ok(BaselineOutcome::NotRepo);
@@ -109,8 +106,7 @@ pub fn take_fork_baseline(dir: &Path) -> Result<BaselineOutcome, String> {
     }))
 }
 
-/// Points fork `thread`'s baseline ref at `commit` in the repository `dir` is in. Refuses if
-/// the ref already exists (an empty old value): nothing is overwritten.
+/// Points a fork thread's baseline ref at a commit.
 pub fn keep_fork_baseline(dir: &Path, thread: &str, commit: &str) -> Result<(), String> {
     let refname = fork_ref(thread).ok_or("This thread's id cannot name a git ref")?;
     if !is_object_id(commit) {
@@ -120,7 +116,7 @@ pub fn keep_fork_baseline(dir: &Path, thread: &str, commit: &str) -> Result<(), 
     create_ref(&repo, &refname, commit)
 }
 
-/// What `refname` points at, if it exists.
+/// Returns what `refname` points at, if it exists.
 fn resolve(repo: &RepoInfo, refname: &str) -> Result<Option<String>, String> {
     let out = git_output(
         &repo.toplevel,
@@ -137,9 +133,7 @@ fn resolve(repo: &RepoInfo, refname: &str) -> Result<Option<String>, String> {
     Ok((out.status.success() && !id.is_empty()).then_some(id))
 }
 
-/// Deletes fork `thread`'s baseline ref in the repository `dir` is in, only while it still
-/// points at `commit` (the one the fork recorded): a ref someone else moved is left alone.
-/// `Ok(false)` when there was nothing of the fork's to delete.
+/// Deletes a fork thread's baseline ref while it still points at the commit.
 pub fn drop_fork_baseline(dir: &Path, thread: &str, commit: &str) -> Result<bool, String> {
     let Some(refname) = fork_ref(thread) else {
         return Ok(false);
@@ -169,10 +163,7 @@ pub fn drop_fork_baseline(dir: &Path, thread: &str, commit: &str) -> Result<bool
     Ok(true)
 }
 
-/// The paths of snapshot `tree` that a fork's worktree takes from HEAD instead: names that look
-/// like secrets ([`is_secret_path`]: a tracked `.env` is captured by the snapshot's `add -u`), and
-/// what the source's own index marks assume-unchanged or skip-worktree (its content is the user's
-/// to keep out of git's sight). `source` is the source's toplevel, `worktree` the fork's.
+/// Returns the snapshot paths a fork's worktree takes from HEAD instead.
 fn head_only_paths(source: &Path, worktree: &Path, tree: &str) -> Result<Vec<OsString>, String> {
     let mut paths: BTreeSet<Vec<u8>> = BTreeSet::new();
     let listed = git_raw(
@@ -209,8 +200,7 @@ fn head_only_paths(source: &Path, worktree: &Path, tree: &str) -> Result<Vec<OsS
         .collect())
 }
 
-/// One entry of `ls-tree -z` (`<mode> <type> <oid>\t<path>`) as its path's bytes, whole, and the
-/// mode and object id of a file, a link or a submodule (gitlink); `None` for anything else.
+/// Parses one `ls-tree -z` entry into its path, mode and object id.
 fn tree_entry(entry: &[u8]) -> Option<(&[u8], String, String)> {
     let tab = entry.iter().position(|b| *b == b'\t')?;
     let (meta, name) = (&entry[..tab], &entry[tab + 1..]);
@@ -223,10 +213,7 @@ fn tree_entry(entry: &[u8]) -> Option<(&[u8], String, String)> {
     }
 }
 
-/// `tree` with each of `paths` set to what tree-ish `from` has there (removed where it has none,
-/// or has a folder), made in a private index of `repo`'s git directory, so nothing of the
-/// user's is touched. Bounded whatever the number of paths: one `ls-tree` per chunk of paths
-/// (the snapshot's chunking), one `update-index --index-info` fed on stdin, one `write-tree`.
+/// Returns `tree` with each of `paths` set to what `from` has there.
 fn with_entries_from(
     repo: &RepoInfo,
     tree: &str,
@@ -293,9 +280,7 @@ fn with_entries_from(
     Ok(String::from_utf8_lossy(&written).trim().to_owned())
 }
 
-/// Whether `fork` (discovered from `worktree`) is a working tree of its own at exactly that
-/// folder, with a git directory that is not `source`'s: what the commands that rewrite a working
-/// tree and its index check first, so they never reach the user's checkout.
+/// Returns whether `fork` is a working tree of its own at the given folder.
 fn is_separate_worktree(fork: &RepoInfo, worktree: &Path, source: &RepoInfo) -> bool {
     let canonical = |p: &Path| p.canonicalize().ok();
     canonical(&fork.toplevel).is_some()
@@ -312,15 +297,7 @@ pub struct LaidIn {
     pub from_head: Vec<String>,
 }
 
-/// Lays snapshot `tree` (a fork's baseline of `source`) into `worktree`, a fresh worktree whose
-/// branch is at the source's HEAD, as uncommitted changes only: its working tree becomes the
-/// snapshot (modified, deleted and new files), while its index and branch stay at HEAD, so
-/// nothing the app made ever lands on a branch. The paths [`head_only_paths`] names keep HEAD's
-/// content (or are left out when HEAD has none), so a secret-looking or hidden-from-git file is
-/// never copied. The tree laid in is recorded as the fork's baseline ([`LaidIn::commit`]), so
-/// the fork's changes are compared against exactly what it started with and the baseline ref
-/// keeps no such file either. Touches only the new worktree. Its error says how far it got.
-/// Blocking.
+/// Lays a fork's baseline snapshot into a fresh worktree as uncommitted changes.
 pub fn lay_in_fork_worktree(source: &Path, worktree: &Path, tree: &str) -> Result<LaidIn, String> {
     let not_copied = |e: String| format!("the thread's uncommitted work could not be copied: {e}");
     if !is_object_id(tree) {
@@ -370,7 +347,7 @@ pub fn lay_in_fork_worktree(source: &Path, worktree: &Path, tree: &str) -> Resul
     })
 }
 
-/// One side of a fork comparison ([`fork_changes`]).
+/// One side of a fork comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkChanges {
     NotRepo,
@@ -378,11 +355,7 @@ pub enum ForkChanges {
     Ready { toplevel: PathBuf, diff: TabDiff },
 }
 
-/// What changed in the working tree `dir` is in since `base_tree` (a fork's baseline): a fresh
-/// snapshot (as [`take_fork_baseline`] takes one, touching nothing of the user's) diffed tree to
-/// tree against it. The paths in `not_compared` (those a fork in its own worktree took from
-/// HEAD: [`LaidIn::from_head`]) are left out of the diff: the baseline holds HEAD's content
-/// there, not what the folder had, so a difference there says nothing about the fork.
+/// Returns what changed in a working tree since a fork's baseline.
 pub fn fork_changes(
     dir: &Path,
     base_tree: Option<&str>,

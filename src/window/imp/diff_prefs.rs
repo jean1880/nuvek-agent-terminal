@@ -9,8 +9,7 @@ use crate::diff_tool::DiffTools;
 const NONE_INDEX: u32 = 0;
 const CUSTOM_INDEX: u32 = PRESETS.len() as u32 + 1;
 
-/// An argv as one editable line: a word is quoted only when it has to be (whitespace, quotes or
-/// a backslash), so `{old}` and `--diff` read as they are.
+/// Formats an argv as one editable line.
 pub(super) fn format_argv(argv: &[String]) -> String {
     argv.iter()
         .map(|a| {
@@ -28,7 +27,7 @@ pub(super) fn format_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// The argv a line holds, split as a shell would (quotes and backslashes, nothing is expanded).
+/// Parses a line into an argv, split as a shell would.
 pub(super) fn parse_argv(text: &str) -> Result<Vec<String>, String> {
     if text.trim().is_empty() {
         return Ok(Vec::new());
@@ -42,14 +41,12 @@ pub(super) fn parse_argv(text: &str) -> Result<Vec<String>, String> {
         .map_err(|e| e.message().to_owned())
 }
 
-/// The Command field's title while its text is wrong. Row titles are Pango markup, and `why`
-/// can quote what was typed (`&`, `<`, an unbalanced quote), so it is escaped.
+/// Returns the Command field's title for wrong text.
 fn command_error_title(why: &str) -> String {
     format!("Command — {}", gtk4::glib::markup_escape_text(why))
 }
 
-/// The tool a field's text describes: a preset when the argv is exactly one, else a custom tool
-/// named after its program. `Err` is the reason to show; `Ok(None)` is an empty field.
+/// Returns the tool a field's text describes.
 pub(super) fn tool_from_text(text: &str) -> Result<Option<DiffTool>, String> {
     let argv = parse_argv(text)?;
     if argv.is_empty() {
@@ -123,7 +120,6 @@ impl AgentTerminalWindow {
                     .unwrap_or_default(),
             )
             .build();
-        // How the chat shows an edit's diff, apart from the external tool the group below is about.
         let display = adw::PreferencesGroup::builder().title("Diffs").build();
         let expand_row = self.config_switch(
             "Expand Diffs",
@@ -138,8 +134,6 @@ impl AgentTerminalWindow {
         group.add(&command_row);
         page.add(&group);
 
-        // Set by code that moves one control because the other changed, so the move is not
-        // taken for the user's own edit.
         let syncing = Rc::new(Cell::new(false));
 
         preset_row.connect_selected_notify(glib::clone!(
@@ -164,7 +158,6 @@ impl AgentTerminalWindow {
                         imp.set_diff_tool(None);
                     }
                     CUSTOM_INDEX => {
-                        // Keep what is typed; a custom tool is whatever the field holds.
                         command_row.grab_focus();
                     }
                     n => {
@@ -183,9 +176,6 @@ impl AgentTerminalWindow {
             }
         ));
 
-        // The field says at once whether it is valid, but saves only when committed (Enter, its
-        // apply button, or focus leaving it), from what it then holds: never a half-typed
-        // command, and never the empty field a replacement (select all, paste) passes through.
         command_row.connect_changed(glib::clone!(
             #[strong]
             syncing,
@@ -196,8 +186,6 @@ impl AgentTerminalWindow {
                 let widget = entry.upcast_ref::<gtk4::Widget>();
                 match tool_from_text(&entry.text()) {
                     Err(why) => {
-                        // Inline, and not saved: the field says what is wrong, to assistive
-                        // technology too.
                         let title = command_error_title(&why);
                         entry.add_css_class("error");
                         entry.set_title(&title);
@@ -227,11 +215,9 @@ impl AgentTerminalWindow {
             #[strong]
             syncing,
             move || {
-                // Still invalid when committed: nothing is saved.
                 let Ok(tool) = tool_from_text(&command_row.text()) else {
                     return;
                 };
-                // A typed argv that is a preset's selects it; otherwise it is Custom.
                 let want = if tool.is_none() {
                     NONE_INDEX
                 } else {
@@ -255,7 +241,6 @@ impl AgentTerminalWindow {
         focus.connect_leave(move |_| commit());
         command_row.add_controller(focus);
 
-        // Mark presets whose program is not installed, once the (off-thread) probe answers.
         glib::MainContext::default().spawn_local(glib::clone!(
             #[weak]
             model,
@@ -287,7 +272,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Applies a validated tool (or none): the config, its save, and every card and panel row.
+    /// Applies a validated diff tool, or none.
     pub(super) fn set_diff_tool(&self, tool: Option<DiffTool>) {
         if self.config.borrow().diff_tool == tool {
             return;
@@ -297,7 +282,7 @@ impl AgentTerminalWindow {
         self.schedule_config_save();
     }
 
-    /// Settings → "Expand Diffs": applies to the next edit that completes, and is saved.
+    /// Sets whether diffs are expanded.
     pub(super) fn set_diffs_expanded(&self, on: bool) {
         if self.config.borrow().diffs_expanded == on {
             return;
@@ -312,8 +297,7 @@ impl AgentTerminalWindow {
 pub(super) mod tests {
     use super::*;
 
-    /// The Diff Tool group, driven as a user drives it: what is typed or chosen is what is
-    /// saved, and an invalid command is shown and never saved. Run from the window test.
+    /// Checks that the Diff Tool group saves only what is valid.
     pub(in crate::window) fn the_diff_tool_group_saves_only_what_is_valid(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -334,7 +318,6 @@ pub(super) mod tests {
             .downcast::<adw::SwitchRow>()
             .expect("switch");
         let saved = || imp.config.borrow().diff_tool.clone();
-        // A typed edit is saved once it is committed (here, its apply button).
         let ctx = glib::MainContext::default();
         let type_in = |text: &str| {
             entry.set_text(text);
@@ -342,24 +325,18 @@ pub(super) mod tests {
             crate::testutil::settle(&ctx);
         };
 
-        // Typing alone saves nothing, even a valid prefix of a command.
         entry.set_text("m");
         crate::testutil::settle(&ctx);
         assert_eq!(saved(), None, "a half-typed command is never saved");
-        // A preset typed out selects it and is saved.
         type_in("meld {old} {new}");
         assert_eq!(combo.selected(), 1);
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Meld"));
-        // An edit that breaks it (the last brace deleted) is shown on the field, and the tool
-        // saved before it is left alone.
         let end = entry.text().chars().count() as i32;
         entry.delete_text(end - 1, end);
         crate::testutil::settle(&ctx);
         assert!(entry.has_css_class("error"));
         assert_ne!(entry.title(), "Command", "the title says what is wrong");
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Meld"));
-        // Replacing the whole command with an invalid one (select all, paste) passes through an
-        // empty field; the saved tool survives it. The placeholder is named in the title.
         type_in("meld {old} {new}");
         type_in("meld {old} {nwe}");
         assert!(entry.title().contains("{nwe}"), "{}", entry.title());
@@ -368,37 +345,30 @@ pub(super) mod tests {
             Some("Meld"),
             "a refused paste keeps the saved tool"
         );
-        // Clearing the field on purpose is "no tool", and is saved.
         type_in("");
         assert_eq!(saved(), None);
         assert_eq!(combo.selected(), NONE_INDEX);
-        // Anything else valid is a custom tool, named after its program.
         type_in("/opt/bin/kompare {old} {new}");
         assert!(!entry.has_css_class("error"));
         assert_eq!(entry.title(), "Command");
         assert_eq!(combo.selected(), CUSTOM_INDEX);
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("kompare"));
-        // Choosing a preset writes its command into the field and saves it.
         combo.set_selected(2);
         let second = PRESETS[1].tool();
         assert_eq!(entry.text(), format_argv(&second.argv));
         assert_eq!(saved(), Some(second));
-        // Custom keeps what is there; None clears both.
         combo.set_selected(CUSTOM_INDEX);
         assert_eq!(saved(), Some(PRESETS[1].tool()));
         combo.set_selected(NONE_INDEX);
         assert_eq!(entry.text(), "");
         assert_eq!(saved(), None);
 
-        // Expand Diffs is saved as it is switched.
         let before = imp.config.borrow().diffs_expanded;
         expand.set_active(!before);
         assert_eq!(imp.config.borrow().diffs_expanded, !before);
         expand.set_active(before);
         assert_eq!(imp.config.borrow().diffs_expanded, before);
 
-        // Before or after the installed-programs probe answers, a preset is listed under its own
-        // name or marked as not installed, never anything else.
         crate::testutil::settle(&glib::MainContext::default());
         let model = combo
             .model()

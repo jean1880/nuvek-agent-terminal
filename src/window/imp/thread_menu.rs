@@ -17,9 +17,7 @@ use crate::window::sidebar_model::{
 const ACTION: &str = "win.thread-menu";
 const ACTION_OFF: &str = "win.thread-menu-off";
 
-/// A `gio::Menu` for `entries`: sections as sections, submenus as submenus, items as items. A
-/// disabled submenu (nothing to hand over, no agent ready) is a greyed-out item: GTK cannot
-/// grey a submenu, and an open one that is empty or all greyed offers nothing.
+/// Builds a `gio::Menu` from menu entries.
 fn to_gio_menu(entries: &[MenuEntry]) -> gio::Menu {
     let menu = gio::Menu::new();
     for entry in entries {
@@ -81,8 +79,7 @@ impl AgentTerminalWindow {
         obj.add_action(&off);
     }
 
-    /// Right-click, long press, the Menu key (and Shift+F10) open the menu of the row they hit;
-    /// Delete asks to delete the selected thread.
+    /// Installs the triggers that open a thread row's menu.
     pub(super) fn install_thread_menu_triggers(&self, sidebar: &Rc<Sidebar>) {
         let obj = self.obj();
         let list = sidebar.list.clone();
@@ -194,17 +191,12 @@ impl AgentTerminalWindow {
         list.add_controller(keys);
     }
 
-    /// The agents the menu offers: enabled and installed, each with its catalogue models.
+    /// Returns the agents the menu offers.
     fn menu_agents(&self) -> Vec<MenuAgent> {
         menu_agents(&ModelCatalog::shared().models(), |d| self.agent_usable(d))
     }
 
-    /// Pops the thread's menu up by `row`: at `at` (the pointer, in the list's coordinates), else
-    /// below the row. Whether the thread has any message is read off the main thread first.
-    ///
-    /// The popover hangs off the list, never the row: the sidebar rebuilds its rows on any state
-    /// change (focus moving to the popover is one), and a row finalized under an open menu took
-    /// the menu with it.
+    /// Pops the thread's menu up at a row.
     pub(super) fn open_thread_menu(
         &self,
         thread: String,
@@ -372,8 +364,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Clears a thread's error mark: at once on its open page, and in the store, so the closed
-    /// row and the next start agree. Only what happens after this can mark it again.
+    /// Clears a thread's error mark.
     pub(super) fn dismiss_thread_error(&self, thread: &str) {
         self.with_chat_mut(thread, |c| c.error = Default::default());
         let id = thread.to_owned();
@@ -381,7 +372,7 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
     }
 
-    /// The agent `thread` runs on: its open session's, else the one its `summary` recorded.
+    /// Returns the agent a thread runs on.
     fn thread_driver(
         &self,
         thread: &str,
@@ -406,9 +397,7 @@ impl AgentTerminalWindow {
         display_title(&title).to_owned()
     }
 
-    /// A NEW thread in the same folder on `driver`/`model`/`effort`, whose first message carries a
-    /// budgeted, redacted handoff of this thread (the same path Fork uses). This thread is left
-    /// as it is.
+    /// Starts a new thread in the same folder on another agent with a handoff.
     fn continue_thread_in(
         &self,
         thread: String,
@@ -461,10 +450,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// This thread, in place, on `driver`/`model`/`effort` (the header picker's switch). A thread
-    /// that is not open is opened first. One with no session is switched as soon as its session
-    /// or build allows, or moved to `driver` at once when its own agent cannot start one
-    /// ([`Self::switch_in_place_with`]); it is never forked.
+    /// Switches this thread in place to another agent, model and effort.
     fn switch_thread_to(
         &self,
         thread: &str,
@@ -537,9 +523,7 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
     }
 
-    /// Pins, unpins or moves a thread through the store writer, then says so with an Undo that
-    /// puts it back (an unpinned thread returns to the place it had). Pinning never touches
-    /// `updated_at`, so no folder is reordered by it.
+    /// Pins, unpins or moves a thread and offers an Undo.
     pub(super) fn change_pin(&self, thread: &str, change: PinChange) {
         let (id, undo_id) = (thread.to_owned(), thread.to_owned());
         let what = match change {
@@ -577,8 +561,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Opens the Tags dialog for `thread` once its tags, every tag a thread holds and their
-    /// colours are read, together and off the main thread. A thread gone meanwhile opens none.
+    /// Opens the Tags dialog for a thread.
     fn prompt_tags(&self, thread: &str) {
         let obj = self.obj().downgrade();
         let thread = thread.to_owned();
@@ -609,10 +592,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The Tags dialog: every tag offered as a row to tick, with its colour, and an entry for new
-    /// ones. What would be refused (a bad tag, too many) says why inline and keeps Save off.
-    /// Saving writes only the colours whose dropdown was changed, so a colour set meanwhile
-    /// elsewhere is kept.
+    /// Builds the Tags dialog.
     fn show_tags_dialog(
         &self,
         thread: String,
@@ -763,15 +743,12 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Removes every tag of `thread`, with an Undo that puts them back, with the colours they had
-    /// (a tag no other thread has loses its colour with it).
+    /// Removes every tag of a thread, with an Undo.
     fn clear_tags(&self, thread: &str) {
         self.save_tags(thread, Vec::new(), ColourWrite::Set(Vec::new()), true);
     }
 
-    /// Writes `thread`'s tags and `colours` through the store writer, in one write. What the
-    /// thread had (its tags and their colours) is read in that same write; with `undoable`, a
-    /// change from some tags says so with an Undo that writes them back.
+    /// Writes a thread's tags and colours through the store writer.
     pub(super) fn save_tags(
         &self,
         thread: &str,
@@ -818,8 +795,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Hides (or brings back) a thread. Archiving closes its page; the thread stays in the store
-    /// and behind the sidebar's "Show Archived" toggle.
+    /// Hides or brings back a thread.
     pub(super) fn set_thread_archived(&self, thread: &str, archived: bool) {
         if let Some(owner) = super::threads::thread_owner(thread).filter(|w| w != &*self.obj()) {
             owner.imp().set_thread_archived(thread, archived);
@@ -838,8 +814,7 @@ impl AgentTerminalWindow {
         self.archive_now(thread);
     }
 
-    /// Archives the thread and closes its page. Its toast says whether that stopped a turn
-    /// (busy as the page closes, not when the question was asked).
+    /// Archives the thread and closes its page.
     fn archive_now(&self, thread: &str) {
         let key = RowKey::Thread(thread.to_owned());
         let stopped = self.row_is_busy(&key);
@@ -847,9 +822,7 @@ impl AgentTerminalWindow {
         self.close_row_without_discard(thread);
     }
 
-    /// Archives (or brings back) the thread in the store, and says so once the writer has
-    /// answered: an archive's toast offers Undo, which brings the thread back into the list
-    /// (never its stopped turn).
+    /// Archives or restores the thread in the store.
     fn store_archived(&self, thread: &str, archived: bool, stopped: bool) {
         let id = thread.to_owned();
         let thread = thread.to_owned();
@@ -869,7 +842,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Shows `notice`: a toast (with Undo running `undo`, when it offers one) or a dialog.
+    /// Shows a notice as a toast or a dialog.
     fn show_write_notice(&self, notice: WriteNotice, undo: impl Fn(&Self) + 'static) {
         match notice {
             WriteNotice::Toast { text, undo: false } => self.show_toast(&text),
@@ -902,8 +875,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Closes the thread's page (ending its session) and removes it from the store.
-    /// Says so once the writer has answered: "Thread deleted", or what failed.
+    /// Closes the thread's page and removes it from the store.
     pub(super) fn delete_thread_now(&self, thread: &str) {
         let stopped = super::threads::thread_owner(thread)
             .and_then(|w| w.imp().slot_of(thread))
@@ -937,8 +909,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Asks what to export (format, reasoning, tool output), then where to save it. A thread that
-    /// is gone is a no-op.
+    /// Asks what to export, then where to save it.
     fn confirm_export(&self, thread: &str) {
         if self.summary_of(thread).is_none() {
             return;
@@ -991,8 +962,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Asks where to save, then exports there: the store read on its worker, the render and write
-    /// on another thread, so nothing blocks the window.
+    /// Asks where to save, then exports there.
     fn pick_export_target(&self, thread: String, title: String, options: ExportOptions) {
         let dialog = gtk4::FileDialog::builder()
             .title("Export Thread")
@@ -1067,7 +1037,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// The format at dropdown position `index`; the first (Markdown) for one out of range.
+/// Returns the export format at dropdown position `index`.
 fn export_format_at(index: u32) -> ExportFormat {
     ExportFormat::ALL
         .get(index as usize)
@@ -1086,9 +1056,7 @@ fn export_file_name(title: &str, date: &str, format: ExportFormat) -> String {
     }
 }
 
-/// Reads `thread` on the store's worker, then renders, redacts and writes it to `path` on
-/// another. The error is the text for a toast. Nothing is written when the read fails or the
-/// store's writer did not answer.
+/// Reads a thread, renders it and writes it to `path`.
 async fn export_to(
     thread: String,
     options: ExportOptions,
@@ -1117,8 +1085,7 @@ pub(in crate::window) enum ColourWrite {
 }
 
 impl ColourWrite {
-    /// On the writer: sets `thread`'s tags to `tags`, then these colours. Returns the tags the
-    /// thread had and the colours those tags had, read in the same write.
+    /// Sets a thread's tags and colours on the writer.
     pub(in crate::window) fn write_with_tags(
         &self,
         store: &agent_kit::store::Store,
@@ -1233,7 +1200,7 @@ impl PinChange {
     }
 }
 
-/// `<source title> (→ <Agent>)`: the title of a thread continued in another agent.
+/// Returns the title of a thread continued in another agent.
 fn continued_title(source: &str, driver: Driver) -> String {
     format!("{source} (→ {})", driver.info().label)
 }
@@ -1352,7 +1319,7 @@ pub(super) mod tests {
         assert_eq!(export_format_at(99), ExportFormat::Markdown);
     }
 
-    /// GTK checks, run from the window test (GTK belongs to the one thread that initialised it).
+    /// Runs the GTK checks from the window test.
     pub(in crate::window) fn gtk_checks() {
         let input = ThreadMenuInput {
             thread: "t".into(),
@@ -1476,8 +1443,7 @@ pub(super) mod tests {
         assert_eq!(action_of(&section, 5).as_deref(), Some(ACTION));
     }
 
-    /// Each menu choice, carried out on a real window and store, does what its label says and
-    /// nothing more. Run from the window test with the shell up (GTK belongs to one thread).
+    /// Checks that each menu choice does what its label says.
     pub(in crate::window) fn actions_carry_out_each_choice(
         window: &crate::window::AgentTerminalWindow,
     ) {

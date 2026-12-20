@@ -31,9 +31,7 @@ fn is_sequence(text: &str) -> Result<bool, &'static str> {
     Ok(found)
 }
 
-/// Mask string tokens in a valid sequence of JSON objects/arrays (including NDJSON). Other text
-/// returns `None`. Unchanged tokens, whitespace and punctuation are copied verbatim. The
-/// callback receives the sensitive enclosing field, decoded text, and whether this is a key.
+/// Masks string tokens in a valid sequence of JSON values.
 pub fn mask_json(
     text: &str,
     parent: Option<&str>,
@@ -85,8 +83,6 @@ pub fn mask_json(
             self.strings.push(start..self.at);
             let safe = (self.mask)(parent, &decoded, key);
             if safe != decoded {
-                // Re-encoding noncanonical escapes could change a shell/file string outside
-                // the masked value. Strict callers must refuse this case.
                 self.spelling_changed |= serde_json::to_string(&decoded)
                     .map_err(|_| "Cannot encode original JSON string.")?
                     != original;
@@ -196,7 +192,7 @@ pub fn mask_json(
     }))
 }
 
-/// Persistent JSON text uses the same sensitive-ancestor rule as structured event values.
+/// Redacts persistent JSON text using the sensitive-ancestor rule.
 pub fn redact_text(parent: Option<&str>, text: &str) -> String {
     redact_text_at(parent, text, 0, &mut (32 * 1024 * 1024))
 }

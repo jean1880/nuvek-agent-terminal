@@ -27,14 +27,13 @@ pub(super) enum MapEvent {
     BringResult(TrackId),
 }
 
-/// What a sort of step is drawn in, from the scheme in use (never the only cue: its glyph and
-/// its dot's shape say it too).
+/// Returns the colour a sort of step is drawn in.
 pub(super) fn sort_colour(sort: StepSort) -> (f64, f64, f64) {
     let c = crate::palette::kind_rgb(sort);
     (c.0, c.1, c.2)
 }
 
-/// A track's name as a row says it: `W1 (Port the parser)`.
+/// Returns a track's display name.
 pub(super) fn track_name(a: &Activity, t: TrackId) -> String {
     let Some(track) = a.tracks.get(t) else {
         return String::new();
@@ -55,7 +54,7 @@ pub(super) fn state_text(state: TrackState) -> String {
     }
 }
 
-/// A row's line of text and its accessible name (the same words).
+/// Returns a row's text, which is also its accessible name.
 pub(super) fn row_text(a: &Activity, index: usize) -> String {
     let Some(row) = a.rows.get(index) else {
         return String::new();
@@ -173,8 +172,7 @@ pub(super) fn sort_icon(sort: StepSort) -> &'static str {
     }
 }
 
-/// A row's leading glyph and what it stands for (its tooltip): a phase shows its busiest sort,
-/// every other row what kind of row it is.
+/// Returns a row's leading glyph and its tooltip.
 pub(super) fn row_icon(a: &Activity, index: usize) -> (&'static str, &'static str) {
     let Some(row) = a.rows.get(index) else {
         return ("at-applications-engineering-symbolic", "");
@@ -202,8 +200,7 @@ pub(super) fn row_icon(a: &Activity, index: usize) -> (&'static str, &'static st
     }
 }
 
-/// A phase row's chips: each sort it holds with its count, in [`StepSort::ALL`] order, and its
-/// failures (empty for any other row).
+/// Returns a phase row's chips.
 pub(super) fn row_chips(a: &Activity, index: usize) -> (Vec<(StepSort, usize)>, usize) {
     let Some(RowKind::Phase(p)) = a.rows.get(index).map(|r| &r.kind) else {
         return (Vec::new(), 0);
@@ -220,7 +217,7 @@ pub(super) fn row_chips(a: &Activity, index: usize) -> (Vec<(StepSort, usize)>, 
     (chips, failed)
 }
 
-/// A sort's glyph drawn in its colour ([`crate::palette::kind_class`]), its name the tooltip.
+/// Builds a sort's glyph in its colour.
 pub(super) fn sort_glyph(sort: StepSort) -> gtk4::Image {
     gtk4::Image::builder()
         .icon_name(sort_icon(sort))
@@ -241,8 +238,7 @@ pub(super) fn sort_chip(sort: StepSort, n: usize) -> gtk4::Box {
     )
 }
 
-/// One chip: a glyph (in `glyph_class`, when given) and a number, its words in the tooltip;
-/// `class` styles the whole chip.
+/// Builds one chip with a glyph and a number.
 fn chip(
     icon: &str,
     n: usize,
@@ -273,8 +269,7 @@ fn chip(
     chip
 }
 
-/// The style classes a row's label takes from its kind: a turn reads as a heading, a reply
-/// and an answered request recede, a branch's end in failure reads as an error.
+/// Returns the style classes a row's label takes from its kind.
 fn row_classes(a: &Activity, index: usize) -> &'static [&'static str] {
     match a.rows.get(index).map(|r| &r.kind) {
         Some(RowKind::Turn { .. }) => &["heading"],
@@ -287,8 +282,7 @@ fn row_classes(a: &Activity, index: usize) -> &'static [&'static str] {
     }
 }
 
-/// Everything a gutter's draw function reads: the layout, which track is hovered or focused,
-/// and each row's track and dot.
+/// What a gutter's draw function reads.
 #[derive(Default)]
 struct Gutters {
     layout: Layout,
@@ -464,7 +458,7 @@ impl ActivityMap {
         map
     }
 
-    /// M: the selected branch's message field; Escape: back to the list.
+    /// Installs the Map's key bindings.
     fn install_keys(self: &Rc<Self>) {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -530,7 +524,7 @@ impl ActivityMap {
         }
     }
 
-    /// Selects the first request still waiting for the user and focuses it. False with none.
+    /// Selects and focuses the first request still waiting for the user.
     pub(super) fn select_first_need(&self) -> bool {
         let target = {
             let a = self.activity.borrow();
@@ -550,8 +544,7 @@ impl ActivityMap {
         true
     }
 
-    /// Redraws from the fold when it moved since the last time: only the rows that changed, with
-    /// the drawn window slid along by taking rows off its head.
+    /// Redraws the Map from the fold when it moved.
     pub(super) fn refresh(self: &Rc<Self>) {
         let since = self.shown_rev.get();
         let a = self.activity.borrow();
@@ -642,8 +635,7 @@ impl ActivityMap {
         }
     }
 
-    /// Takes off the rows now older than `first`, the oldest the list draws. Whether one of
-    /// them held the focus.
+    /// Drops the rows older than `first` and returns whether one held the focus.
     fn drop_head(&self, first: usize) -> bool {
         let gone = first.saturating_sub(self.first.replace(first));
         let dropped: Vec<Built> = {
@@ -738,7 +730,7 @@ impl ActivityMap {
         }
     }
 
-    /// Draws `index`'s branch strongly and the rest faint (`None`: every branch alike).
+    /// Draws one branch strongly and the rest faint.
     fn follow(&self, index: Option<usize>) {
         let track = index.and_then(|i| self.activity.borrow().rows.get(i).map(|r| r.track));
         {
@@ -754,7 +746,7 @@ impl ActivityMap {
         }
     }
 
-    /// Draws the live cards under the list, whether the Map is shown or not.
+    /// Draws the live cards under the list.
     pub(super) fn refresh_live(&self) {
         self.live.update(&self.activity.borrow());
     }
@@ -787,8 +779,7 @@ impl ActivityMap {
         }
     }
 
-    /// Enter on a row: its request when one waits, else the main thread's item in the
-    /// conversation, else the branch's transcript.
+    /// Activates a row's request, item or branch transcript.
     fn activate(self: &Rc<Self>, index: usize) {
         if open_need(&self.activity.borrow(), index) {
             self.review(index);
@@ -1096,13 +1087,13 @@ impl ActivityMap {
         self.side.append(&actions);
     }
 
-    /// The rows drawn (tests).
+    /// Returns the rows drawn.
     #[cfg(test)]
     pub(super) fn shown_rows(&self) -> Vec<String> {
         self.built.borrow().iter().map(|b| b.text.clone()).collect()
     }
 
-    /// Picks row `index` as a click would (tests).
+    /// Picks row `index` as a click would.
     #[cfg(test)]
     pub(super) fn pick(self: &Rc<Self>, index: usize) {
         if let Some(b) = self.built.borrow().get(index) {
@@ -1110,7 +1101,7 @@ impl ActivityMap {
         }
     }
 
-    /// The side pane's buttons' labels (tests).
+    /// Returns the side pane's button labels.
     #[cfg(test)]
     pub(super) fn side_buttons(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -1152,7 +1143,7 @@ impl super::Inner {
         self.views.visible_child_name().as_deref() == Some("map")
     }
 
-    /// Shows the Map (`true`) or the conversation, as the header's switch does.
+    /// Shows the Map or the conversation.
     pub(super) fn show_map(self: &Rc<Self>, map: bool) {
         self.views
             .set_visible_child_name(if map { "map" } else { "conversation" });
@@ -1250,8 +1241,7 @@ impl super::Inner {
         });
     }
 
-    /// The header's "needs you" button: shown while a request waits, its words cut to the count
-    /// on a narrow strip (the words stay its accessible name and tooltip).
+    /// Sets the header's needs-you button label.
     fn label_needs(&self, narrow: bool) {
         let open = self.activity.borrow().open_needs().count();
         self.needs_button.set_visible(open > 0);
@@ -1272,7 +1262,7 @@ impl super::Inner {
         )));
     }
 
-    /// The fold moved: redraw the Map (when shown) and tell the Activity tab, once a frame.
+    /// Queues a redraw of the Map and the Activity tab.
     pub(super) fn queue_activity(self: &Rc<Self>) {
         if self.activity_queued.replace(true) {
             return;
@@ -1294,7 +1284,7 @@ impl super::Inner {
         });
     }
 
-    /// Carries out what the Map asked for, through the routes the rest of the view uses.
+    /// Carries out what the Map asked for.
     pub(super) fn map_event(self: &Rc<Self>, event: MapEvent) {
         use crate::chat::WorkerAction;
         match event {
@@ -1345,8 +1335,7 @@ impl super::Inner {
         }
     }
 
-    /// Puts a branch's last reply in the composer's draft: redacted, fenced and labelled as
-    /// data, never sent.
+    /// Puts a branch's last reply in the composer's draft.
     fn bring_result(self: &Rc<Self>, track: TrackId) {
         let reply = self
             .activity
@@ -1372,7 +1361,7 @@ impl super::Inner {
     }
 }
 
-/// Draws `look` on a built row: its glyph and tooltip, its chips, its label's classes.
+/// Draws a look on a built row.
 fn apply_look(b: &Built, look: &Look) {
     let (icon, what) = look.icon;
     b.icon.set_icon_name(Some(icon));
@@ -1408,7 +1397,7 @@ fn apply_look(b: &Built, look: &Look) {
     b.chips.set_visible(!chips.is_empty());
 }
 
-/// The mark a row's dot takes, so a sort reads by its shape as well as its colour.
+/// The mark a row's dot takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mark {
     Dot,
@@ -1428,7 +1417,7 @@ pub(super) fn mark_of(sort: Option<StepSort>) -> Mark {
     }
 }
 
-/// Traces `mark` centred on (`cx`, `cy`) and fills it (a ring is stroked).
+/// Traces and fills a mark centred on a point.
 pub(super) fn draw_mark(cr: &gtk4::cairo::Context, mark: Mark, cx: f64, cy: f64, r: f64) {
     match mark {
         Mark::Dot => cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU),
@@ -1466,8 +1455,7 @@ fn gutter_width(lanes: usize) -> i32 {
     (lanes.max(1) as f64 * LANE + LANE / 2.0) as i32
 }
 
-/// One row's gutter, git-graph style: every lane a branch runs in passes through, the row's
-/// own lane has its dot, a fork curves out to the new lane and a join curves back in.
+/// Draws one row's gutter.
 fn draw_gutter(
     g: &Gutters,
     index: usize,
@@ -1671,8 +1659,7 @@ mod tests {
         assert_eq!(needs_text(3), "3 need you");
     }
 
-    /// Edits, reads, shell commands and MCP calls each have their own glyph and dot shape, a
-    /// shell command never shares a row with an MCP call, and a phase's chips count each sort.
+    /// Checks that each sort of action has its own glyph, chips and mark.
     #[test]
     fn each_sort_of_action_has_its_own_glyph_chips_and_mark() {
         let mut a = Activity::new();
@@ -1742,9 +1729,7 @@ mod tests {
         );
     }
 
-    /// The header's switch shows the Map in the conversation's place, its rows follow the
-    /// stream, picking a branch shows its actions, and Bring Result puts the branch's result in
-    /// the draft, redacted and fenced, and sends nothing.
+    /// Checks that the Map shows branches and brings a result into the draft.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_the_map_shows_branches_and_brings_a_result_into_the_draft() {

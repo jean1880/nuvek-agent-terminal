@@ -58,8 +58,7 @@ pub(super) fn show(opener: &AgentTerminalWindow) {
     inner.window.present();
 }
 
-/// Something listed may have changed: redraws an open window, once for all that changes before
-/// the main loop is next idle.
+/// Redraws an open window after something listed changed.
 pub(super) fn changed() {
     let Some(inner) = OPEN.with(|o| o.borrow().upgrade()) else {
         return;
@@ -472,7 +471,7 @@ mod tests {
         }
     }
 
-    /// Empty, listed, updated by change notifications alone, activated, and emptied again.
+    /// Checks that the window follows changes and opens agents.
     #[test]
     #[ignore = "presents windows; run on a private display"]
     fn running_agents_window_follows_changes_and_opens_agents() {

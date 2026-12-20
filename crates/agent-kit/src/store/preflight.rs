@@ -36,7 +36,7 @@ pub(crate) enum Fault {
     BeforeCommit,
 }
 
-/// Test hooks of the preflight; empty (and free) outside tests.
+/// Test hooks of the preflight.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
@@ -66,7 +66,7 @@ impl Hooks {
         Ok(())
     }
 
-    /// Records one step for the ordering tests; nothing outside tests.
+    /// Records one step for the ordering tests.
     fn note(&self, _step: &str) {
         #[cfg(test)]
         if let Some(trace) = &self.trace {
@@ -77,7 +77,7 @@ impl Hooks {
     }
 }
 
-/// A file's identity: (device, inode), stable whatever its name becomes.
+/// A file's identity as (device, inode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileId {
     dev: u64,
@@ -93,7 +93,7 @@ impl FileId {
     }
 }
 
-/// The identity of what `path` names, refusing a symlink (never followed).
+/// Returns the identity of what `path` names, refusing a symlink.
 fn id_of_path(path: &Path, what: &str) -> Result<FileId> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| StoreError::Upgrade(format!("stat {what} {}: {e}", path.display())))?;
@@ -106,7 +106,7 @@ fn id_of_path(path: &Path, what: &str) -> Result<FileId> {
     Ok(FileId::of(&meta))
 }
 
-/// `path` still names the object identified as `expected`; else the upgrade is refused.
+/// Checks that `path` still names the object identified as `expected`.
 fn expect_same(path: &Path, expected: FileId, what: &str) -> Result<()> {
     if id_of_path(path, what)? != expected {
         return Err(StoreError::Upgrade(format!(
@@ -117,18 +117,17 @@ fn expect_same(path: &Path, expected: FileId, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// The process's effective uid (the owner of `/proc/self`), when it can be read.
+/// Returns the process's effective uid, if it can be read.
 fn effective_uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
-/// The process's effective (primary) gid, the group of `/proc/self`, when it can be read.
+/// Returns the process's effective gid, if it can be read.
 fn effective_gid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.gid())
 }
 
-/// The app's own state directory, canonicalised: the directory of [`super::default_path`] for this
-/// process's `XDG_STATE_HOME`/`HOME`. `None` when it cannot be worked out or does not exist.
+/// Returns the app's own canonical state directory, if it exists.
 fn app_state_dir() -> Option<PathBuf> {
     let xdg = std::env::var("XDG_STATE_HOME").ok();
     let home = std::env::var("HOME").ok();
@@ -147,8 +146,7 @@ pub(crate) fn treat_as_app_dir(dir: &Path) {
     }
 }
 
-/// Whether `dir` is exactly the app's own state directory (by canonical path, never by name): the
-/// only directory the app may make private. Any other directory is the user's and never changed.
+/// Returns whether `dir` is exactly the app's own state directory.
 pub(crate) fn is_app_dir(dir: &Path) -> bool {
     let Ok(real) = fs::canonicalize(dir) else {
         return false;
@@ -160,26 +158,7 @@ pub(crate) fn is_app_dir(dir: &Path) -> bool {
     app_state_dir().is_some_and(|app| app == real)
 }
 
-/// Makes the directory that actually holds the store trustworthy before anything in it is opened.
-/// `dir` is resolved (no symlink) and is never the directory a symlink to the store lives in.
-///
-/// - Another user's directory is refused.
-/// - The app's own state directory ([`is_app_dir`]: by exact path, never by name), writable by
-///   group or others, is tightened to `0700`
-///   (a umask of 002 leaves it `0775` with the user's private group, and refusing would break
-///   upgrades).
-/// - Any other directory is the user's layout and is never changed: it is refused when others may
-///   write to it, or a group other than the user's own primary group. Group-writable by the
-///   user's own group (the umask-002 default) is accepted as it is.
-///
-/// The checks and the `chmod` go through one open descriptor (`fstat`/`fchmod`), whose identity is
-/// compared with the path's before and after. agent-kit has no `openat`/`O_NOFOLLOW` binding
-/// (std only, no libc dependency), hence the identity re-checks rather than descriptor-relative
-/// operations.
-///
-/// Threat model: a same-UID desktop app. Another local user racing the user's own state directory
-/// through a writable ancestor is out of scope; these checks keep what the app itself does correct
-/// and stop it from opening, or changing, anything it did not mean to.
+/// Makes the directory that holds the store trustworthy before anything in it is opened.
 pub(crate) fn trust_dir(dir: &Path) -> Result<()> {
     let named = id_of_path(dir, "the store directory")?;
     let handle = fs::File::open(dir)
@@ -223,9 +202,7 @@ pub(crate) fn trust_dir(dir: &Path) -> Result<()> {
     expect_same(dir, named, "the store directory")
 }
 
-/// Resolves an existing database path once, to an absolute path free of symlinks, and makes the
-/// directory that really holds it trustworthy ([`trust_dir`]); the directory a symlink to it lives
-/// in is never touched. Everything after uses only this path.
+/// Resolves an existing database path and makes its directory trustworthy.
 pub(crate) fn resolve(db: &Path) -> Result<PathBuf> {
     let real = fs::canonicalize(db)
         .map_err(|e| StoreError::Upgrade(format!("resolve {}: {e}", db.display())))?;
@@ -262,8 +239,7 @@ fn upgrade_err(what: &str) -> impl FnOnce(std::io::Error) -> StoreError + '_ {
     move |e| StoreError::Upgrade(format!("{what}: {e}"))
 }
 
-/// The lock file serialising upgrade openers: `<db>.upgrade-lock`, `0600`, never removed (removing
-/// a lock file lets two openers lock two different files).
+/// Returns the path of the lock file that serialises upgrade openers.
 fn lock_path(db: &Path) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
     name.push(".upgrade-lock");
@@ -272,9 +248,7 @@ fn lock_path(db: &Path) -> PathBuf {
 
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// Opens `db`'s upgrade lock file and locks it, `shared` to wait out an upgrader without
-/// excluding other readers, waiting at most [`LOCK_WAIT`]; past it the store is busy
-/// ([`StoreError::is_busy`]). The lock is held until the file is dropped.
+/// Opens and locks `db`'s upgrade lock file.
 fn upgrade_lock(db: &Path, shared: bool, hooks: &Hooks) -> Result<fs::File> {
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -314,9 +288,7 @@ fn upgrade_lock(db: &Path, shared: bool, hooks: &Hooks) -> Result<fs::File> {
 
 static PREFLIGHTED: Mutex<Vec<(PathBuf, FileId)>> = Mutex::new(Vec::new());
 
-/// [`run`], once per database and process: later opens only read the schema version, and run it
-/// again when that is not this build's (a newer build wrote the store, or the file was changed
-/// under us), so such a store is still refused or backed up as at the first open.
+/// Runs the preflight once per database and process.
 pub(crate) fn run_once(db: &Path, hooks: &Hooks) -> Result<()> {
     let key = (db.to_owned(), id_of_path(db, "the database")?);
     let done = PREFLIGHTED.lock().is_ok_and(|done| done.contains(&key));
@@ -343,7 +315,7 @@ pub(crate) fn run_once(db: &Path, hooks: &Hooks) -> Result<()> {
 #[cfg(test)]
 pub(crate) static RUNS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// The schema version, read without writing: a missing `schema_version` table is version 0.
+/// Reads the schema version without writing.
 pub(crate) fn read_version(conn: &Connection) -> Result<i64> {
     let has: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
@@ -403,10 +375,7 @@ fn sync_dir(dir: &Path, hooks: &Hooks, step: &str) -> Result<()> {
         .map_err(|e| StoreError::Upgrade(format!("sync {}: {e}", dir.display())))
 }
 
-/// The backup directory beside the (resolved) database: created `0700`, or an existing one of ours
-/// made `0700`. A symlink, a non-directory or another owner's directory is refused, never followed.
-/// The parent is fsynced whether or not the directory was just created, so its entry is durable
-/// before any migration relies on a backup inside it. Returns the directory and its identity.
+/// Returns the backup directory beside the database, making it private.
 fn private_backup_dir(db: &Path, hooks: &Hooks) -> Result<(PathBuf, FileId)> {
     let parent = db
         .parent()
@@ -434,10 +403,7 @@ fn private_backup_dir(db: &Path, hooks: &Hooks) -> Result<(PathBuf, FileId)> {
     Ok((dir, FileId::of(&meta)))
 }
 
-/// Backs the reserved, unmodified database up from a SEPARATE read-only connection into a private
-/// temporary file, and verifies it. The source connection must open the very file the reservation
-/// holds (`db_id`). Returns the verified temporary path; on any failure the temporary file is
-/// removed.
+/// Backs the database up into a private temporary file and verifies it.
 fn backup_and_verify(
     db: &Path,
     db_id: FileId,
@@ -511,8 +477,7 @@ fn backup_and_verify(
     }
 }
 
-/// Verifies a backup on a fresh read-only connection: intact, at `version`, holding `expected`
-/// rows, and `0600`.
+/// Verifies a backup on a fresh read-only connection.
 fn verify(path: &Path, version: i64, expected: (i64, i64, i64)) -> Result<()> {
     let check = Connection::open_with_flags(
         path,
@@ -547,8 +512,7 @@ fn verify(path: &Path, version: i64, expected: (i64, i64, i64)) -> Result<()> {
     Ok(())
 }
 
-/// Publishes the verified temporary backup under `published` without ever replacing an existing
-/// file (`link(2)` fails with `EEXIST`), then drops the temporary name and fsyncs the directory.
+/// Publishes a verified temporary backup without replacing an existing file.
 fn publish(tmp: &Path, published: &Path, hooks: &Hooks) -> Result<()> {
     fs::hard_link(tmp, published).map_err(upgrade_err("publish the backup"))?;
     fs::remove_file(tmp).map_err(upgrade_err("remove the temporary backup name"))?;
@@ -558,8 +522,7 @@ fn publish(tmp: &Path, published: &Path, hooks: &Hooks) -> Result<()> {
     Ok(())
 }
 
-/// Whether a database without a schema version holds nothing at all: no table, index, view or
-/// trigger but an empty `schema_version` (which a fresh open creates before its migration).
+/// Returns whether a database without a schema version holds nothing at all.
 fn holds_nothing(conn: &Connection) -> Result<bool> {
     let others: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
@@ -582,8 +545,7 @@ fn holds_nothing(conn: &Connection) -> Result<bool> {
     Ok(rows == 0)
 }
 
-/// Runs the preflight on an existing database file, `db` already [`resolve`]d (absolute, no
-/// symlink, in a trusted directory). See the module docs for the sequence.
+/// Runs the preflight on an existing database file.
 pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     #[cfg(test)]
     if let Ok(mut runs) = RUNS.lock() {
@@ -658,9 +620,7 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     out
 }
 
-/// The published backups of `db` in its backup directory, newest first: regular files named as
-/// [`reserved`] names them, `<stem>-v<schema>-<seconds>-<pid>-<nanoseconds>.db`. Anything else
-/// there is not the app's to judge. None when the directory is not a real directory.
+/// Returns the published backups of `db`, newest first.
 fn published_backups(db: &Path) -> Vec<PathBuf> {
     let Some(dir) = db.parent().map(|p| p.join(BACKUP_DIR)) else {
         return Vec::new();
@@ -712,8 +672,7 @@ pub(super) fn newest_intact_backup(db: &Path) -> Option<PathBuf> {
     published_backups(db).into_iter().find(|p| is_intact(p))
 }
 
-/// Removes the backups of `db` older than its newest [`BACKUPS_KEPT`] intact ones. `verified`,
-/// the backup just published, is known to be one. Best effort: a failure is logged.
+/// Removes the backups of `db` beyond the newest intact ones.
 fn prune_backups(db: &Path, verified: &Path) {
     let mut kept = 0;
     for path in published_backups(db) {
@@ -813,9 +772,7 @@ mod tests {
 
     const EVENTS: i64 = 60;
 
-    /// A real store at schema `version` (built by this build's own migration steps, stopped
-    /// early), in WAL mode like the app's, with threads, provider threads, events, an active
-    /// provider thread and (from v2) a meta row. Everything checkpointed.
+    /// Builds a real store at schema `version` as a test fixture.
     fn fixture(path: &Path, version: i64) {
         let dir = path.parent().expect("parent");
         fs::DirBuilder::new()
@@ -888,7 +845,7 @@ mod tests {
         .expect("sqlite_master")
     }
 
-    /// (published backups, temporary files) in the backup directory.
+    /// Returns the published backups and temporary files in the backup directory.
     fn backups(db: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let dir = db.parent().expect("parent").join(BACKUP_DIR);
         let (mut done, mut tmp) = (Vec::new(), Vec::new());
@@ -910,7 +867,7 @@ mod tests {
         fs::metadata(p).expect("stat").mode() & 0o777
     }
 
-    /// Everything the fixture held is still there and linked, and the foreign keys hold.
+    /// Checks that everything the fixture held is still there.
     fn assert_preserved(path: &Path) {
         let s = Store::open(path).expect("open");
         let titles: Vec<String> = s
@@ -1045,9 +1002,7 @@ mod tests {
         }
     }
 
-    /// A v10 store is upgraded through the preflight: a verified v10 backup first, then steps
-    /// that keep every v10 table (v12 changes three indexes), with the rows intact and the foreign
-    /// keys clean.
+    /// Checks that a v10 store is backed up and upgraded keeping its tables.
     #[test]
     fn a_v10_store_is_backed_up_and_upgraded_keeping_its_tables() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -1404,7 +1359,7 @@ mod tests {
 
     const CHILD_DB: &str = "AGENT_KIT_PREFLIGHT_CHILD_DB";
 
-    /// The child half of the cross-process test: does nothing unless started by it.
+    /// Runs the child half of the cross-process test.
     #[test]
     fn preflight_child_opener() {
         let Some(db) = std::env::var_os(CHILD_DB) else {

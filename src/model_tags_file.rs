@@ -16,7 +16,7 @@ pub struct TagsState {
     pub status: Option<String>,
 }
 
-/// One tag file as read: its tags (none when it is missing or refused) and why it was refused.
+/// One tag file as read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layer {
     pub tags: Option<ModelTags>,
@@ -32,7 +32,7 @@ impl Layer {
     }
 }
 
-/// One look at a file: `Unchanged` when its stamp is `known`.
+/// One look at a file.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Reading {
@@ -40,8 +40,7 @@ pub enum Reading {
     Loaded(Option<Stamp>, Layer),
 }
 
-/// Blocking: stats `path` and, unless its stamp is `known`, reads and parses it. `what` names the
-/// file in a refusal ("model tag file", "user tag file").
+/// Reads and parses the file at `path` unless its stamp is `known`.
 pub fn read(path: &Path, known: Option<Stamp>, what: &str) -> Reading {
     let (file, stamp) = match fsutil::open_regular(path) {
         Ok(opened) => opened,
@@ -64,8 +63,7 @@ pub fn read(path: &Path, known: Option<Stamp>, what: &str) -> Reading {
     Reading::Loaded(Some(stamp), layer)
 }
 
-/// The shared file's tags over the built-in ones, and the user's over both. `status` joins the
-/// reasons a file was refused.
+/// Combines the shared file's tags over the built-in ones and the user's over both.
 pub fn combine(file: &Layer, user: &Layer) -> TagsState {
     let base = built_in();
     let shared = match file.tags.clone() {
@@ -87,7 +85,7 @@ pub fn combine(file: &Layer, user: &Layer) -> TagsState {
     }
 }
 
-/// Blocking: both files read now, combined (the headless commands and tests).
+/// Reads and combines both files now.
 pub fn load_now(file: &Path, user: &Path) -> TagsState {
     let layer = |path: &Path, what: &str| match read(path, None, what) {
         Reading::Loaded(_, layer) => layer,
@@ -115,8 +113,7 @@ pub struct TagsCache {
 }
 
 impl TagsCache {
-    /// The combined tags: each file re-read off the main thread only when it changed since the
-    /// last call.
+    /// Returns the combined tags, re-reading a file only when it changed.
     pub async fn current(&self, file: PathBuf, user: PathBuf) -> TagsState {
         let last = self.last.borrow().clone();
         let same = last
@@ -227,9 +224,7 @@ mod tests {
         assert_eq!(big.status.as_deref(), Some("model tag file is too large"));
     }
 
-    /// User over file over built-in: the user's entry for a model beats the shared file's, a
-    /// refused user file leaves the shared one in force and says so, and a Local entry never
-    /// catches a vendor model.
+    /// Checks that the user's file goes over the shared one over the built-in.
     #[test]
     fn the_users_file_goes_over_the_shared_one_over_the_built_in_tags() {
         use agent_core::adapter::Driver;

@@ -27,7 +27,7 @@ fn live(sup: &Rc<Supervisor>, worker: &WorkerId) -> bool {
     !sup.state.borrow().workers[worker].generations.is_empty()
 }
 
-/// Runs `fut` on the main context beside the test; its result lands in the cell.
+/// Runs `fut` on the main context beside the test.
 fn run_beside<T: 'static>(
     fut: impl std::future::Future<Output = T> + 'static,
 ) -> Rc<RefCell<Option<T>>> {
@@ -40,7 +40,7 @@ fn run_beside<T: 'static>(
     out
 }
 
-/// `n` idle workers spawned by `root`.
+/// Spawns `n` idle workers under `root`.
 async fn idle_table(sup: &Rc<Supervisor>, root: &WorkerId, key: &str, n: usize) -> Vec<WorkerId> {
     let mut workers = Vec::new();
     for i in 0..n {
@@ -53,12 +53,7 @@ fn frames(dir: &tempfile::TempDir) -> String {
     std::fs::read_to_string(dir.path().join("frames.ndjson")).unwrap_or_default()
 }
 
-/// The setting turned off while a worker's launch is being prepared: the launch, the adapter
-/// and the startup check are all taken from one snapshot as its process starts, so it starts
-/// asking for every command and takes its task, rather than be read back for a sandbox it was
-/// never given and fail. It is eligible at spawn although the arguments the profile resolves to
-/// are not on the allowlist: only the profile's own arguments (none here) are judged, never
-/// what the app adds, such as a model server's overlay.
+/// Checks that turning the setting off during launch preparation makes the worker ask.
 #[test]
 fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() {
     in_context(async {
@@ -109,10 +104,7 @@ fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() 
     });
 }
 
-/// The environment a Claude worker's process gets is judged where its session fixes it: a
-/// plugin folder its profile's environment names by the time its launch is built starts it
-/// asking for every command (the launch's final snapshot drops the sandbox it was prepared
-/// with), and one named before it is spawned makes it ineligible from the start.
+/// Checks that a plugin folder in a worker's environment makes it ask for every command.
 #[test]
 fn a_plugin_folder_in_the_workers_environment_starts_it_asking() {
     in_context(async {
@@ -173,8 +165,7 @@ fn a_plugin_folder_in_the_workers_environment_starts_it_asking() {
     });
 }
 
-/// A worker's launch is prepared while a sibling's revocation is still being committed. Neither
-/// end was covered: the launch waits the revocation out and the task is delivered.
+/// Checks that a launch waits out a sibling's revocation instead of failing.
 #[test]
 fn a_launch_waits_out_a_siblings_revocation_instead_of_failing() {
     in_context(async {
@@ -229,8 +220,7 @@ fn a_launch_waits_out_a_siblings_revocation_instead_of_failing() {
     });
 }
 
-/// More workers than any earlier cap all start, each with its own process, and none is paused
-/// to make room for another; a chain of them goes deeper than any earlier cap too.
+/// Checks that spawns are admitted whatever their number or depth.
 #[test]
 fn spawns_are_admitted_whatever_their_number_or_depth() {
     in_context(async {
@@ -253,10 +243,7 @@ fn spawns_are_admitted_whatever_their_number_or_depth() {
     });
 }
 
-/// A Claude plan worker keeps its read-only sandboxed commands only while the machine's managed
-/// settings leave that sandbox alone: read at spawn and again before every process. One that
-/// could loosen it rules the worker out (its commands are refused) from the start, and narrows
-/// a worker spawned earlier from its next process.
+/// Checks that managed settings that could loosen the sandbox rule out a plan worker.
 #[test]
 fn managed_settings_that_could_loosen_it_rule_a_claude_plan_workers_commands_out() {
     use agent_core::delegation::sandbox::SandboxedCommands;

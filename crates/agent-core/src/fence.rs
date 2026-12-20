@@ -1,9 +1,4 @@
-/// `text` between two code fences, each longer than any run of backticks inside it.
-///
-/// The guarantee: whatever `text` holds, it can never close its own fence early, because the
-/// fence is at least three backticks and always longer than the longest run in the text (a
-/// shorter or equal run does not close a fence in CommonMark). The text itself is kept
-/// verbatim; a trailing newline is not added or removed, so a caller that wants none trims it.
+/// Wraps `text` in a code fence longer than any backtick run inside it.
 pub fn fenced(text: &str) -> String {
     let mut fence = "```".to_string();
     while text.contains(&fence) {
@@ -12,11 +7,7 @@ pub fn fenced(text: &str) -> String {
     format!("{fence}\n{text}\n{fence}")
 }
 
-/// `text` as a Markdown block quote: every line, an empty one included, gets a `> ` prefix.
-///
-/// Lines are split as `str::lines` does, so a trailing newline adds no empty quoted line and
-/// an empty `text` gives an empty string. The quote holds no fence; a fence inside `text`
-/// stays a quoted line and cannot end the quote.
+/// Prefixes every line of `text` with `> ` as a Markdown block quote.
 pub fn quote(text: &str) -> String {
     text.lines()
         .map(|l| format!("> {l}"))

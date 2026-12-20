@@ -17,7 +17,7 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
-    /// The title's verb (an MCP or unknown tool has none: its name is the title).
+    /// Returns the title's verb, if the tool has one.
     pub fn verb(self) -> Option<&'static str> {
         match self {
             Self::Read => Some("Read"),
@@ -41,7 +41,7 @@ pub struct ToolTitle {
 }
 
 impl ToolTitle {
-    /// The whole title: `Read src/lib.rs`, `example/list_items`.
+    /// Returns the whole title text.
     pub fn text(&self) -> String {
         if self.target.is_empty() {
             self.action.clone()
@@ -69,7 +69,7 @@ const PATTERN_KEYS: &[&str] = &["pattern", "Pattern", "query", "Query", "SearchP
 const SEARCH_DIR_KEYS: &[&str] = &["SearchPath", "SearchDirectory", "path", "DirectoryPath"];
 const URL_KEYS: &[&str] = &["url", "Url", "URL"];
 
-/// The kind a native tool name stands for (Claude, agy and Codex names), if the name says.
+/// Returns the kind a native tool name stands for, if any.
 fn kind_of_name(name: &str) -> Option<ToolKind> {
     Some(match name {
         "Bash" | "bash" | "run_command" | "send_command_input" | "command_execution"
@@ -98,7 +98,7 @@ fn kind_of_name(name: &str) -> Option<ToolKind> {
     })
 }
 
-/// The kind an item kind implies when the name says nothing.
+/// Returns the kind an item kind implies when the name says nothing.
 fn kind_of_item(kind: ItemKind, input: Option<&Value>) -> ToolKind {
     match kind {
         ItemKind::Command => ToolKind::Run,
@@ -120,9 +120,7 @@ fn kind_of_item(kind: ItemKind, input: Option<&Value>) -> ToolKind {
     }
 }
 
-/// The title of a tool card. `name` is the item's title (a native tool name, or for agy the
-/// most telling parameter, with the tool name in `input.tool_name`); `input` its structured
-/// input, if any.
+/// Builds the title of a tool card.
 pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle {
     let input = input.filter(|v| !v.is_null());
     if let Some(title) = input
@@ -230,8 +228,7 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
     }
 }
 
-/// `<server>/<tool>`: Claude `mcp__server__tool`, agy `call_mcp_tool` {ServerName, ToolName},
-/// Codex `server.tool`.
+/// Returns an MCP tool's `<server>/<tool>` name.
 fn mcp_name(name: &str, args: &Value) -> String {
     if let Some((server, tool)) = name
         .strip_prefix("mcp__")
@@ -253,8 +250,7 @@ fn mcp_name(name: &str, args: &Value) -> String {
     }
 }
 
-/// Every path an edit names: one (`file_path`, `TargetFile`, …), Codex's `changes[].path`, or an
-/// array of changes as the input itself.
+/// Returns every path an edit names.
 pub fn edit_paths(args: &Value) -> Vec<String> {
     let changes = args
         .as_array()
@@ -272,9 +268,7 @@ pub fn edit_paths(args: &Value) -> Vec<String> {
     str_field(args, PATH_KEYS).into_iter().collect()
 }
 
-/// Whether a Codex patch (`changes`, or the changes as the input itself) only creates files:
-/// every change is `kind.type == "add"`. A patch that also updates, deletes or moves stays an
-/// edit.
+/// Returns whether a Codex patch only creates files.
 fn only_adds(args: &Value) -> bool {
     let changes = args
         .as_array()
@@ -287,10 +281,7 @@ fn only_adds(args: &Value) -> bool {
     })
 }
 
-/// The command a Codex `commandActions` list describes, in the grammar: a single `read` is
-/// `Read <path>`, a `search` is `Search <query>`, a `listFiles` with a path is `Read <path>`.
-/// Anything else (several actions, `unknown`, no path) is `None`: the card titles the command
-/// itself (`Run <command>`).
+/// Returns the title a Codex `commandActions` list describes, if any.
 pub fn from_command_actions(actions: &Value) -> Option<ToolTitle> {
     let [action] = actions.as_array()?.as_slice() else {
         return None;
@@ -317,17 +308,12 @@ pub fn from_command_actions(actions: &Value) -> Option<ToolTitle> {
     })
 }
 
-/// A command as the user would type it: the body of the one strict wrapper shape
-/// ([`wrapper_body_for_display`]), else the command itself.
+/// Returns a command as the user would type it.
 pub fn display_command(command: &str) -> String {
     wrapper_body_for_display(command).unwrap_or_else(|| command.trim().to_owned())
 }
 
-/// The system shell-wrapper shape: `sh|bash|zsh` (bare, `/bin/` or `/usr/bin/`) then `-c` or
-/// `-lc` (Codex runs every command as `/usr/bin/zsh -lc '…'`). [`wrapper_body_for_display`]
-/// (titles) judges by it alone; the app's fail-closed `always_allow::unwrap_shell_wrapper`
-/// (rules) also accepts the account's own login shell by its exact path, which this crate,
-/// doing no I/O, cannot know.
+/// Returns whether a shell and flag form the strict wrapper shape.
 pub fn is_strict_wrapper(shell: &str, flag: &str) -> bool {
     let known = ["", "/bin/", "/usr/bin/"].iter().any(|dir| {
         shell
@@ -337,11 +323,7 @@ pub fn is_strict_wrapper(shell: &str, flag: &str) -> bool {
     known && (flag == "-c" || flag == "-lc")
 }
 
-/// The command line a strict wrapper ([`is_strict_wrapper`] plus exactly one argument) runs,
-/// verbatim, for display: `/usr/bin/zsh -lc 'ls; id'` titles as `ls; id`. Unlike the app's
-/// `always_allow::unwrap_shell_wrapper`, which refuses shell syntax anywhere because a rule is
-/// made from its result, this keeps any body. Any other shape (options, several arguments,
-/// unquoted shell syntax, unbalanced quotes) is `None`.
+/// Returns the command line a strict wrapper runs, for display.
 pub fn wrapper_body_for_display(command: &str) -> Option<String> {
     let words = shell_words(command)?;
     let [shell, flag, body] = words.as_slice() else {
@@ -350,10 +332,7 @@ pub fn wrapper_body_for_display(command: &str) -> Option<String> {
     is_strict_wrapper(shell, flag).then(|| body.clone())
 }
 
-/// POSIX-style words: single quotes literal, double quotes with `\` escaping `"`, `\`, `$`,
-/// backtick and newline, `\` outside quotes escaping the next character. `None` for unbalanced
-/// quotes or any unquoted operator, substitution or redirection (then the line is not one
-/// simple command).
+/// Splits a line into POSIX-style words.
 fn shell_words(line: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -410,9 +389,7 @@ fn shell_words(line: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-/// agy's transcript arguments with their extra quotes taken off: every string value that is
-/// itself a JSON string (`"\"/etc/hostname\""`) becomes that string (`"/etc/hostname"`); other
-/// values are kept as they are. Non-objects are returned unchanged.
+/// Removes the extra quotes from agy's transcript arguments.
 pub fn decode_agy_args(args: &Value) -> Value {
     match args {
         Value::Object(map) => Value::Object(
@@ -430,7 +407,7 @@ pub fn decode_agy_args(args: &Value) -> Value {
     }
 }
 
-/// `"\"text\""` → `text`; `None` for a value that is not a JSON-encoded string.
+/// Decodes a JSON-encoded string value.
 fn unquote(s: &str) -> Option<String> {
     let t = s.trim();
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
@@ -449,7 +426,7 @@ fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-/// A command given as an argv array (`["ls", "-la"]`), joined with spaces.
+/// Joins a command given as an argv array with spaces.
 fn argv_field(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| {
         let parts: Vec<&str> = v
@@ -462,7 +439,7 @@ fn argv_field(v: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-/// The item title as the target, when it is not just the tool's own name.
+/// Returns the item title as the target unless it is just the tool's name.
 fn name_as_target(name: &str, generic: &[&str]) -> String {
     if name.is_empty() || generic.contains(&name) || kind_of_name(name).is_some() {
         String::new()
@@ -471,7 +448,7 @@ fn name_as_target(name: &str, generic: &[&str]) -> String {
     }
 }
 
-/// The item title as a path target (agy titles a step by its path), else nothing.
+/// Returns the item title as a path target, else nothing.
 fn path_like(name: &str) -> String {
     if looks_like_path(name) {
         name.to_owned()
@@ -497,7 +474,7 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or(s).trim()
 }
 
-/// The first non-blank line, at most [`TARGET_MAX`] characters, `…` when anything was cut.
+/// Returns the first non-blank line, cut to `TARGET_MAX` characters.
 fn one_line(s: &str) -> String {
     let line = first_line(s.trim());
     let mut out: String = line.chars().take(TARGET_MAX).collect();
@@ -626,8 +603,7 @@ mod tests {
         }
     }
 
-    /// Golden titles from the agy recordings: the live `view_file` step (titled by its path,
-    /// tool name in the input, as the adapter starts it) and the transcript's quoted args.
+    /// Checks golden titles from the agy recordings.
     #[test]
     fn golden_titles_agy_w0() {
         let recorded = frames(include_str!(
@@ -730,8 +706,7 @@ mod tests {
         }
     }
 
-    /// Golden titles from the Codex recordings, through the shared helpers its adapter will
-    /// use: the wrapped command, its `commandActions`, a patch's paths, an MCP call.
+    /// Checks golden titles from the Codex recordings.
     #[test]
     fn golden_titles_codex_w0() {
         let recorded = frames(include_str!(

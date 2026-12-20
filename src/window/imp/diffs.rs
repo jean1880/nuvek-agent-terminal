@@ -342,6 +342,22 @@ impl ThreadDiffs {
             .map(|base| base.rev)
     }
 
+    /// Waits, at most a bounded time, until no noted worktree's baseline is still being taken.
+    pub(super) fn worktree_bases_settled(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let me = self.me.clone();
+        async move {
+            wait_until(BASE_WAIT, Duration::from_millis(100), move || {
+                me.upgrade().is_none_or(|d| {
+                    d.worktree_bases
+                        .borrow()
+                        .values()
+                        .all(|slot| !slot.pending())
+                })
+            })
+            .await;
+        }
+    }
+
     /// Every worktree noted so far, whether or not its baseline is ready.
     pub(super) fn known_worktrees(&self) -> Vec<PathBuf> {
         let mut known: Vec<PathBuf> = self.worktree_bases.borrow().keys().cloned().collect();

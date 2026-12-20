@@ -784,6 +784,44 @@ async fn session_others(
     found.unwrap_or_default()
 }
 
+/// Records a baseline for each newly found worktree, then counts the page's session again once they are taken.
+fn note_session_worktrees(
+    diffs: &std::rc::Rc<diffs::ThreadDiffs>,
+    found: &[(
+        agent_core::session_worktrees::SessionWorktree,
+        Option<String>,
+    )],
+    child: gtk4::Widget,
+) {
+    let before = diffs.known_worktrees().len();
+    diffs.note_worktrees(
+        found
+            .iter()
+            .map(|(w, lease)| (w.path.clone(), lease.clone()))
+            .collect(),
+    );
+    if diffs.known_worktrees().len() == before {
+        return;
+    }
+    let settled = diffs.worktree_bases_settled();
+    glib::MainContext::default().spawn_local(async move {
+        settled.await;
+        let Some(obj) = window_of(&child) else {
+            return;
+        };
+        let page = obj
+            .imp()
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.page.child() == child)
+            .map(|t| t.page.clone());
+        if let Some(page) = page {
+            obj.imp().refresh_session_stat(&page);
+        }
+    });
+}
+
 /// Diffs each of the session's other worktrees for `base` against its own baseline; blocking.
 fn diff_others(
     own: &std::path::Path,
@@ -812,28 +850,24 @@ fn diff_others(
         .collect()
 }
 
-/// Adds each other worktree's count since its baseline to the own folder's; blocking.
+/// Adds each other worktree's count since its baseline to the own folder's, `None` when any count is unknown; blocking.
 fn add_other_stats(
     own: Option<crate::git::SessionStat>,
     others: &[(std::path::PathBuf, String)],
 ) -> Option<crate::git::SessionStat> {
-    let mut total = own;
+    let mut total = own?;
     for (path, baseline) in others {
-        let Ok(Some(stat)) = agent_kit::git::worktree_stat(path, baseline) else {
+        if !path.exists() {
             continue;
+        }
+        let stat = agent_kit::git::worktree_stat(path, baseline).ok()??;
+        total = crate::git::SessionStat {
+            files: total.files + stat.files,
+            added: total.added + stat.added,
+            deleted: total.deleted + stat.deleted,
         };
-        let sum = total.unwrap_or(crate::git::SessionStat {
-            files: 0,
-            added: 0,
-            deleted: 0,
-        });
-        total = Some(crate::git::SessionStat {
-            files: sum.files + stat.files,
-            added: sum.added + stat.added,
-            deleted: sum.deleted + stat.deleted,
-        });
     }
-    total
+    Some(total)
 }
 
 /// The repository the files `thread`'s edits touched are in, read from the store and
@@ -7388,6 +7422,13 @@ impl AgentTerminalWindow {
         if !panel.is_shown() {
             // No panel to read it for, but the subtitle still follows the branch.
             self.refresh_branch(page);
+            if let (Some(thread), Some(diffs)) = (session_thread, diffs) {
+                let child = page.child();
+                glib::MainContext::default().spawn_local(async move {
+                    let found = session_others(thread, dir.into()).await;
+                    note_session_worktrees(&diffs, &found, child);
+                });
+            }
             return;
         }
         // A thread's panel takes comments; its saved ones are read once, off the main thread.
@@ -7459,12 +7500,7 @@ impl AgentTerminalWindow {
                 return;
             };
             let found = session_others(thread, repo_dir.clone()).await;
-            diffs.note_worktrees(
-                found
-                    .iter()
-                    .map(|(w, lease)| (w.path.clone(), lease.clone()))
-                    .collect(),
-            );
+            note_session_worktrees(&diffs, &found, page.child());
             let others: Vec<_> = found
                 .into_iter()
                 .map(|(w, lease)| {
@@ -7712,7 +7748,19 @@ impl AgentTerminalWindow {
         glib::MainContext::default().spawn_local(async move {
             let read = blocking_or(
                 move || {
-                    let own = crate::git::session_stat(std::path::Path::new(&dir), key, &start)?;
+                    let path = std::path::Path::new(&dir);
+                    let own = match crate::git::session_stat(path, key, &start)? {
+                        None if !others.is_empty()
+                            && matches!(agent_kit::git::discover(path), Ok(None)) =>
+                        {
+                            Some(crate::git::SessionStat {
+                                files: 0,
+                                added: 0,
+                                deleted: 0,
+                            })
+                        }
+                        own => own,
+                    };
                     Ok(add_other_stats(own, &others))
                 },
                 Err("the session count panicked".to_owned()),

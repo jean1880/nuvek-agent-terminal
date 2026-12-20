@@ -756,7 +756,7 @@ async fn session_others(
     Option<String>,
 )> {
     use agent_core::session_worktrees::Source;
-    let Some(Ok((workers, events))) =
+    let Some(Ok(inputs)) =
         threads::store_job(move |s| s.session_worktree_inputs(&thread, 2000)).await
     else {
         return Vec::new();
@@ -767,7 +767,7 @@ async fn session_others(
             .flatten()
             .map(|r| r.toplevel)
             .unwrap_or_else(|| own.clone());
-        let set = agent_kit::session_worktrees::resolve(&own, &workers, &events);
+        let set = agent_kit::session_worktrees::resolve(&own, &inputs);
         set.list
             .into_iter()
             .filter(|w| !w.sources.contains(&Source::Own) && w.path != own_top)

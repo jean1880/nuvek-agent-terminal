@@ -24,6 +24,8 @@ struct TestGate {
     verdict: Box<Judge>,
     rules: Cell<bool>,
     log: RefCell<Vec<String>>,
+    /// What `root_bypass` answers: the root thread is in dangerous permissive mode.
+    root_bypass: Cell<bool>,
 }
 
 impl TestGate {
@@ -32,6 +34,7 @@ impl TestGate {
             verdict: Box::new(verdict),
             rules: Cell::new(rules),
             log: RefCell::default(),
+            root_bypass: Cell::new(false),
         })
     }
 
@@ -49,6 +52,10 @@ impl ApprovalGate for TestGate {
     fn rule_may_apply(&self, _action: &crate::always_allow::Action, _cwd: Option<&str>) -> bool {
         self.log.borrow_mut().push("rule".to_owned());
         self.rules.get()
+    }
+
+    fn root_bypass(&self) -> bool {
+        self.root_bypass.get()
     }
 }
 
@@ -773,8 +780,7 @@ fn the_gate_runs_before_an_always_rule() {
         std::fs::copy(&rules, dir3.path().join(crate::always_allow::FILE_NAME)).expect("copy");
         let (session, seen) = claude_child(ctx, dir3.path(), Mode::Ask, TestGate::defer(true));
         feed(&session, &can_use_tool("r3", "touch b.tmp"));
-        assert!(pump_until(ctx, 10, || resolution(&seen, "r3").is_some()));
-        assert_eq!(resolution(&seen, "r3"), Some(Decision::Allow));
+        assert!(allowed_unseen(&session, &seen, "r3"));
         session.shutdown(false);
     });
 }
@@ -910,6 +916,59 @@ fn an_allow_verdict_is_answered_without_a_card_or_a_rule() {
     });
 }
 
+/// While its root is in dangerous permissive mode, a worker's own session answers its approval
+/// Allow before the card is shown: nothing about the request is emitted or published (no shelf
+/// card, sidebar ask, notification or toast), and no rule is kept. A denial by its inherited
+/// authority is still shown, resolved; with the root out of the mode the worker asks again.
+#[test]
+fn a_workers_request_is_allowed_unseen_while_its_root_is_in_dangerous_permissive_mode() {
+    in_loop(|ctx| {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let gate = TestGate::new(
+            |_, input| {
+                if input["command"] == "rm -rf x" {
+                    GateVerdict::Deny {
+                        reason: "outside this agent's worktree".into(),
+                    }
+                } else {
+                    GateVerdict::Defer
+                }
+            },
+            false,
+        );
+        gate.root_bypass.set(true);
+        let publish = Rc::new(TestPublish::default());
+        let (session, seen) = claude_child_running(
+            ctx,
+            tmp.path(),
+            Mode::Ask,
+            gate.clone(),
+            "cat > \"$D/stdin.log\"",
+            publish.clone(),
+        );
+        feed(&session, &can_use_tool("r1", "touch b.tmp"));
+        assert!(stdin_has(ctx, tmp.path(), "\"r1\""));
+        assert!(stdin_log(tmp.path()).contains("\"behavior\":\"allow\""));
+        let about = |id: &str| {
+            let id = Some(id.to_owned());
+            seen.borrow().iter().any(|e| e.request == id)
+                || publish.published.borrow().iter().any(|e| e.request == id)
+        };
+        assert!(!about("r1"), "nothing about an answered request is shown");
+        assert!(session.inner.session_rules.borrow().rules.is_empty());
+        assert!(session.inner.pending_rules.borrow().is_empty());
+
+        feed(&session, &can_use_tool("r2", "rm -rf x"));
+        assert_eq!(resolution(&seen, "r2"), Some(Decision::Deny));
+
+        gate.root_bypass.set(false);
+        feed(&session, &can_use_tool("r3", "touch c.tmp"));
+        assert!(!pump_until(ctx, 1, || resolution(&seen, "r3").is_some()));
+        assert!(offered(&seen, "r3").contains(&Decision::Allow));
+        session.shutdown(false);
+    });
+}
+
 /// A Claude child runs `--permission-mode default`, so the app answers its Accept edits: an edit
 /// its rules may cover is allowed at once; one they may not, an edit in Ask and a command in
 /// Accept edits still ask.
@@ -927,8 +986,7 @@ fn a_claude_child_in_accept_edits_is_allowed_its_contained_edits_only() {
         let (session, seen) =
             claude_child(ctx, tmp.path(), Mode::AcceptEdits, TestGate::defer(true));
         feed(&session, &edit("inside", &file));
-        assert!(pump_until(ctx, 10, || resolution(&seen, "inside").is_some()));
-        assert_eq!(resolution(&seen, "inside"), Some(Decision::Allow));
+        assert!(allowed_unseen(&session, &seen, "inside"));
         feed(&session, &can_use_tool("cmd", "touch b.tmp"));
         assert!(!pump_until(ctx, 1, || resolution(&seen, "cmd").is_some()));
         session.shutdown(false);
@@ -1841,8 +1899,7 @@ fn only_a_bound_dynamic_bridge_is_auto_allowed_and_the_child_gate_still_wins() {
             if deny {
                 assert_eq!(resolution(&seen, "bridge"), Some(Decision::Deny));
             } else if bound && source == "dynamic" {
-                assert!(pump_until(ctx, 10, || resolution(&seen, "bridge").is_some()));
-                assert_eq!(resolution(&seen, "bridge"), Some(Decision::Allow));
+                assert!(allowed_unseen(&session, &seen, "bridge"));
             } else {
                 assert_eq!(resolution(&seen, "bridge"), None);
             }

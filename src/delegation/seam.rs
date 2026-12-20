@@ -234,6 +234,10 @@ pub(crate) struct LiveAuthority {
     pub bootstrap: bool,
     /// The parent principal's live effective mode (`session_safe` applied).
     pub parent_mode: Mode,
+    /// The root thread is in dangerous permissive mode right now: the child's approvals that
+    /// offer Allow are answered Allow (once, no rule) by its own session before they are shown,
+    /// its inherited authority re-checked at the answer.
+    pub root_bypass: bool,
 }
 
 /// Inherited authority, applied before every auto-allow path (Bypass, Accept edits, session and
@@ -243,6 +247,10 @@ pub(crate) trait ApprovalGate {
     /// Whether a session or Always rule may match `action` in this child, and whether a card may
     /// offer to keep one.
     fn rule_may_apply(&self, action: &crate::always_allow::Action, cwd: Option<&str>) -> bool;
+    /// Whether the root thread is in dangerous permissive mode now ([`LiveAuthority::root_bypass`]).
+    fn root_bypass(&self) -> bool {
+        false
+    }
 }
 
 /// Constructor input of `authority::ChildAuthority::new`.

@@ -881,6 +881,7 @@ impl Supervisor {
                     valid: false,
                     bootstrap: false,
                     parent_mode: agent_core::adapter::Mode::Plan,
+                    root_bypass: false,
                 };
             };
             let current = s.epoch(&live_worker).ok();
@@ -903,6 +904,7 @@ impl Supervisor {
                 valid: valid && ready,
                 bootstrap,
                 parent_mode: s.principal_mode(&parent),
+                root_bypass: s.root_bypass(&live_worker),
             }
         });
         let child_mcp = self

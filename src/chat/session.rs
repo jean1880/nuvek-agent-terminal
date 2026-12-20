@@ -364,6 +364,12 @@ struct Inner {
     codex_grants: RefCell<Vec<String>>,
     /// Codex permission cards whose targets are being checked on disk (`hold_codex_permissions`).
     held_permissions: RefCell<HashSet<String>>,
+    /// Requests the app is answering itself before their card is out
+    /// ([`Inner::answer_before_shown`]): what is emitted about each meanwhile, held back.
+    unseen: RefCell<HashMap<String, Vec<Envelope>>>,
+    /// Every card answered before it was shown, as it would have been emitted (tests).
+    #[cfg(test)]
+    answered_unseen: RefCell<Vec<Envelope>>,
     /// A Codex permission card shown again under a new id: adapter id → the id shown.
     codex_shown: RefCell<HashMap<String, String>>,
     /// Where session grants let Codex write (resolved), for later rename checks.
@@ -1182,6 +1188,9 @@ impl ChatSession {
             codex_permissions: RefCell::new(HashMap::new()),
             codex_grants: RefCell::new(Vec::new()),
             held_permissions: RefCell::new(HashSet::new()),
+            unseen: RefCell::default(),
+            #[cfg(test)]
+            answered_unseen: RefCell::default(),
             codex_shown: RefCell::new(HashMap::new()),
             codex_grant_paths: RefCell::new(Vec::new()),
             codex_turn_grant_paths: RefCell::new(Vec::new()),
@@ -1698,6 +1707,18 @@ impl Inner {
     /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
     /// run it is in by now.
     fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
+        // About a request being answered before its card is out: the session's own bookkeeping
+        // runs (an answer clears what the card recorded, and keeps a Local MCP grant), but the
+        // event is held for `answer_before_shown`, which decides whether any of it is shown.
+        if let Some(request) = env.request.clone() {
+            if self.unseen.borrow().contains_key(&request) {
+                self.apply(&env);
+                if let Some(held) = self.unseen.borrow_mut().get_mut(&request) {
+                    held.push(env);
+                }
+                return;
+            }
+        }
         if let (Event::ControlResult { .. }, Some(id)) = (&env.event, env.request.as_deref()) {
             let asked = self.control_replies.borrow_mut().remove(id);
             if let Some(reply) = asked {
@@ -3224,14 +3245,23 @@ impl Inner {
                 continue; // denied by the child's inherited authority; the card is resolved
             };
             let (env, auto) = self.gate_approval(env);
-            let lost_resume = self.is_lost_codex_resume(&env);
-            self.emit(env.clone());
-            if lost_resume {
-                self.hand_off_to_fresh_codex_thread();
-            }
-            self.arm_approval_deadline(&env);
             if auto {
-                self.auto_approve(&env);
+                // Answered before anything is shown: a card the app answers itself is never
+                // drawn, notified or announced.
+                let answered = self.answer_before_shown(env.clone(), |inner, request| {
+                    info!("auto-approving a call allowed by the session's policy");
+                    inner.respond_approval(request, Decision::Allow);
+                });
+                if !answered {
+                    self.arm_approval_deadline(&env);
+                }
+            } else {
+                let lost_resume = self.is_lost_codex_resume(&env);
+                self.emit(env.clone());
+                if lost_resume {
+                    self.hand_off_to_fresh_codex_thread();
+                }
+                self.arm_approval_deadline(&env);
             }
             if generation != self.generation.get() {
                 return; // the process was replaced while handling this envelope
@@ -3504,8 +3534,13 @@ impl Inner {
         let accept_edit = codex_accept_edit || claude_child_accept_edit || local_child_accept_edit;
         // Dangerous permissive mode: the agent's own bypass should leave nothing to ask, and
         // whatever still arrives (escalations included) is approved, as the user agreed to. A
-        // supervised child never runs it.
-        let bypass = self.state.borrow().mode == Mode::Bypass && self.child.is_none();
+        // supervised child never runs it, but while its root does, the child's own session
+        // answers what offers Allow (once, no rule; its authority re-checked at the answer)
+        // before the card is shown.
+        let bypass = match &self.child {
+            None => self.state.borrow().mode == Mode::Bypass,
+            Some(child) => child.gate.root_bypass(),
+        };
         let bridge = self.bound_generation.get()
             && !forced
             && self.adapter.borrow().is_own_bridge_approval(&request);
@@ -3583,18 +3618,42 @@ impl Inner {
         }
     }
 
-    /// Answers `env`'s request Allow once its card is out (the card then shows it resolved).
-    fn auto_approve(self: &Rc<Self>, env: &Envelope) {
-        let Some(req) = env.request.clone() else {
-            return;
+    /// Runs the app's own answer to `card`'s request before the card is emitted. The session
+    /// records the card and the answer as an emitted one would (`apply`), but what the answer
+    /// emits about the request is held back: when it is an Allow, nothing about the request is
+    /// ever stored or delivered (no card, no notification, no announcement; the call's own item
+    /// still shows). Any other outcome (nothing sent, a denial by inherited authority, an
+    /// expiry) emits the card and then what the answer said, so the user sees it and can still
+    /// answer one left open. True when the request was answered unseen.
+    fn answer_before_shown(
+        self: &Rc<Self>,
+        card: Envelope,
+        answer: impl FnOnce(&Rc<Self>, &str),
+    ) -> bool {
+        let Some(request) = card.request.clone() else {
+            self.emit(card);
+            return false;
         };
-        info!("auto-approving a call allowed by the session's policy");
-        let weak = Rc::downgrade(self);
-        glib::MainContext::ref_thread_default().invoke_local(move || {
-            if let Some(inner) = weak.upgrade() {
-                inner.respond_approval(&req, Decision::Allow);
-            }
-        });
+        self.unseen.borrow_mut().insert(request.clone(), Vec::new());
+        // What emitting the card would record (its input, for the answer's own re-check of a
+        // worker's authority), without storing or showing it.
+        self.apply(&card);
+        answer(self, &request);
+        let held = self
+            .unseen
+            .borrow_mut()
+            .remove(&request)
+            .unwrap_or_default();
+        if answered_allow(&held) {
+            #[cfg(test)]
+            self.answered_unseen.borrow_mut().push(card);
+            return true;
+        }
+        self.emit(card);
+        for env in held {
+            self.emit(env);
+        }
+        false
     }
 
     /// The rule "Allow for session" / "Always allow" would keep for a Claude or Codex call,
@@ -5090,7 +5149,7 @@ impl Inner {
         // response boundary, including plain Allow; rule validation alone cannot protect it.
         let permission = self.codex_permissions.borrow().get(request).cloned();
         if let Some(card) = permission {
-            self.respond_codex_permissions(request, decision, &card, false);
+            self.respond_codex_permissions(request, decision, &card);
             return;
         }
         // Automatic Pattern Approvals off: an "Always allow" (a card shown before the switch
@@ -6459,29 +6518,39 @@ impl Inner {
                 return;
             }
             let shown = inner.show_codex_permissions(&env, &request, verdict, None);
-            inner.emit(shown);
-            inner.auto_codex_permissions(&request);
+            inner.show_or_allow_codex_permissions(shown, &request);
         });
         None
     }
 
-    /// Bypass grants only what the checked card can show, for this turn, through the same
-    /// answer-time filesystem recheck as an explicit Allow. Deny-only cards still ask.
-    fn auto_codex_permissions(self: &Rc<Self>, shown: &str) {
-        if !self.codex_permission_bypass() {
+    /// Shows a checked Codex permission card, or in dangerous permissive mode answers it Allow
+    /// before it is shown ([`Self::answer_before_shown`]): the targets were checked on disk just
+    /// now, so the answer sends that verdict without asking the disk again. Bypass grants only
+    /// what the checked card can show, for this turn; a deny-only card, and one that changed
+    /// repeatedly, are shown for the user to answer.
+    fn show_or_allow_codex_permissions(self: &Rc<Self>, env: Envelope, shown: &str) {
+        let card = self
+            .codex_permissions
+            .borrow()
+            .get(shown)
+            .cloned()
+            .filter(|c| c.allow && self.codex_permission_bypass());
+        let Some(card) = card else {
+            self.emit(env);
+            return;
+        };
+        if card.round >= 3 {
+            self.emit(env);
+            self.notice(
+                "This permission request changed repeatedly; review its latest card and answer \
+                 it explicitly.",
+            );
             return;
         }
-        let card = self.codex_permissions.borrow().get(shown).cloned();
-        if let Some(card) = card.filter(|c| c.allow) {
-            if card.round >= 3 {
-                self.notice(
-                    "This permission request changed repeatedly; review its latest card \
-                           and answer it explicitly.",
-                );
-                return;
-            }
-            self.respond_codex_permissions(shown, Decision::Allow, &card, true);
-        }
+        self.answer_before_shown(env, |inner, shown| {
+            info!("dangerous permissive mode: allowing a checked Codex permission request");
+            inner.send_codex_permissions(shown, Decision::Allow, &card);
+        });
     }
 
     fn codex_permission_bypass(&self) -> bool {
@@ -6633,7 +6702,6 @@ impl Inner {
         shown: &str,
         decision: Decision,
         card: &PermissionCard,
-        automatic: bool,
     ) {
         let refusal = match decision {
             Decision::AllowAlways => Some(
@@ -6682,12 +6750,6 @@ impl Inner {
             let Some(card) = card.filter(|_| inner.generation.get() == generation) else {
                 return; // expired or answered meanwhile
             };
-            if automatic && !inner.codex_permission_bypass() {
-                if let Some(open) = inner.codex_permissions.borrow_mut().get_mut(&shown) {
-                    open.checking = false;
-                }
-                return;
-            }
             if verdict.as_ref() == Some(&card.verdict) {
                 inner.send_codex_permissions(&shown, decision, &card);
                 return;
@@ -6710,10 +6772,7 @@ impl Inner {
             if let Some(next) = inner.codex_permissions.borrow_mut().get_mut(&again) {
                 next.round = round;
             }
-            inner.emit(env);
-            if automatic {
-                inner.auto_codex_permissions(&again);
-            }
+            inner.show_or_allow_codex_permissions(env, &again);
         });
     }
 
@@ -7417,6 +7476,19 @@ fn codex_edits_contained(input: &serde_json::Value, workspace: &Path, home: Opti
 }
 
 /// What the switch notice adds when session approvals end.
+/// Whether what was emitted about a request answered before it was shown is exactly its Allow.
+fn answered_allow(held: &[Envelope]) -> bool {
+    matches!(
+        held,
+        [only] if matches!(
+            only.event,
+            Event::ApprovalResolved {
+                decision: Decision::Allow | Decision::AllowForSession | Decision::AllowAlways
+            }
+        )
+    )
+}
+
 fn session_rules_ended(n: usize) -> String {
     format!("Session approvals ({n}) ended.")
 }
@@ -7754,6 +7826,7 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    mod auto_answers_tests;
     mod capacity_tests;
     mod continuation_tests;
     mod delegated_tests;
@@ -11553,6 +11626,30 @@ pub(crate) mod tests {
         .to_string()
     }
 
+    /// The request of `item`'s card that was answered Allow before it was shown.
+    fn unseen_request(session: &ChatSession, item: &str) -> Option<String> {
+        session
+            .inner
+            .answered_unseen
+            .borrow()
+            .iter()
+            .find(|e| e.item.as_deref() == Some(item))
+            .and_then(|e| e.request.clone())
+    }
+
+    /// `request` was answered Allow before its card was shown: nothing about it was emitted, so
+    /// nothing was drawn, notified or announced.
+    fn allowed_unseen(session: &ChatSession, seen: &Seen, request: &str) -> bool {
+        let id = Some(request);
+        session
+            .inner
+            .answered_unseen
+            .borrow()
+            .iter()
+            .any(|e| e.request.as_deref() == id)
+            && !seen.borrow().iter().any(|e| e.request.as_deref() == id)
+    }
+
     fn resolution(seen: &Seen, id: &str) -> Option<Decision> {
         seen.borrow().iter().find_map(|e| match e.event {
             Event::ApprovalResolved { decision } if e.request.as_deref() == Some(id) => {
@@ -11617,8 +11714,7 @@ pub(crate) mod tests {
             feed(&session, &can_use_tool("r3", "mkdir dd"));
             feed(&session, &can_use_tool("r4", "touch b.tmp; rm x"));
             feed(&session, &can_use_tool("r2", "touch b.tmp"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, "r2").is_some()));
-            assert_eq!(resolution(&seen, "r2"), Some(Decision::Allow));
+            assert!(allowed_unseen(&session, &seen, "r2"));
             assert_eq!(resolution(&seen, "r3"), None, "mkdir dd asks");
             assert_eq!(resolution(&seen, "r4"), None, "a compound command asks");
             let r4 = offered(&seen, "r4");
@@ -11952,9 +12048,9 @@ pub(crate) mod tests {
                     .and_then(|e| e.request.clone())
                     .expect("card")
             };
-            let (compound, same) = (request_of("item-b"), request_of("item-c"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, &same).is_some()));
-            assert_eq!(resolution(&seen, &same), Some(Decision::Allow));
+            let compound = request_of("item-b");
+            let same = unseen_request(&session, "item-c").expect("answered by the rule");
+            assert!(allowed_unseen(&session, &seen, &same));
             assert_eq!(resolution(&seen, &compound), None, "ls -la; id asks");
         });
     }
@@ -12014,9 +12110,9 @@ pub(crate) mod tests {
                 &session,
                 &ask(3, "d", "/usr/bin/zsh -lc 'head lib.rs'".into(), &src),
             );
-            let (next, outside, other) = (request_of("b"), request_of("c"), request_of("d"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, &next).is_some()));
-            assert_eq!(resolution(&seen, &next), Some(Decision::Allow));
+            let (outside, other) = (request_of("c"), request_of("d"));
+            let next = unseen_request(&session, "b").expect("answered by the rule");
+            assert!(allowed_unseen(&session, &seen, &next));
             assert_eq!(
                 resolution(&seen, &outside),
                 None,
@@ -12041,6 +12137,19 @@ pub(crate) mod tests {
             .filter(|f| f["method"].as_str().is_some_and(|m| methods.contains(&m)))
             .map(|f| f.to_string().replace("/tmp/w0-sandbox", &dir))
             .collect()
+    }
+
+    /// The request of a `method_tool` card answered Allow before it was shown.
+    fn unseen_for(session: &ChatSession, method_tool: &str) -> Option<String> {
+        session
+            .inner
+            .answered_unseen
+            .borrow()
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::ApprovalRequested { tool, .. } if tool == method_tool => e.request.clone(),
+                _ => None,
+            })
     }
 
     fn request_for(seen: &Seen, method_tool: &str) -> Option<String> {
@@ -12116,12 +12225,14 @@ pub(crate) mod tests {
                         feed(&session, frame);
                     }
                 }
-                let request = request_for(&seen, "file_change").expect("metadata releases card");
                 if outside {
+                    let request =
+                        request_for(&seen, "file_change").expect("metadata releases card");
                     assert_eq!(resolution(&seen, &request), None, "outside edit asks");
                 } else {
-                    assert!(pump_until(ctx, 10, || resolution(&seen, &request).is_some()));
-                    assert_eq!(resolution(&seen, &request), Some(Decision::Allow));
+                    let request =
+                        unseen_for(&session, "file_change").expect("metadata releases the edit");
+                    assert!(allowed_unseen(&session, &seen, &request));
                 }
             });
         }
@@ -12167,9 +12278,8 @@ pub(crate) mod tests {
             for f in w0_frames(W0_CODEX_EDIT, tmp.path(), &methods) {
                 feed(&session, &f);
             }
-            let again = request_for(&seen, "file_change").expect("edit card");
-            assert!(pump_until(ctx, 10, || resolution(&seen, &again).is_some()));
-            assert_eq!(resolution(&seen, &again), Some(Decision::Allow));
+            let again = unseen_for(&session, "file_change").expect("the edit, answered");
+            assert!(allowed_unseen(&session, &seen, &again));
             drop(session);
 
             // Claude editing the same file is matched by kind; an MCP tool can be Always too.
@@ -12177,8 +12287,7 @@ pub(crate) mod tests {
             let input =
                 serde_json::json!({"file_path": target, "old_string": "a", "new_string": "b"});
             feed(&session, &claude_tool("e1", "Edit", input));
-            assert!(pump_until(ctx, 10, || resolution(&seen, "e1").is_some()));
-            assert_eq!(resolution(&seen, "e1"), Some(Decision::Allow));
+            assert!(allowed_unseen(&session, &seen, "e1"));
             feed(
                 &session,
                 &claude_tool("m1", "mcp__fs__write", serde_json::json!({"p": 1})),
@@ -12192,8 +12301,7 @@ pub(crate) mod tests {
                 &session,
                 &claude_tool("m2", "mcp__fs__write", serde_json::json!({"p": 2})),
             );
-            assert!(pump_until(ctx, 10, || resolution(&seen, "m2").is_some()));
-            assert_eq!(resolution(&seen, "m2"), Some(Decision::Allow));
+            assert!(allowed_unseen(&session, &seen, "m2"));
             feed(
                 &session,
                 &claude_tool("m3", "mcp__fs__delete", serde_json::json!({})),
@@ -12284,10 +12392,9 @@ pub(crate) mod tests {
             for f in w0_frames(W0_CODEX_ACCEPT_EDITS, tmp.path(), &methods) {
                 feed(&session, &f);
             }
-            let edit = request_for(&seen, "file_change").expect("edit card");
+            let edit = unseen_for(&session, "file_change").expect("the edit, answered");
             let shell = request_for(&seen, "command_execution").expect("shell card");
-            assert!(pump_until(ctx, 10, || resolution(&seen, &edit).is_some()));
-            assert_eq!(resolution(&seen, &edit), Some(Decision::Allow));
+            assert!(allowed_unseen(&session, &seen, &edit));
             assert!(pump_until(ctx, 10, || {
                 stdin_log(tmp.path()).contains(r#"{"id":0,"result":{"decision":"accept"}}"#)
             }));
@@ -12431,9 +12538,8 @@ pub(crate) mod tests {
                 Box::new(agent_core::codex::CodexAdapter::new()),
             );
             feed(&session, &frame(0, "item-b").to_string());
-            let (again, _, _) = card(&seen, "item-b");
-            assert!(pump_until(ctx, 10, || resolution(&seen, &again).is_some()));
-            assert_eq!(resolution(&seen, &again), Some(Decision::Allow));
+            let again = unseen_request(&session, "item-b").expect("answered by the saved rule");
+            assert!(allowed_unseen(&session, &seen, &again));
         });
     }
 
@@ -12491,13 +12597,12 @@ pub(crate) mod tests {
 
             feed(&session, &started("c2"));
             feed(&session, &ask(1));
-            let (second, _) = card(&seen, 1);
-            assert!(pump_until(ctx, 10, || resolution(&seen, &second).is_some()));
-            assert_eq!(resolution(&seen, &second), Some(Decision::Allow));
+            let second = unseen_for(&session, "mcp__ollama__ollama_ps").expect("answered");
+            assert!(allowed_unseen(&session, &seen, &second));
 
             // A second request for the same call names no tool, so the rule cannot answer it.
             feed(&session, &ask(2));
-            let (third, tool) = card(&seen, 2);
+            let (third, tool) = card(&seen, 1);
             assert_eq!(tool, agent_core::codex::MCP_UNRESOLVED_TOOL);
             assert!(!pump_until(ctx, 1, || resolution(&seen, &third).is_some()));
             assert!(!offered(&seen, &third).contains(&Decision::AllowForSession));
@@ -12527,7 +12632,7 @@ pub(crate) mod tests {
                 |e| matches!(e, Event::Notice { text } if text.contains(&named) && text.contains("untouched"))
             ));
             feed(&session, &can_use_tool("r2", "touch b.tmp"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, "r2").is_some()));
+            assert!(allowed_unseen(&session, &seen, "r2"));
             assert_eq!(std::fs::read(&rules).expect("read"), b"{ not json");
         });
     }
@@ -12670,12 +12775,7 @@ pub(crate) mod tests {
             // From here on only the saved rule could answer `ls -la`.
             session.inner.end_session_rules();
             feed(&session, &can_use_tool("r2", "ls -la"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, "r2").is_some()));
-            assert_eq!(
-                resolution(&seen, "r2"),
-                Some(Decision::Allow),
-                "on: it applies"
-            );
+            assert!(allowed_unseen(&session, &seen, "r2"), "on: it applies");
             feed(&session, &can_use_tool("late", "touch b.tmp"));
             assert!(offered(&seen, "late").contains(&Decision::AllowAlways));
 
@@ -12710,17 +12810,11 @@ pub(crate) mod tests {
             session.respond_approval("r4", Decision::AllowForSession);
             assert_eq!(resolution(&seen, "r4"), Some(Decision::AllowForSession));
             feed(&session, &can_use_tool("r5", "touch b.tmp"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, "r5").is_some()));
-            assert_eq!(
-                resolution(&seen, "r5"),
-                Some(Decision::Allow),
-                "the session grant"
-            );
+            assert!(allowed_unseen(&session, &seen, "r5"), "the session grant");
 
             drop(off);
             feed(&session, &can_use_tool("r6", "ls -la"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, "r6").is_some()));
-            assert_eq!(resolution(&seen, "r6"), Some(Decision::Allow), "on again");
+            assert!(allowed_unseen(&session, &seen, "r6"), "on again");
         });
     }
 
@@ -12799,9 +12893,11 @@ pub(crate) mod tests {
                 }})
                 .to_string();
             feed(&session, &frame);
-            let card = request_for(&seen, "command_execution").expect("card");
-            assert!(pump_until(ctx, 10, || resolution(&seen, &card).is_some()));
-            assert_eq!(resolution(&seen, &card), Some(Decision::Allow));
+            let card = unseen_for(&session, "command_execution").expect("answered");
+            assert!(
+                allowed_unseen(&session, &seen, &card),
+                "approved before it was shown"
+            );
             assert!(pump_until(ctx, 10, || {
                 stdin_log(tmp.path()).contains(r#"{"id":0,"result":{"decision":"accept"}}"#)
             }));
@@ -12861,8 +12957,9 @@ pub(crate) mod tests {
                 &frame(2, "i2", Some(("kind", serde_json::json!("escalated")))),
             );
             feed(&session, &frame(3, "i3", None));
-            let (extra, kind, plain) = (request_of("i1"), request_of("i2"), request_of("i3"));
-            assert!(pump_until(ctx, 10, || resolution(&seen, &plain).is_some()));
+            let (extra, kind) = (request_of("i1"), request_of("i2"));
+            let plain = unseen_request(&session, "i3").expect("the plain call, answered");
+            assert!(allowed_unseen(&session, &seen, &plain));
             assert_eq!(resolution(&seen, &extra), None, "an extra field asks");
             assert_eq!(resolution(&seen, &kind), None, "another kind asks");
         });

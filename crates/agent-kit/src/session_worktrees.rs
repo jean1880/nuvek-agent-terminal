@@ -1,7 +1,8 @@
 use crate::git::{discover, git_installed, git_raw, QUERY_TIMEOUT_SECS};
 use agent_core::event::{Envelope, Event, ItemKind};
 use agent_core::session_worktrees::{
-    claude_isolation_paths, merge, worktree_add_targets, Candidate, SessionWorktrees, Source,
+    claude_isolation_paths, merge, worktree_add_targets, worktree_add_targets_argv, Candidate,
+    SessionWorktrees, Source,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,12 +11,29 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const MAX_EDITED_DIRS: usize = 200;
+pub const MAX_WORKERS: usize = 64;
+pub const MAX_TOTAL_EVENTS: usize = 10_000;
 
 /// A delegated worker as the resolver needs it: its name and the workspace it was stored with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerInput {
     pub name: String,
     pub workspace_json: String,
+}
+
+/// One thread's events and the folder its session started in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ThreadEvents {
+    pub folder: Option<PathBuf>,
+    pub events: Vec<Envelope>,
+}
+
+/// What a thread's session leaves to read: its workers, each thread's events, and how many workers were not read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionInputs {
+    pub workers: Vec<WorkerInput>,
+    pub threads: Vec<ThreadEvents>,
+    pub workers_left_out: usize,
 }
 
 /// Every worktree of the repository `dir` belongs to that exists on disk and is not prunable.
@@ -68,7 +86,7 @@ fn toplevel_itself(path: &Path) -> Option<PathBuf> {
     same.then_some(top)
 }
 
-fn lease_of(json: &str) -> Option<(PathBuf, Option<String>)> {
+pub(crate) fn lease_of(json: &str) -> Option<(PathBuf, Option<String>)> {
     let value: Value = serde_json::from_str(json).ok()?;
     let text = |v: &Value, key: &str| {
         v.get(key)
@@ -94,37 +112,69 @@ fn lease_of(json: &str) -> Option<(PathBuf, Option<String>)> {
         .then(|| (PathBuf::from(expanded), base))
 }
 
-fn command_text(input: &Value) -> Option<String> {
+fn created_targets(input: &Value, base: &Path) -> Vec<PathBuf> {
     for key in ["CommandLine", "command", "cmd"] {
         match input.get(key) {
-            Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.clone()),
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                return worktree_add_targets(s, base);
+            }
             Some(Value::Array(items)) if !items.is_empty() => {
-                let words: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
-                let words = words?;
-                return Some(match words.as_slice() {
-                    [_, flag, body] if flag.starts_with('-') && flag.contains('c') => {
-                        (*body).to_owned()
-                    }
-                    _ => words.join(" "),
-                });
+                let argv: Option<Vec<String>> = items
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                return argv.map_or_else(Vec::new, |a| worktree_add_targets_argv(&a, base));
             }
             _ => {}
         }
     }
-    None
+    Vec::new()
 }
 
-fn created_in(events: &[Envelope], start: &Path) -> Vec<PathBuf> {
-    let mut cwd = start.to_path_buf();
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut add = |paths: Vec<PathBuf>| {
+fn edited_paths(input: &Value, base: &Path) -> Vec<PathBuf> {
+    const KEYS: &[&str] = &[
+        "file_path",
+        "FilePath",
+        "path",
+        "Path",
+        "file",
+        "TargetFile",
+        "target_file",
+        "AbsolutePath",
+        "absolute_path",
+        "notebook_path",
+    ];
+    let mut named: Vec<String> = crate::editdiff::preview_from_input(input)
+        .into_iter()
+        .map(|edit| edit.path)
+        .collect();
+    named.extend(
+        KEYS.iter()
+            .filter_map(|k| input.get(*k).and_then(Value::as_str))
+            .map(str::to_owned),
+    );
+    named
+        .into_iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| base.join(p))
+        .collect()
+}
+
+fn thread_paths(thread: &ThreadEvents, own_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut cwd = thread
+        .folder
+        .clone()
+        .unwrap_or_else(|| own_dir.to_path_buf());
+    let mut edited: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let add = |into: &mut Vec<PathBuf>, paths: Vec<PathBuf>| {
         for path in paths {
-            if !out.contains(&path) {
-                out.push(path);
+            if !into.contains(&path) {
+                into.push(path);
             }
         }
     };
-    for envelope in events {
+    for envelope in &thread.events {
         match &envelope.event {
             Event::SessionStarted { cwd: Some(c), .. } if Path::new(c).is_absolute() => {
                 cwd = PathBuf::from(c);
@@ -134,57 +184,33 @@ fn created_in(events: &[Envelope], start: &Path) -> Vec<PathBuf> {
                 input: Some(input),
                 ..
             } => {
-                if matches!(kind, ItemKind::Command | ItemKind::Tool) {
-                    if let Some(command) = command_text(input) {
-                        let base = ["cwd", "Cwd", "workdir"]
-                            .iter()
-                            .find_map(|k| input.get(*k).and_then(Value::as_str))
-                            .filter(|c| Path::new(c).is_absolute())
-                            .map_or_else(|| cwd.clone(), PathBuf::from);
-                        add(worktree_add_targets(&command, &base));
+                let base = ["cwd", "Cwd", "workdir"]
+                    .iter()
+                    .find_map(|k| input.get(*k).and_then(Value::as_str))
+                    .filter(|c| Path::new(c).is_absolute())
+                    .map_or_else(|| cwd.clone(), PathBuf::from);
+                match kind {
+                    ItemKind::FileChange => add(&mut edited, edited_paths(input, &base)),
+                    ItemKind::Command | ItemKind::Tool => {
+                        add(&mut created, created_targets(input, &base));
                     }
+                    _ => {}
                 }
-                add(claude_isolation_paths(&input.to_string()));
+                add(&mut created, claude_isolation_paths(&input.to_string()));
             }
             Event::ItemCompleted { output, error, .. } => {
                 for text in [output, error].into_iter().flatten() {
-                    add(claude_isolation_paths(text));
+                    add(&mut created, claude_isolation_paths(text));
                 }
             }
             _ => {}
         }
     }
-    out
-}
-
-fn edited_toplevels(events: &[Envelope]) -> Vec<PathBuf> {
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut tops: HashSet<PathBuf> = HashSet::new();
-    let mut order = Vec::new();
-    for path in crate::diff::touched_paths_from_envelopes(events) {
-        if !path.is_absolute() {
-            continue;
-        }
-        let Some(dir) = path.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf) else {
-            continue;
-        };
-        if !seen_dirs.insert(dir.clone()) {
-            continue;
-        }
-        if seen_dirs.len() > MAX_EDITED_DIRS {
-            break;
-        }
-        if let Some(top) = crate::diff::discover_enclosing_repo(&[dir]) {
-            if tops.insert(top.clone()) {
-                order.push(top);
-            }
-        }
-    }
-    order
+    (edited, created)
 }
 
 /// Every worktree the thread's session touched: its own folder, that repository's linked worktrees, its workers' leases, repositories its edits reached and worktrees it created.
-pub fn resolve(own_dir: &Path, workers: &[WorkerInput], events: &[Envelope]) -> SessionWorktrees {
+pub fn resolve(own_dir: &Path, inputs: &SessionInputs) -> SessionWorktrees {
     let mut candidates = Vec::new();
     let own_top = enclosing_toplevel(own_dir);
     if let Some(top) = &own_top {
@@ -201,7 +227,7 @@ pub fn resolve(own_dir: &Path, workers: &[WorkerInput], events: &[Envelope]) -> 
             }
         }
     }
-    for worker in workers {
+    for worker in &inputs.workers {
         let Some((path, base_commit)) = lease_of(&worker.workspace_json) else {
             continue;
         };
@@ -215,14 +241,30 @@ pub fn resolve(own_dir: &Path, workers: &[WorkerInput], events: &[Envelope]) -> 
             });
         }
     }
-    for top in edited_toplevels(events) {
-        candidates.push(Candidate {
-            path: top,
-            source: Source::Edited,
-        });
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut edited_tops: HashSet<PathBuf> = HashSet::new();
+    let mut created_all: Vec<PathBuf> = Vec::new();
+    for thread in &inputs.threads {
+        let (edited, created) = thread_paths(thread, own_dir);
+        for path in edited {
+            let Some(dir) = path.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf) else {
+                continue;
+            };
+            if seen_dirs.len() >= MAX_EDITED_DIRS || !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
+            if let Some(top) = crate::diff::discover_enclosing_repo(&[dir]) {
+                if edited_tops.insert(top.clone()) {
+                    candidates.push(Candidate {
+                        path: top,
+                        source: Source::Edited,
+                    });
+                }
+            }
+        }
+        created_all.extend(created);
     }
-    let start = own_top.as_deref().unwrap_or(own_dir);
-    for path in created_in(events, start) {
+    for path in created_all {
         if let Some(top) = toplevel_itself(&path) {
             candidates.push(Candidate {
                 path: top,
@@ -230,13 +272,16 @@ pub fn resolve(own_dir: &Path, workers: &[WorkerInput], events: &[Envelope]) -> 
             });
         }
     }
-    merge(candidates)
+    let mut found = merge(candidates);
+    found.left_out += inputs.workers_left_out;
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{git, git_or_skip, init_repo_at};
+    use agent_core::event::Event;
     use agent_core::event::ItemStatus;
     use serde_json::json;
 
@@ -269,6 +314,17 @@ mod tests {
             Some(json!({ "file_path": path })),
             None,
         )
+    }
+
+    fn inputs(workers: &[WorkerInput], events: &[Envelope]) -> SessionInputs {
+        SessionInputs {
+            workers: workers.to_vec(),
+            threads: vec![ThreadEvents {
+                folder: None,
+                events: events.to_vec(),
+            }],
+            workers_left_out: 0,
+        }
     }
 
     fn paths(found: &SessionWorktrees) -> Vec<PathBuf> {
@@ -361,6 +417,7 @@ mod tests {
             ],
         );
         let elsewhere = repo(&base, "elsewhere");
+        let read_only = repo(&base, "read-only");
         let made = base.join("made");
         git(
             &main,
@@ -403,8 +460,20 @@ mod tests {
                 ),
             ),
             command("c2", "git worktree add $HOME/skipped"),
+            Envelope::item_started(
+                "r1",
+                ItemKind::FileRead,
+                "Read",
+                Some(json!({ "file_path": read_only.join("a.txt") })),
+                None,
+            ),
+            Envelope::new(Event::SessionStarted {
+                native_id: "n".into(),
+                model: None,
+                cwd: Some(read_only.display().to_string()),
+            }),
         ];
-        let found = resolve(&main.join("."), &workers, &events);
+        let found = resolve(&main.join("."), &inputs(&workers, &events));
         assert_eq!(found.left_out, 0);
         assert_eq!(
             paths(&found),
@@ -416,10 +485,7 @@ mod tests {
                 elsewhere.clone()
             ]
         );
-        assert_eq!(
-            found.list[0].sources,
-            [Source::Own, Source::Linked, Source::Edited]
-        );
+        assert_eq!(found.list[0].sources, [Source::Own, Source::Linked]);
         assert_eq!(
             found.list[1].sources,
             [
@@ -475,10 +541,87 @@ mod tests {
                 None,
             ),
         ];
-        let found = resolve(&main, &workers, &events);
+        let found = resolve(&main, &inputs(&workers, &events));
         assert!(paths(&found).contains(&lease));
         let isolated = found.list.iter().find(|w| w.path == iso).unwrap();
         assert!(isolated.sources.contains(&Source::Created));
+    }
+
+    #[test]
+    fn resolve_reads_each_threads_relative_paths_against_its_own_folder() {
+        if !git_or_skip() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = real(tmp.path());
+        let main = repo(&base, "main");
+        let lease = base.join("lease");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lease",
+                lease.to_str().unwrap(),
+            ],
+        );
+        let spaced = base.join("made space");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sp",
+                spaced.to_str().unwrap(),
+            ],
+        );
+        let argv = Envelope::item_started(
+            "c",
+            ItemKind::Command,
+            "cmd",
+            Some(json!({ "command": ["git", "worktree", "add", spaced.to_str().unwrap()] })),
+            None,
+        );
+        let relative = |id: &str| {
+            Envelope::item_started(
+                id,
+                ItemKind::FileChange,
+                "Edit",
+                Some(json!({ "file_path": "a.txt" })),
+                None,
+            )
+        };
+        let found = resolve(
+            &main,
+            &SessionInputs {
+                workers: vec![WorkerInput {
+                    name: "w".into(),
+                    workspace_json: lease_json(&lease),
+                }],
+                threads: vec![
+                    ThreadEvents {
+                        folder: Some(main.clone()),
+                        events: vec![argv],
+                    },
+                    ThreadEvents {
+                        folder: Some(lease.clone()),
+                        events: vec![relative("e")],
+                    },
+                ],
+                workers_left_out: 2,
+            },
+        );
+        let lease_entry = found.list.iter().find(|w| w.path == lease).unwrap();
+        assert!(lease_entry.sources.contains(&Source::Edited));
+        let main_entry = found.list.iter().find(|w| w.path == main).unwrap();
+        assert!(!main_entry.sources.contains(&Source::Edited));
+        let spaced_entry = found.list.iter().find(|w| w.path == spaced).unwrap();
+        assert!(spaced_entry.sources.contains(&Source::Created));
+        assert_eq!(found.left_out, 2);
     }
 
     #[test]
@@ -490,9 +633,12 @@ mod tests {
         let base = real(tmp.path());
         let plain = base.join("plain");
         std::fs::create_dir(&plain).unwrap();
-        assert_eq!(resolve(&plain, &[], &[]), SessionWorktrees::default());
+        assert_eq!(
+            resolve(&plain, &inputs(&[], &[])),
+            SessionWorktrees::default()
+        );
         let other = repo(&base, "other");
-        let found = resolve(&plain, &[], &[edit("e", &other.join("a.txt"))]);
+        let found = resolve(&plain, &inputs(&[], &[edit("e", &other.join("a.txt"))]));
         assert_eq!(paths(&found), [other]);
     }
 }

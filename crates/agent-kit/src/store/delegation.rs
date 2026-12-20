@@ -916,14 +916,32 @@ impl Store {
         thread: &str,
         max_events_per_thread: usize,
     ) -> Result<SessionInputs> {
+        self.session_worktree_inputs_within(thread, max_events_per_thread, MAX_TOTAL_EVENTS)
+    }
+
+    fn session_worktree_inputs_within(
+        &self,
+        thread: &str,
+        max_events_per_thread: usize,
+        total_events: usize,
+    ) -> Result<SessionInputs> {
         let scope = self.scope(rusqlite::TransactionBehavior::Deferred)?;
-        let mut budget = MAX_TOTAL_EVENTS;
+        let mut budget = total_events;
+        let mut cut = false;
         let mut read = |id: &str, folder: Option<PathBuf>| -> Result<ThreadEvents> {
             let limit = max_events_per_thread.min(budget);
+            let budget_bound = budget < max_events_per_thread;
             let events: Vec<Envelope> = if limit == 0 {
+                cut |= budget_bound
+                    && self.conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = ?1)",
+                        params![id],
+                        |r| r.get::<_, bool>(0),
+                    )?;
                 Vec::new()
             } else {
                 let after = self.tail_after(id, limit)?;
+                cut |= budget_bound && after.is_some();
                 self.events(id, after, limit)?
                     .into_iter()
                     .map(|(_, envelope)| envelope)
@@ -944,24 +962,42 @@ impl Store {
         let mut inputs = SessionInputs::default();
         inputs.threads.push(read(thread, cwd_of(thread)?)?);
         if let Some(root) = self.delegation_root_of_thread(thread)? {
-            let mut rows = self.delegation_workers_of_root(&root.id)?;
-            rows.reverse();
-            inputs.workers_left_out = rows.len().saturating_sub(MAX_WORKERS);
-            rows.truncate(MAX_WORKERS);
-            for worker in rows {
-                if let Some(backing) = &worker.backing_thread_id {
-                    let folder = match lease_of(&worker.workspace_json) {
+            let total: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM delegation_workers WHERE root_id = ?1",
+                params![root.id],
+                |r| r.get(0),
+            )?;
+            inputs.workers_left_out = usize::try_from(total)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(MAX_WORKERS);
+            let mut stmt = self.conn.prepare(
+                "SELECT name, workspace_json, backing_thread_id FROM delegation_workers
+                 WHERE root_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![root.id, MAX_WORKERS as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (name, workspace_json, backing) in rows {
+                if let Some(backing) = &backing {
+                    let folder = match lease_of(&workspace_json) {
                         Some((path, _)) => Some(path),
                         None => cwd_of(backing)?,
                     };
                     inputs.threads.push(read(backing, folder)?);
                 }
                 inputs.workers.push(WorkerInput {
-                    name: worker.name,
-                    workspace_json: worker.workspace_json,
+                    name,
+                    workspace_json,
                 });
             }
         }
+        inputs.events_cut = cut;
         scope.commit()?;
         Ok(inputs)
     }
@@ -1584,6 +1620,7 @@ mod tests {
         );
         assert_eq!(inputs.workers[0].workspace_json, native.workspace_json);
         assert_eq!(inputs.workers_left_out, 0);
+        assert!(!inputs.events_cut);
         let ids: Vec<Vec<_>> = inputs
             .threads
             .iter()
@@ -1603,6 +1640,46 @@ mod tests {
         let inputs = tree.s.session_worktree_inputs("missing", 10).unwrap();
         assert!(inputs.workers.is_empty() && inputs.threads[0].events.is_empty());
         assert_eq!(inputs.threads[0].folder, None);
+    }
+
+    #[test]
+    fn session_worktree_inputs_say_when_the_total_budget_cut_events() {
+        use agent_core::event::{Envelope, ItemKind};
+        let tree = tree();
+        let item = |id: &str| Envelope::item_started(id, ItemKind::Command, "Bash", None, None);
+        for n in 0..3 {
+            tree.s
+                .append_event(&tree.root_thread, None, &item(&format!("r{n}")))
+                .unwrap();
+            tree.s
+                .append_event(&tree.child_thread, None, &item(&format!("c{n}")))
+                .unwrap();
+        }
+        let count =
+            |i: &SessionInputs| i.threads.iter().map(|t| t.events.len()).collect::<Vec<_>>();
+        let inputs = tree
+            .s
+            .session_worktree_inputs_within(&tree.root_thread, 3, 100)
+            .unwrap();
+        assert_eq!(count(&inputs), [3, 3]);
+        assert!(!inputs.events_cut);
+        let inputs = tree
+            .s
+            .session_worktree_inputs_within(&tree.root_thread, 3, 4)
+            .unwrap();
+        assert_eq!(count(&inputs), [3, 1]);
+        assert!(inputs.events_cut);
+        let inputs = tree
+            .s
+            .session_worktree_inputs_within(&tree.root_thread, 3, 3)
+            .unwrap();
+        assert_eq!(count(&inputs), [3, 0]);
+        assert!(inputs.events_cut);
+        let inputs = tree
+            .s
+            .session_worktree_inputs_within(&tree.root_thread, 2, 100)
+            .unwrap();
+        assert!(!inputs.events_cut, "the per-thread limit is not the budget");
     }
 
     #[test]

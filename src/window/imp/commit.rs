@@ -1064,7 +1064,7 @@ pub(super) mod tests {
         let own_head = git(&own, &["rev-parse", "HEAD"]);
 
         let Ok(crate::git::DiffOutcome::Ready(diff)) =
-            agent_kit::git::worktree_diff(&other, crate::diff::DiffBase::Uncommitted, None)
+            agent_kit::git::worktree_diff(&other, crate::diff::DiffBase::Uncommitted, None, None)
         else {
             panic!("the other worktree's diff");
         };

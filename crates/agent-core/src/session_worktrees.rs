@@ -50,6 +50,7 @@ pub struct SessionWorktree {
 pub struct SessionWorktrees {
     pub list: Vec<SessionWorktree>,
     pub left_out: usize,
+    pub incomplete: bool,
 }
 
 /// Joins candidates by path: the own folder first, then linked, worker, edited and created ones, at most `MAX_WORKTREES`.
@@ -75,6 +76,7 @@ pub fn merge(candidates: Vec<Candidate>) -> SessionWorktrees {
     SessionWorktrees {
         list: all,
         left_out,
+        incomplete: false,
     }
 }
 

@@ -116,15 +116,22 @@ fn off_main_taker() -> BaselineTaker {
 
 const WORKTREE_BASES_AT_ONCE: usize = 4;
 
-/// Worktrees waiting for a baseline, started at most a bounded number at a time.
+/// A snapshot to take of a worktree: its first baseline, or its state at the start of the numbered turn.
+#[derive(Debug, Clone, PartialEq)]
+enum SnapshotJob {
+    First(PathBuf),
+    Turn(PathBuf, u64),
+}
+
+/// Jobs waiting for their turn, started at most a bounded number at a time.
 #[derive(Debug)]
-struct BaselineQueue {
-    waiting: VecDeque<PathBuf>,
+struct BaselineQueue<T> {
+    waiting: VecDeque<T>,
     running: usize,
     limit: usize,
 }
 
-impl BaselineQueue {
+impl<T> BaselineQueue<T> {
     /// An empty queue running at most `limit` at once.
     fn new(limit: usize) -> Self {
         Self {
@@ -134,30 +141,36 @@ impl BaselineQueue {
         }
     }
 
-    /// Queues `path` and returns those that may start now.
-    fn push(&mut self, path: PathBuf) -> Vec<PathBuf> {
-        self.waiting.push_back(path);
+    /// Queues `job` and returns those that may start now.
+    fn push(&mut self, job: T) -> Vec<T> {
+        self.waiting.push_back(job);
         self.startable()
     }
 
     /// Marks one baseline finished and returns those that may start now.
-    fn finished(&mut self) -> Vec<PathBuf> {
+    fn finished(&mut self) -> Vec<T> {
         self.running = self.running.saturating_sub(1);
         self.startable()
     }
 
-    /// Takes waiting paths while there is room, counting them as running.
-    fn startable(&mut self) -> Vec<PathBuf> {
+    /// Takes waiting jobs while there is room, counting them as running.
+    fn startable(&mut self) -> Vec<T> {
         let mut start = Vec::new();
         while self.running < self.limit {
-            let Some(path) = self.waiting.pop_front() else {
+            let Some(job) = self.waiting.pop_front() else {
                 break;
             };
             self.running += 1;
-            start.push(path);
+            start.push(job);
         }
         start
     }
+}
+
+/// One worktree's snapshots from the start of the current turn and of the one before.
+struct TurnSnapshots {
+    current: Rc<BaseSlot>,
+    last: Option<Rc<BaseSlot>>,
 }
 
 /// The diff plumbing of one thread.
@@ -172,8 +185,12 @@ pub(super) struct ThreadDiffs {
     /// none taken, skipped or pruned moves it.
     session: RefCell<Option<Rc<BaseSlot>>>,
     worktree_bases: RefCell<HashMap<PathBuf, Rc<BaseSlot>>>,
-    worktree_queue: RefCell<BaselineQueue>,
+    worktree_queue: RefCell<BaselineQueue<SnapshotJob>>,
+    turn_snapshots: RefCell<HashMap<PathBuf, TurnSnapshots>>,
+    /// Counts the turns started, so a snapshot answering late is not taken for a later turn's.
+    turn_epoch: Cell<u64>,
     worktree_taker: RefCell<BaselineTaker>,
+    settle_waiters: RefCell<Vec<tokio::sync::oneshot::Sender<()>>>,
     in_turn: Cell<bool>,
     toast: Toast,
     /// Itself, so the async halves of the [`DiffSource`] methods can keep it alive.
@@ -197,7 +214,10 @@ impl ThreadDiffs {
             session: RefCell::default(),
             worktree_bases: RefCell::default(),
             worktree_queue: RefCell::new(BaselineQueue::new(WORKTREE_BASES_AT_ONCE)),
+            turn_snapshots: RefCell::default(),
+            turn_epoch: Cell::new(0),
             worktree_taker: RefCell::new(off_main_taker()),
+            settle_waiters: RefCell::default(),
             in_turn: Cell::new(false),
             toast,
             remote: agent_core::remote::is_remote_cwd(dir),
@@ -241,6 +261,7 @@ impl ThreadDiffs {
                 *session = Some(slot.clone());
             }
         }
+        self.snapshot_worktrees_for_turn();
         let (dir, key, label) = (self.dir.clone(), self.key, self.label.clone());
         glib::MainContext::default().spawn_local(async move {
             let taken = gtk4::gio::spawn_blocking(move || {
@@ -303,6 +324,7 @@ impl ThreadDiffs {
             if let Some(slot) = known {
                 if let Some(rev) = commit.filter(|_| slot.pending()) {
                     *slot.state.borrow_mut() = BaseState::Ready(TurnBase { toplevel, rev });
+                    self.wake_settled();
                 }
                 continue;
             }
@@ -317,17 +339,85 @@ impl ThreadDiffs {
                 self.worktree_bases
                     .borrow_mut()
                     .insert(toplevel.clone(), slot);
-                start.extend(self.worktree_queue.borrow_mut().push(toplevel));
+                start.extend(
+                    self.worktree_queue
+                        .borrow_mut()
+                        .push(SnapshotJob::First(toplevel)),
+                );
             }
         }
-        for toplevel in start {
-            self.take_worktree_base(toplevel);
+        for job in start {
+            self.run_snapshot(job);
         }
     }
 
-    /// Takes one worktree's baseline off the main thread, then starts the next one waiting while this thread lives.
-    fn take_worktree_base(&self, toplevel: PathBuf) {
-        let Some(slot) = self.worktree_bases.borrow().get(&toplevel).cloned() else {
+    /// Queues a snapshot of every known other worktree for the turn that just began, the previous one's becoming the last.
+    fn snapshot_worktrees_for_turn(&self) {
+        let epoch = self.turn_epoch.get() + 1;
+        self.turn_epoch.set(epoch);
+        let mut known: Vec<PathBuf> = self.worktree_bases.borrow().keys().cloned().collect();
+        known.sort();
+        let mut start = Vec::new();
+        for toplevel in known {
+            let slot = Rc::new(BaseSlot::default());
+            match self.turn_snapshots.borrow_mut().entry(toplevel.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let entry = entry.get_mut();
+                    entry.last = Some(std::mem::replace(&mut entry.current, slot));
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(TurnSnapshots {
+                        current: slot,
+                        last: None,
+                    });
+                }
+            }
+            start.extend(
+                self.worktree_queue
+                    .borrow_mut()
+                    .push(SnapshotJob::Turn(toplevel, epoch)),
+            );
+        }
+        for job in start {
+            self.run_snapshot(job);
+        }
+    }
+
+    /// The snapshot of the worktree at `toplevel` taken at the start of the last finished turn.
+    pub(super) fn worktree_last_turn(&self, toplevel: &Path) -> Option<String> {
+        let snapshots = self.turn_snapshots.borrow();
+        let entry = snapshots.get(toplevel)?;
+        let slot = if self.in_turn.get() {
+            entry.last.as_ref()?
+        } else {
+            &entry.current
+        };
+        slot.ready().map(|base| base.rev)
+    }
+
+    /// Takes one snapshot off the main thread, then starts the next one waiting while this thread lives.
+    fn run_snapshot(&self, job: SnapshotJob) {
+        let (toplevel, epoch, slot) = match &job {
+            SnapshotJob::First(top) => (
+                top.clone(),
+                None,
+                self.worktree_bases.borrow().get(top).cloned(),
+            ),
+            SnapshotJob::Turn(top, epoch) => (
+                top.clone(),
+                Some(*epoch),
+                self.turn_snapshots
+                    .borrow()
+                    .get(top)
+                    .map(|entry| entry.current.clone())
+                    .filter(|_| self.turn_epoch.get() == *epoch),
+            ),
+        };
+        let Some(slot) = slot else {
+            let next = self.worktree_queue.borrow_mut().finished();
+            for job in next {
+                self.run_snapshot(job);
+            }
             return;
         };
         let taken = (self.worktree_taker.borrow())(toplevel.clone());
@@ -344,13 +434,16 @@ impl ThreadDiffs {
                     BaseState::Unavailable
                 }
             };
-            if slot.pending() {
+            let current =
+                epoch.is_none_or(|e| me.upgrade().is_some_and(|d| d.turn_epoch.get() == e));
+            if slot.pending() && current {
                 *slot.state.borrow_mut() = state;
             }
             let Some(me) = me.upgrade() else { return };
+            me.wake_settled();
             let next = me.worktree_queue.borrow_mut().finished();
-            for toplevel in next {
-                me.take_worktree_base(toplevel);
+            for job in next {
+                me.run_snapshot(job);
             }
         });
     }
@@ -364,19 +457,44 @@ impl ThreadDiffs {
             .map(|base| base.rev)
     }
 
-    /// Waits, at most a bounded time, until no noted worktree's baseline is still being taken.
+    /// Whether any noted worktree's first baseline is still being taken.
+    fn worktree_bases_pending(&self) -> bool {
+        self.worktree_bases
+            .borrow()
+            .values()
+            .any(|slot| slot.pending())
+    }
+
+    /// Whether the worktree at `toplevel` was noted and its first baseline is still being taken.
+    pub(super) fn worktree_base_pending(&self, toplevel: &Path) -> bool {
+        self.worktree_bases
+            .borrow()
+            .get(toplevel)
+            .is_some_and(|slot| slot.pending())
+    }
+
+    /// Resolves once no noted worktree's first baseline is still being taken, or this thread is gone.
     pub(super) fn worktree_bases_settled(&self) -> impl std::future::Future<Output = ()> + 'static {
-        let me = self.me.clone();
+        let waiting = self.worktree_bases_pending().then(|| {
+            let (send, answer) = tokio::sync::oneshot::channel();
+            self.settle_waiters.borrow_mut().push(send);
+            answer
+        });
         async move {
-            wait_until(BASE_WAIT, Duration::from_millis(100), move || {
-                me.upgrade().is_none_or(|d| {
-                    d.worktree_bases
-                        .borrow()
-                        .values()
-                        .all(|slot| !slot.pending())
-                })
-            })
-            .await;
+            if let Some(answer) = waiting {
+                let _ = answer.await;
+            }
+        }
+    }
+
+    /// Wakes every settle waiter once no first baseline is pending.
+    fn wake_settled(&self) {
+        if self.worktree_bases_pending() {
+            return;
+        }
+        let waiters = std::mem::take(&mut *self.settle_waiters.borrow_mut());
+        for waiter in waiters {
+            let _ = waiter.send(());
         }
     }
 
@@ -643,7 +761,7 @@ mod tests {
         assert!(queue.finished().is_empty());
         assert_eq!(queue.running, 0);
         assert_eq!(queue.push(p("e")), vec![p("e")]);
-        assert_eq!(BaselineQueue::new(0).limit, 1);
+        assert_eq!(BaselineQueue::<PathBuf>::new(0).limit, 1);
     }
 
     #[test]
@@ -675,6 +793,18 @@ mod tests {
         let remote = ThreadDiffs::new("ssh://box/repo", 1, "test", Rc::new(|_| {}));
         remote.note_worktrees(vec![(PathBuf::from("/w/x"), Some("abc".into()))]);
         assert!(remote.known_worktrees().is_empty());
+    }
+
+    fn ready_slot(
+        d: &ThreadDiffs,
+        toplevel: &str,
+        which: fn(&TurnSnapshots) -> Option<&Rc<BaseSlot>>,
+    ) -> Option<String> {
+        d.turn_snapshots
+            .borrow()
+            .get(Path::new(toplevel))
+            .and_then(|e| which(e).and_then(|s| s.ready()))
+            .map(|b| b.rev)
     }
 
     type Answer = Result<Option<String>, String>;
@@ -813,6 +943,61 @@ mod tests {
         );
     }
 
+    /// Spawns `wait` on the default context and returns whether it has finished.
+    fn watch(wait: impl std::future::Future<Output = ()> + 'static) -> Rc<Cell<bool>> {
+        let done = Rc::new(Cell::new(false));
+        let flag = done.clone();
+        glib::MainContext::default().spawn_local(async move {
+            wait.await;
+            flag.set(true);
+        });
+        settle();
+        done
+    }
+
+    #[test]
+    fn settling_waits_for_every_first_baseline_and_no_longer() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        assert!(watch(d.worktree_bases_settled()).get(), "nothing pending");
+        d.note_worktrees(noted(&["/w/a", "/w/b"]));
+        settle();
+        let done = watch(d.worktree_bases_settled());
+        assert!(d.worktree_base_pending(Path::new("/w/a")));
+        gates.answer("/w/a", Ok(Some("abc".into())));
+        assert!(!done.get(), "one still pending");
+        gates.answer("/w/b", Err("failed".into()));
+        assert!(done.get());
+        assert!(!d.worktree_base_pending(Path::new("/w/b")));
+    }
+
+    #[test]
+    fn settling_ends_when_a_lease_fills_the_slot_or_the_thread_goes() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/a"]));
+        settle();
+        let done = watch(d.worktree_bases_settled());
+        d.note_worktrees(vec![(PathBuf::from("/w/a"), Some("c0ffee".into()))]);
+        settle();
+        assert!(done.get(), "a lease's commit settles it");
+
+        let d = diffs();
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/never"]));
+        settle();
+        let done = watch(d.worktree_bases_settled());
+        assert!(!done.get());
+        drop(d);
+        settle();
+        assert!(
+            done.get(),
+            "a snapshot that never answers ends the wait with its thread"
+        );
+    }
+
     #[test]
     fn a_relative_path_to_open_is_the_threads_not_the_repository_roots() {
         assert_eq!(path_to_open("/repo/sub", "a.rs"), "/repo/sub/a.rs");
@@ -923,5 +1108,99 @@ mod tests {
         assert!(Rc::ptr_eq(&before, &after));
         d.turn_ended();
         assert!(!d.in_turn.get());
+    }
+
+    #[test]
+    fn the_current_turns_snapshot_becomes_the_last_at_the_next_turn_start() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(vec![(PathBuf::from("/w/a"), Some("lease".into()))]);
+        assert_eq!(d.worktree_last_turn(Path::new("/w/a")), None);
+        d.turn_started(false);
+        settle();
+        assert_eq!(gates.asked(), paths(&["/w/a"]));
+        gates.answer("/w/a", Ok(Some("one".into())));
+        d.turn_ended();
+        assert_eq!(
+            d.worktree_last_turn(Path::new("/w/a")).as_deref(),
+            Some("one")
+        );
+        d.turn_started(false);
+        settle();
+        assert_eq!(
+            d.worktree_last_turn(Path::new("/w/a")).as_deref(),
+            Some("one")
+        );
+        gates.answer("/w/a", Ok(Some("two".into())));
+        assert_eq!(
+            d.worktree_last_turn(Path::new("/w/a")).as_deref(),
+            Some("one")
+        );
+        d.turn_ended();
+        assert_eq!(
+            d.worktree_last_turn(Path::new("/w/a")).as_deref(),
+            Some("two")
+        );
+        assert_eq!(d.worktree_last_turn(Path::new("/w/other")), None);
+        assert_eq!(
+            ready_slot(&d, "/w/a", |e| e.last.as_ref()).as_deref(),
+            Some("one")
+        );
+    }
+
+    #[test]
+    fn a_snapshot_answering_after_the_next_turn_started_is_not_recorded_and_stale_jobs_are_skipped()
+    {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        let all = ["/w/0", "/w/1", "/w/2", "/w/3"];
+        d.note_worktrees(
+            all.iter()
+                .map(|p| (PathBuf::from(p), Some("l".into())))
+                .collect(),
+        );
+        for _ in 0..3 {
+            d.turn_started(false);
+            d.turn_ended();
+        }
+        settle();
+        assert_eq!(
+            gates.asked(),
+            paths(&all),
+            "the first turn's four run, the rest wait"
+        );
+        gates.answer("/w/0", Ok(Some("late".into())));
+        assert_eq!(
+            gates.asked().len(),
+            5,
+            "the second turn's jobs were skipped"
+        );
+        assert_eq!(gates.asked().last(), Some(&PathBuf::from("/w/0")));
+        assert_eq!(d.worktree_last_turn(Path::new("/w/0")), None);
+        assert_eq!(ready_slot(&d, "/w/0", |e| e.last.as_ref()), None);
+        gates.answer("/w/0", Ok(Some("third".into())));
+        assert_eq!(
+            d.worktree_last_turn(Path::new("/w/0")).as_deref(),
+            Some("third")
+        );
+    }
+
+    #[test]
+    fn a_turn_snapshot_that_failed_or_never_came_says_nothing_and_a_dropped_thread_is_fine() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(vec![(PathBuf::from("/w/a"), Some("lease".into()))]);
+        d.turn_started(false);
+        settle();
+        gates.answer("/w/a", Err("git failed".into()));
+        d.turn_ended();
+        assert_eq!(d.worktree_last_turn(Path::new("/w/a")), None);
+        d.turn_started(false);
+        settle();
+        drop(d);
+        gates.answer("/w/a", Ok(Some("orphan".into())));
     }
 }

@@ -1682,6 +1682,38 @@ fn kinds_of_question() -> Vec<Envelope> {
     .request("kinds")]
 }
 
+/// A focused option's preview shows in the styled transcript, beside the options in a wide
+/// window and below them in a narrow one, with no GTK warning.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_a_question_preview_shows_in_the_transcript_at_both_widths() {
+    let ctx = crate::testutil::native_init();
+    let preview =
+        "Backlog outline\n  Epic A\n    T-1  Load the store   [3]\n    T-2  Save drafts      [5]";
+    let mut history = kinds_of_question();
+    if let Event::QuestionRequested { questions, .. } = &mut history[0].event {
+        questions[0].options[0].preview = Some(preview.into());
+    }
+    for width in [900, 420] {
+        let warnings = crate::testutil::GtkWarningCapture::start();
+        let (window, view) = shown_view(width, &history, &ctx);
+        let first: gtk4::ToggleButton =
+            crate::testutil::find_all_by_class(view.upcast_ref(), "option-button").remove(0);
+        first.grab_focus();
+        settle(&ctx);
+        let shown: Vec<String> = crate::testutil::find_all::<gtk4::Label>(view.upcast_ref())
+            .iter()
+            .filter(|l| l.is_mapped())
+            .map(|l| l.text().to_string())
+            .collect();
+        assert!(shown.iter().any(|t| t == preview), "{width}px: {shown:?}");
+        crate::testutil::capture_window(&window, &format!("question-preview-styled-{width}"));
+        assert_eq!(warnings.take(), Vec::<String>::new(), "{width}px");
+        window.destroy();
+        settle(&ctx);
+    }
+}
+
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_question_options_read_as_radio_or_check_boxes() {
@@ -1733,6 +1765,8 @@ fn native_question_options_read_as_radio_or_check_boxes() {
     assert!(multi[0].is_active() && multi[2].is_active() && !multi[1].is_active());
     assert!(checked(&multi[0]) && checked(&multi[2]) && !checked(&multi[1]));
     assert!(send.is_sensitive());
+    crate::testutil::settle(&ctx);
+    crate::testutil::capture_window(&window, "question-kinds");
     multi[0].emit_clicked();
     multi[2].emit_clicked();
     assert!(!send.is_sensitive(), "nothing is chosen for the second");

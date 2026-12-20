@@ -4629,6 +4629,7 @@ pub(crate) mod tests {
                 let flow_bounds = flow.compute_bounds(&window).expect("flow bounds");
                 assert!(bounds.y() >= flow_bounds.y() + flow_bounds.height() - 0.5);
             }
+            crate::testutil::capture_window(&window, &format!("question-preview-{width}"));
         }
         window.destroy();
         crate::testutil::settle(&ctx);

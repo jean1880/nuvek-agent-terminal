@@ -166,7 +166,9 @@ mod imp {
             match &side {
                 None => place(&main, 0, 0, width, height),
                 Some(side) if plan.beside => {
-                    place(&main, 0, 0, plan.main_w, height);
+                    // Each at its own height: a tall preview never stretches the options.
+                    let main_h = size(&main, v, plan.main_w).1.min(height);
+                    place(&main, 0, 0, plan.main_w, main_h);
                     let side_h = size(side, v, plan.side_w).1.min(height);
                     place(side, plan.main_w + GAP, 0, plan.side_w, side_h);
                 }

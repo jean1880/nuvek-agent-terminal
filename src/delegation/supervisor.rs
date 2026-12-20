@@ -4804,6 +4804,15 @@ impl Supervisor {
             })
             .unwrap_or(Mode::Plan)
     }
+    /// Whether `worker`'s root thread is in dangerous permissive mode now (its live session's
+    /// mode, never a stored one: a root without a session answers nothing).
+    pub(super) fn root_bypass(&self, worker: &WorkerId) -> bool {
+        let state = self.state.borrow();
+        let root = state.workers.get(worker).map(|w| w.root.clone());
+        root.and_then(|root| state.workers.get(&root))
+            .and_then(|r| r.session())
+            .is_some_and(|s| s.effective_mode() == Mode::Bypass)
+    }
     /// Tells the thread's views that `from` sent `to` a task or a message.
     pub(super) fn notify_spoke(&self, from: &WorkerId, to: &WorkerId) {
         let hearing: Vec<_> = {

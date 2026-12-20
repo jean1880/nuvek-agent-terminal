@@ -541,6 +541,9 @@ impl ChildAuthority {
 }
 
 impl ApprovalGate for ChildAuthority {
+    fn root_bypass(&self) -> bool {
+        self.live().root_bypass
+    }
     fn judge(&self, tool: &str, input: &Value, cwd: Option<&str>) -> GateVerdict {
         let verdict = self.decide(tool, input, cwd);
         // The tool name and the reason only: the input may carry file contents or commands.
@@ -625,6 +628,7 @@ mod tests {
             valid,
             bootstrap,
             parent_mode,
+            root_bypass: false,
         }
     }
 

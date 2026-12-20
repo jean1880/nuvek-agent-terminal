@@ -201,8 +201,11 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   with who it came from. **Show in Conversation**, under each one and in the viewer, goes to the
   message or step it came with; for a delegated sub-agent's image it opens that sub-agent's
   steps at the right one, in an earlier run too. An image from further back than the thread has
-  loaded opens the stored conversation around it in a dialog, to read only. In a thread on
-  another machine, `/images` opens them in a dialog.
+  loaded opens the stored conversation around it in a dialog, to read only. The **×** under an
+  image dismisses it from this page only (the conversation and the stored image are untouched;
+  **Undo** in the toast brings it back), and **Show Dismissed** by the count restores them all.
+  Dismissals are kept per thread and go with it. In a thread on another machine, `/images`
+  opens them in a dialog.
 - **Saved prompts.** Instructions you repeat ("review {file} for race conditions") are listed
   after `/` in the composer, marked *prompt*. Choosing one puts its text in the draft, with
   `{file}`, `{branch}`, `{selection}` and `{folder}` filled in from the thread, and the first

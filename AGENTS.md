@@ -496,7 +496,12 @@ Architectural mandates, standards, and workflows for this codebase.
     opens the worker's inspector on exactly that run at that step, and when the loaded history
     does not reach it, opens the stored events around it (`Store::events_around`, bounded, that
     run's only) in a read-only dialog with a reducer of its own: nothing there is answered and no
-    file is opened. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
+    file is opened. The page is a recycling `gtk4::GridView` (only the tiles on show exist, and
+    a new list is spliced in by `image_dismissal::splices`, never rebuilt); its Dismiss takes an
+    image off the page and the viewer's steps only (the conversation and the blob stay), with
+    Undo and Show Dismissed, the set kept by `image_dismissal::key` in the `meta` key
+    `thread_dismissed_images:<thread>` (in `thread_meta_keys`, so it goes with its thread; at
+    most `MAX_DISMISSED_IMAGES`), read once with the first list. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
     `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
     loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
     `tool_policy.rs` (shared tool classification, path checks, approval-card wording, event
@@ -691,11 +696,23 @@ Architectural mandates, standards, and workflows for this codebase.
   Codex `never` + `dangerFullAccess`; agy refuses it (it already runs forced, which is not this
   mode: see the agy rule above).
   It never propagates to a delegated worker (its task mode stays inside the root's safe mode), but
-  while the root is in it, the root's view answers each live worker approval that offers Allow
-  (`allow_worker_requests`): once, keeping no rule, through the shelf's own route, so the worker's
-  inherited authority is re-checked at the answer. Questions and forms still wait for the user.
-  It stays last in the picker, below its divider. The session tests
+  while the root is in it (`LiveAuthority::root_bypass`, the root session's live mode), the
+  worker's own session answers each approval that offers Allow before it is shown: once, keeping
+  no rule, its inherited authority re-checked at the answer (`child_answer`). A worker card
+  already shown when the root enters the mode is answered by the root's view
+  (`allow_worker_requests`) through the shelf's own route. Questions and forms still wait for the
+  user. It stays last in the picker, below its divider. The session tests
   `dangerous_permissive_mode_*` prove these.
+- **The app's own answers come before anything is shown**: an approval the app answers itself
+  (a session or saved rule, Accept edits, dangerous permissive mode, the bridge's own calls, a
+  checked Codex permission request in that mode, a worker's request while its root is in it) is
+  answered before its card is emitted (`Inner::answer_before_shown`): what the answer emits about
+  the request is held back, and when it is an Allow nothing about the request is emitted at all,
+  so no card is drawn, stored, counted in the sidebar, notified, toasted or announced (the call's
+  own item still shows). Any other outcome (nothing sent, a denial by inherited authority) emits
+  the card and then that outcome, so the user sees it and can answer one left open. Never add an
+  automatic answer that runs after its card is emitted.
+  `auto_answers_tests` prove it.
 - **Every persisted or injected text is redacted**: the store scrubs every
   event (`scrub_envelope`) and title, and every handoff (cross-agent switch,
   fork, compact-by-handoff, brief) goes through `agent_core::redact` and the

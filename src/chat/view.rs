@@ -31,6 +31,7 @@ mod form_card;
 mod form_draft;
 mod git_card;
 mod header;
+mod image_dismissal;
 mod image_gallery;
 mod images;
 mod interruption;

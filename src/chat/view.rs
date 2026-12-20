@@ -18,6 +18,7 @@ mod activity_map;
 mod activity_panel;
 mod activity_summary;
 mod background;
+mod beside;
 mod card_canvas;
 mod cards;
 mod composer;
@@ -1990,10 +1991,15 @@ impl Inner {
                 // The decision is made: typing goes back to the composer, not the spent card.
                 self.composer.grab_focus();
             }
-            RowEvent::Answer { request, answers } => {
+            RowEvent::Answer {
+                request,
+                answers,
+                annotations,
+            } => {
                 let changes = self.model.borrow_mut().mark_questions_sent(&request);
                 self.handle(changes);
-                self.backend.answer_questions(&request, answers);
+                self.backend
+                    .answer_questions(&request, answers, annotations);
                 self.composer.grab_focus();
             }
             RowEvent::Form {
@@ -3824,8 +3830,13 @@ pub(crate) mod tests {
         fn respond_approval(&self, request: &str, decision: Decision) {
             self.session.respond_approval(request, decision);
         }
-        fn answer_questions(&self, request: &str, answers: serde_json::Value) {
-            self.session.answer_questions(request, answers);
+        fn answer_questions(
+            &self,
+            request: &str,
+            answers: serde_json::Value,
+            annotations: Option<serde_json::Value>,
+        ) {
+            self.session.answer_questions(request, answers, annotations);
         }
         fn switch(&self, driver: Driver, model: Option<String>, effort: Option<String>) {
             self.session.switch(driver, model, effort);
@@ -4018,7 +4029,7 @@ pub(crate) mod tests {
                 .borrow_mut()
                 .push((request.to_owned(), decision));
         }
-        fn answer_questions(&self, _: &str, _: serde_json::Value) {
+        fn answer_questions(&self, _: &str, _: serde_json::Value, _: Option<serde_json::Value>) {
             assert!(
                 !self.panic_on_answer.get(),
                 "a reply question is answered by a prompt, never over the protocol"
@@ -5562,6 +5573,7 @@ pub(crate) mod tests {
                         .map(|o| QuestionOption {
                             label: (*o).into(),
                             description: None,
+                            preview: None,
                         })
                         .collect(),
                     multi_select: false,

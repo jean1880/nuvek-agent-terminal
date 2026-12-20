@@ -5661,6 +5661,7 @@ mod tests {
                     .map(|o| agent_core::event::QuestionOption {
                         label: (*o).into(),
                         description: None,
+                        preview: None,
                     })
                     .collect(),
                 multi_select: false,

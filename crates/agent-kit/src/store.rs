@@ -7191,6 +7191,38 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_in_a_question_options_preview_is_masked_when_stored() {
+        let s = store();
+        let t = s.create_thread("/", None).expect("t");
+        let secret = format!("ghp_{}", "a".repeat(32));
+        let option = |label: &str, preview: Option<String>| agent_core::event::QuestionOption {
+            label: label.to_owned(),
+            description: None,
+            preview,
+        };
+        let env = Envelope::new(Event::QuestionRequested {
+            source: Default::default(),
+            questions: vec![agent_core::event::Question {
+                id: "q0".into(),
+                header: "Config".into(),
+                question: "Which file?".into(),
+                options: vec![
+                    option("env", Some(format!("TOKEN={secret}\nname=demo"))),
+                    option("none", None),
+                ],
+                multi_select: false,
+            }],
+        })
+        .request("r1");
+        s.append_event(&t, None, &env).expect("append");
+        let stored = s.events(&t, None, 10).expect("events");
+        let json = serde_json::to_string(&stored).expect("json");
+        assert!(!json.contains(&secret), "the token was stored: {json}");
+        assert!(json.contains("****aaaa"), "{json}");
+        assert!(json.contains("name=demo"), "the rest is kept: {json}");
+    }
+
+    #[test]
     fn numeric_usage_and_boolean_flags_remain_typed_without_configured_credentials() {
         let usage = agent_core::event::Usage {
             input_tokens: Some(1234567890),

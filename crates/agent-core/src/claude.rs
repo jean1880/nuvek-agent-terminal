@@ -1546,7 +1546,11 @@ impl Adapter for ClaudeAdapter {
                 }
                 line
             }
-            Command::Answer { request, answers } => {
+            Command::Answer {
+                request,
+                answers,
+                annotations,
+            } => {
                 let input = self
                     .pending
                     .get(&request)
@@ -1557,6 +1561,12 @@ impl Adapter for ClaudeAdapter {
                     _ => Map::new(),
                 };
                 merged.insert("answers".to_owned(), answers);
+                // Only when a question has something to carry: no empty `annotations` key.
+                if let Some(annotations) =
+                    annotations.filter(|a| a.as_object().is_some_and(|m| !m.is_empty()))
+                {
+                    merged.insert("annotations".to_owned(), annotations);
+                }
                 self.answer_line(&request, Decision::Allow, Some(Value::Object(merged)), None)?
             }
             Command::SetModel { model, effort } => {
@@ -2142,6 +2152,9 @@ fn questions_of(input: &Value) -> Vec<Question> {
                 .map(|o| QuestionOption {
                     label: str_of(o, "label").unwrap_or_default().to_owned(),
                     description: str_of(o, "description").map(str::to_owned),
+                    preview: str_of(o, "preview")
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned),
                 })
                 .collect(),
             multi_select: q
@@ -3277,6 +3290,7 @@ mod tests {
             Command::Answer {
                 request: "r1".into(),
                 answers: json!({"Which?": "A"}),
+                annotations: None,
             },
         );
         assert_eq!(sent["response"]["response"]["behavior"], "allow");
@@ -3285,6 +3299,66 @@ mod tests {
             json!({"Which?": "A"})
         );
         assert!(sent["response"]["response"]["updatedInput"]["questions"].is_array());
+        assert!(
+            sent["response"]["response"]["updatedInput"]
+                .get("annotations")
+                .is_none(),
+            "no annotations when there is neither a preview nor a note"
+        );
+    }
+
+    const ASK_PREVIEW: &str = include_str!("../tests/fixtures/claude-ask-question-preview.ndjson");
+
+    #[test]
+    fn an_options_preview_is_read_whole_from_the_stream() {
+        let (_, out) = replay(ASK_PREVIEW);
+        let questions = out
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::QuestionRequested { questions, .. } => Some(questions),
+                _ => None,
+            })
+            .expect("a question");
+        let preview = questions[0].options[0].preview.as_deref().expect("preview");
+        assert_eq!(preview.lines().count(), 20);
+        assert!(preview.starts_with("Backlog outline\n"));
+        assert!(preview.contains("\n  T-203  Resume after an interruption     [8]\n"));
+        assert!(preview.ends_with("Review: after each epic"));
+        assert_eq!(questions[0].options[1].preview, None);
+    }
+
+    #[test]
+    fn an_answer_sends_annotations_only_when_there_is_something_to_say() {
+        let answer = |annotations: Option<Value>| {
+            let (mut a, _) = replay(ASK_PREVIEW);
+            let sent = written(
+                &mut a,
+                Command::Answer {
+                    request: "ask-1".into(),
+                    answers: json!({"How should the backlog be laid out?": "By epic"}),
+                    annotations,
+                },
+            );
+            sent["response"]["response"]["updatedInput"].clone()
+        };
+        let q = "How should the backlog be laid out?";
+
+        // A note, with no preview.
+        let sent = answer(Some(json!({q: {"notes": "Keep it short"}})));
+        assert_eq!(sent["annotations"][q]["notes"], "Keep it short");
+        assert!(sent["annotations"][q].get("preview").is_none());
+        assert_eq!(sent["answers"][q], "By epic");
+        assert!(sent["questions"].is_array());
+
+        // The chosen option's preview.
+        let sent = answer(Some(json!({q: {"preview": "Backlog outline"}})));
+        assert_eq!(sent["annotations"][q]["preview"], "Backlog outline");
+        assert!(sent["annotations"][q].get("notes").is_none());
+
+        // Neither: no `annotations` key at all, whether none or an empty map was given.
+        for none in [None, Some(json!({}))] {
+            assert!(answer(none).get("annotations").is_none());
+        }
     }
 
     #[test]

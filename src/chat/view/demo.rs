@@ -608,7 +608,7 @@ impl ChatBackend for DemoBackend {
         true
     }
 
-    fn answer_questions(&self, request: &str, answers: Value) {
+    fn answer_questions(&self, request: &str, answers: Value, _annotations: Option<Value>) {
         let summary = answers
             .as_object()
             .map(|m| {
@@ -1064,10 +1064,15 @@ fn script() -> Vec<Step> {
                         QuestionOption {
                             label: "Drop before persist".into(),
                             description: Some("Fast, no processes".into()),
+                            preview: Some(
+                                "test crash_before_persist() {\n    let store = Store::in_memory();\n    store.begin();\n    drop(store);        // no commit\n    assert!(reopen().is_empty());\n}"
+                                    .into(),
+                            ),
                         },
                         QuestionOption {
                             label: "Kill a child process".into(),
                             description: Some("Closest to a real crash".into()),
+                            preview: None,
                         },
                     ],
                     multi_select: false,
@@ -1080,14 +1085,17 @@ fn script() -> Vec<Step> {
                         QuestionOption {
                             label: "Config::save".into(),
                             description: None,
+                            preview: None,
                         },
                         QuestionOption {
                             label: "Legacy migration".into(),
                             description: None,
+                            preview: None,
                         },
                         QuestionOption {
                             label: "Theme export".into(),
                             description: None,
+                            preview: None,
                         },
                     ],
                     multi_select: true,

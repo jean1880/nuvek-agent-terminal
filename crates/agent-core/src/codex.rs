@@ -1811,6 +1811,7 @@ impl CodexAdapter {
                             Some(QuestionOption {
                                 label,
                                 description: s(option, "description").map(str::to_owned),
+                                preview: None,
                             })
                         })
                         .collect(),
@@ -3085,7 +3086,9 @@ impl Adapter for CodexAdapter {
                     decision == Decision::Cancel,
                 ))
             }
-            Command::Answer { request, answers } => {
+            Command::Answer {
+                request, answers, ..
+            } => {
                 let Some(question) = self.questions.get(&request).cloned() else {
                     return Err(AdapterError::Invalid(format!(
                         "no pending Codex question {request}"
@@ -7347,7 +7350,8 @@ mod tests {
         assert!(a
             .encode(Command::Answer {
                 request: key,
-                answers: json!({"Continue?": "Yes"})
+                answers: json!({"Continue?": "Yes"}),
+                annotations: None
             })
             .is_ok());
         a.feed(&completed.replace("th-1", "child"));
@@ -7481,6 +7485,7 @@ mod tests {
             a.encode(Command::Answer {
                 request: request.clone(),
                 answers: json!({"Start the preview?": "Allow"}),
+                annotations: None,
             })
             .expect("answer"),
         );
@@ -7492,6 +7497,7 @@ mod tests {
             a.encode(Command::Answer {
                 request,
                 answers: json!({"Start the preview?": "Allow"}),
+                annotations: None,
             }),
             Err(AdapterError::Invalid(_))
         ));
@@ -7510,6 +7516,7 @@ mod tests {
                 options: vec![QuestionOption {
                     label: "Yes".into(),
                     description: Some("Continue".into()),
+                    preview: None,
                 }],
                 multi_select: false,
             })
@@ -7548,6 +7555,7 @@ mod tests {
         let answer = one_write(a.encode(Command::Answer {
             request: ev[0].request.clone().expect("request"),
             answers: json!({"Continue?": "Yes", "Continue? (2)": "No", "Continue? (3)": "Other"}),
+                annotations: None,
         }).expect("answer"));
         assert_eq!(
             answer,
@@ -7608,6 +7616,7 @@ mod tests {
             a.encode(Command::Answer {
                 request: ev[0].request.clone().expect("request"),
                 answers: Value::Object(answers),
+                annotations: None,
             })
             .expect("answer"),
         );
@@ -7682,7 +7691,8 @@ mod tests {
         assert!(matches!(
             a.encode(Command::Answer {
                 request: "r".into(),
-                answers: Value::Null
+                answers: Value::Null,
+                annotations: None
             }),
             Err(AdapterError::Invalid(_))
         ));

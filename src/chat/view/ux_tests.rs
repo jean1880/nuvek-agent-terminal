@@ -231,10 +231,12 @@ fn native_ux_matrix() {
                         QuestionOption {
                             label: "o".repeat(300),
                             description: Some("d".repeat(300)),
+                            preview: None,
                         },
                         QuestionOption {
                             label: "Short".into(),
                             description: None,
+                            preview: None,
                         },
                     ],
                     multi_select: false,
@@ -527,10 +529,12 @@ fn native_click_matrix() {
                 QuestionOption {
                     label: "First".into(),
                     description: Some("The quick one".into()),
+                    preview: None,
                 },
                 QuestionOption {
                     label: "Second".into(),
                     description: None,
+                    preview: None,
                 },
             ],
             multi_select: false,
@@ -1084,6 +1088,7 @@ fn native_quick_reply_chips_fill_the_composer_and_send_nothing() {
                         .map(|o| QuestionOption {
                             label: (*o).into(),
                             description: None,
+                            preview: None,
                         })
                         .collect(),
                     multi_select: false,
@@ -1651,6 +1656,7 @@ fn kinds_of_question() -> Vec<Envelope> {
             .map(|l| QuestionOption {
                 label: (*l).to_owned(),
                 description: None,
+                preview: None,
             })
             .collect()
     };

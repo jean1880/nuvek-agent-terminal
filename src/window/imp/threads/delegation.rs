@@ -361,11 +361,12 @@ pub(super) fn worker_action(slot: &SessionSlot, action: WorkerAction) -> bool {
             scope,
             request,
             answers,
+            annotations,
         } => {
             let Some(session) = supervisor.checked_child_session(&scope) else {
                 return false;
             };
-            session.answer_questions(&request, answers);
+            session.answer_questions(&request, answers, annotations);
         }
         WorkerAction::Form {
             scope,

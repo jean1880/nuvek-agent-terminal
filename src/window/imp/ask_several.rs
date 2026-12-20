@@ -1787,7 +1787,7 @@ pub(super) mod tests {
         }
         fn interrupt(&self) {}
         fn respond_approval(&self, _: &str, _: agent_core::event::Decision) {}
-        fn answer_questions(&self, _: &str, _: serde_json::Value) {}
+        fn answer_questions(&self, _: &str, _: serde_json::Value, _: Option<serde_json::Value>) {}
         fn switch(&self, _: Driver, _: Option<String>, _: Option<String>) {}
         fn reload_session(&self) {}
         fn set_mode(&self, _: agent_core::adapter::Mode) {}

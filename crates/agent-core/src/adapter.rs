@@ -371,9 +371,16 @@ pub enum Command {
         message: Option<String>,
     },
     /// Answer structured questions (Claude AskUserQuestion via `can_use_tool`).
+    ///
+    /// `annotations` is `{question text: {"preview"?: text, "notes"?: text}}` for the questions
+    /// whose chosen option had a preview or that the user wrote a note for, and `None` when
+    /// there is none. Only Claude sends it on; the other adapters ignore it. Absent in a
+    /// serialised command from an earlier build, which reads as `None`.
     Answer {
         request: String,
         answers: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotations: Option<Value>,
     },
     /// Answer a form ([`crate::event::Event::FormRequested`]). `content` is the filled-in
     /// fields for an accepted field form, and `None` otherwise. The adapter sends only what

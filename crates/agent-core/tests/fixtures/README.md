@@ -18,6 +18,7 @@ credentials, and gitleaks finds nothing in them.
 | `claude-turn-approval.ndjson` | initialize; one edit turn with a `can_use_tool` approval (allowed) |
 | `claude-controls-slash.ndjson` | mcp_status, get_settings, list_models, file_suggestions, get_context_usage; `/cost` (local command); `/compact`; `set_model sonnet` + a turn |
 | `claude-interrupt.ndjson` | an `interrupt` control request mid-stream |
+| `claude-ask-question-preview.ndjson` | **SYNTHETIC, not recorded**: an `AskUserQuestion` `can_use_tool` request whose first option carries a 20-line monospace `preview` (an invented backlog outline) |
 | `agy-edit.ndjson` | one edit turn in default mode (view_file, replace_file_content) |
 | `agy-hook-approval.ndjson` | `--dangerously-skip-permissions` + a PreToolUse hook: one command allowed, one denied |
 | `agy-hook-payloads.ndjson` | what the hook received on stdin (`payload`) and whether the env var reached it |

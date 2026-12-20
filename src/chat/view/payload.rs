@@ -520,6 +520,40 @@ pub fn answers(questions: &[Question], selected: &[Vec<usize>]) -> Option<Value>
     Some(Value::Object(map))
 }
 
+/// The annotations payload for `answer_questions`: `{question text: {"preview"?, "notes"?}}`.
+///
+/// A question has an entry only when its chosen option has a preview (single choice only: a
+/// preview belongs to the one option it is shown for) or `notes[q]` holds more than whitespace.
+/// The preview is the agent's own text given back, the note is the user's, trimmed. `None` when
+/// no question has an entry, so the agent is sent no `annotations` at all.
+pub fn annotations(
+    questions: &[Question],
+    selected: &[Vec<usize>],
+    notes: &[String],
+) -> Option<Value> {
+    let mut map = Map::new();
+    for (i, q) in questions.iter().enumerate() {
+        let mut entry = Map::new();
+        if !q.multi_select {
+            let preview = selected
+                .get(i)
+                .and_then(|picks| picks.first())
+                .and_then(|&o| q.options.get(o))
+                .and_then(|opt| opt.preview.as_deref());
+            if let Some(preview) = preview {
+                entry.insert("preview".to_owned(), Value::String(preview.to_owned()));
+            }
+        }
+        if let Some(note) = notes.get(i).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            entry.insert("notes".to_owned(), Value::String(note.to_owned()));
+        }
+        if !entry.is_empty() {
+            map.insert(q.question.clone(), Value::Object(entry));
+        }
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,6 +848,7 @@ mod tests {
                 .map(|l| QuestionOption {
                     label: (*l).to_owned(),
                     description: None,
+                    preview: None,
                 })
                 .collect(),
             multi_select: multi,
@@ -828,6 +863,50 @@ mod tests {
         assert_eq!(
             answers(&qs, &[vec![1, 2], vec![0, 2]]),
             Some(json!({"One?": "B", "Many?": "A, C"}))
+        );
+    }
+
+    fn with_previews(text: &str, multi: bool) -> Question {
+        let mut question = q(text, multi);
+        question.options[0].preview = Some("┌──┐\n└──┘".into());
+        question
+    }
+
+    #[test]
+    fn annotations_carry_the_chosen_previews_and_notes_and_nothing_else() {
+        let qs = [with_previews("One?", false), q("Plain?", false)];
+        let none = |_: usize| String::new();
+        let notes = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+
+        // Neither a preview nor a note: nothing to send.
+        assert_eq!(
+            annotations(&qs, &[vec![1], vec![0]], &[none(0), none(1)]),
+            None
+        );
+        // A chosen option's preview.
+        assert_eq!(
+            annotations(&qs, &[vec![0], vec![0]], &notes("", "")),
+            Some(json!({"One?": {"preview": "┌──┐\n└──┘"}}))
+        );
+        // A note alone, trimmed; whitespace is no note.
+        assert_eq!(
+            annotations(&qs, &[vec![1], vec![2]], &notes("  ", " keep it small \n")),
+            Some(json!({"Plain?": {"notes": "keep it small"}}))
+        );
+        // Both, on the same question.
+        assert_eq!(
+            annotations(&qs, &[vec![0], vec![0]], &notes("why", "")),
+            Some(json!({"One?": {"preview": "┌──┐\n└──┘", "notes": "why"}}))
+        );
+    }
+
+    #[test]
+    fn a_multiple_choice_question_sends_notes_but_no_preview() {
+        let qs = [with_previews("Many?", true)];
+        assert_eq!(annotations(&qs, &[vec![0, 1]], &[String::new()]), None);
+        assert_eq!(
+            annotations(&qs, &[vec![0, 1]], &["both".to_owned()]),
+            Some(json!({"Many?": {"notes": "both"}}))
         );
     }
 

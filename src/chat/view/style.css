@@ -500,6 +500,25 @@ togglebutton.option-button, button.option-button {
     border-radius: 999px;
     background-color: @at_info;
 }
+/* the preview of the option in view: the agent's own text, monospace, scrolled and never wrapped */
+.option-preview {
+    border: 1px solid @at_border_strong;
+    border-radius: 10px;
+    background-color: @at_bg_sunken;
+}
+.option-preview-text {
+    font-family: monospace;
+    font-size: 0.9em;
+    color: @at_fg;
+    padding: 8px 10px;
+}
+.option-preview-text.empty {
+    font-family: inherit;
+    font-style: italic;
+    color: @at_fg_dim;
+}
+.option-preview:focus-visible { outline: 2px solid @at_focus; outline-offset: 2px; }
+.question-note { margin-top: 2px; }
 /* quick replies: suggestions under a reply, muted so they never read as a question to answer */
 .quick-replies { margin: 0 4px 4px 4px; }
 .quick-replies-label { color: @at_fg_dim; font-size: 0.85em; }

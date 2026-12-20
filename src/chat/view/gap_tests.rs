@@ -412,6 +412,7 @@ fn native_request_cards_wrap_and_never_take_focus() {
         let option = |label: &str| agent_core::event::QuestionOption {
             label: label.into(),
             description: None,
+            preview: None,
         };
         view.apply(
             &Envelope::new(Event::QuestionRequested {

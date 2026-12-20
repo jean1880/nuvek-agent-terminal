@@ -84,8 +84,7 @@ fn a_busy_switch_writes_one_prompt_per_turn() {
     });
 }
 
-/// A message waiting in a start that never spawned, as `note_unspawned_prompt` records one:
-/// stored in the thread when `stored`, as a sent message is.
+/// Plants a message waiting in a start that never spawned.
 fn plant_unspawned(
     store: &Store,
     thread: &ThreadId,
@@ -118,10 +117,7 @@ fn sent_alone(log: &Log, text: &str) -> usize {
     prompts(log).iter().filter(|p| p.as_str() == text).count()
 }
 
-/// A busy switch carries the unfinished task itself (handoff and continuation): a stored
-/// message waiting in an unspawned start is in its handoff, and never also sent on its own.
-/// One that could not be stored is not in it, so it goes after the continuation. An idle switch
-/// carries nothing, so the message goes to the new agent, once.
+/// Checks that a switch sends an unspawned message exactly once.
 #[test]
 fn a_switch_sends_an_unspawned_message_exactly_once() {
     in_loop(|_| {
@@ -189,9 +185,7 @@ fn a_switch_sends_an_unspawned_message_exactly_once() {
     });
 }
 
-/// A replacement that spawns, takes the continuation, then exits before it ever starts rolls
-/// back too: the message the switch held is queued again for the old agent, once. A replacement
-/// that does start lets it go.
+/// Checks that a replacement that dies before starting gives the message back once.
 #[test]
 fn a_replacement_that_dies_before_starting_gives_the_message_back() {
     in_loop(|_| {
@@ -237,9 +231,7 @@ fn a_replacement_that_dies_before_starting_gives_the_message_back() {
     });
 }
 
-/// A busy switch whose replacement cannot spawn rolls back to the old agent and sends no
-/// continuation: the message it took over is given back to the old agent once, never lost and
-/// never left waiting for the user.
+/// Checks that a switch that rolls back keeps the unspawned message.
 #[test]
 fn a_switch_that_rolls_back_keeps_the_unspawned_message() {
     in_loop(|_| {

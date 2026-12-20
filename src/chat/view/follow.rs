@@ -16,7 +16,7 @@ fn at_end(adj: &gtk4::Adjustment) -> bool {
     adj.value() + adj.page_size() >= adj.upper() - SLOP
 }
 
-/// Makes `scroller` follow its end (see the module). Holds only weak references to it.
+/// Makes a scroller follow its end.
 pub fn follow_end(scroller: &gtk4::ScrolledWindow) {
     let state = Rc::new(Follow {
         stick: Cell::new(true),
@@ -60,8 +60,7 @@ pub(crate) mod tests {
         while context.iteration(false) {}
     }
 
-    /// Opens at the end, follows growth, lets go when the user scrolls up and picks up again at
-    /// the end. Called on the display tests' private display.
+    /// Checks that a followed scroller tracks its end until the user scrolls up.
     pub(crate) fn a_followed_scroller_tracks_its_end_until_the_user_scrolls_up() {
         let scroller = gtk4::ScrolledWindow::new();
         follow_end(&scroller);

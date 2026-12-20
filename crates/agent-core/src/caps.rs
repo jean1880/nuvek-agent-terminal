@@ -88,8 +88,7 @@ impl Capabilities {
         }
     }
 
-    /// Verified against the upstream `app-server-protocol` source (see `codex.rs`) and live
-    /// against codex-cli 0.161.0.
+    /// Returns the capabilities of the Codex agent.
     pub fn codex() -> Self {
         Self {
             model_switch_in_session: true,
@@ -114,8 +113,7 @@ impl Capabilities {
         }
     }
 
-    /// The app's own runner (`crate::local_agent`): it takes the model, mode, approvals and interrupts
-    /// over its pipes; the model list comes from the server, read by the app.
+    /// Returns the capabilities of the Local agent.
     pub fn local() -> Self {
         Self {
             model_switch_in_session: true,
@@ -141,10 +139,7 @@ impl Capabilities {
     }
 }
 
-/// One capability fact, named so the UI can render it: a control when the agent has it, a greyed
-/// control or a notice (with [`Capabilities::unsupported_note`]) when it does not. There is one
-/// variant per [`Capabilities`] field; `supports` and the exhaustive-destructure test keep the
-/// two in step, so a field nothing reads cannot be added unnoticed.
+/// One capability fact the UI can render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
     ModelSwitch,
@@ -191,8 +186,7 @@ impl Feature {
         Feature::ImageInput,
     ];
 
-    /// Where the app renders this fact (for people reading the contract test; the test checks
-    /// only that it is named).
+    /// Returns where the app renders this capability fact.
     pub fn surface(self) -> &'static str {
         match self {
             Feature::ModelSwitch => "model picker: applies at once, or restarts and resumes",
@@ -248,8 +242,7 @@ impl Capabilities {
         }
     }
 
-    /// The tooltip or notice for a greyed control: what `agent` (a display name) lacks and what
-    /// happens instead. `None` when the agent has the feature.
+    /// Returns the note for a greyed control, or `None` when the agent has the feature.
     pub fn unsupported_note(&self, feature: Feature, agent: &str) -> Option<String> {
         if self.supports(feature) {
             return None;
@@ -297,8 +290,7 @@ mod tests {
     use super::*;
     use crate::adapter::Driver;
 
-    /// Adding a field to `Capabilities` stops this compiling until it is named here; give it a
-    /// `Feature` variant, an `ALL` entry and a `supports` arm too.
+    /// Checks that every capability field has a feature.
     #[test]
     fn every_field_has_a_feature() {
         let Capabilities {
@@ -333,8 +325,7 @@ mod tests {
         assert_eq!(local.compact_command, None);
     }
 
-    /// `Feature::ALL` is hand-maintained. `next` has no wildcard, so a new variant does not
-    /// compile until it is chained in here; walking the chain must then give exactly `ALL`.
+    /// Checks that `Feature::ALL` lists every variant once, in order.
     #[test]
     fn feature_all_lists_every_variant_once_in_order() {
         use Feature::*;

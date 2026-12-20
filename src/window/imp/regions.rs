@@ -18,8 +18,7 @@ enum Take {
     Widget(gtk4::Widget),
 }
 
-/// The region after `current` (forward) or before it, of `count`, wrapping round. With none
-/// focused, the first (forward) or the last.
+/// Returns the region after or before the current one, wrapping round.
 pub(super) fn step(count: usize, current: Option<usize>, forward: bool) -> Option<usize> {
     if count == 0 {
         return None;
@@ -32,8 +31,7 @@ pub(super) fn step(count: usize, current: Option<usize>, forward: bool) -> Optio
     })
 }
 
-/// What a bare F6 press asks for: `Some(forward)` for F6 and Shift+F6, `None` for any other key
-/// or with another modifier held (Ctrl+F6 is the accelerator's).
+/// Returns what a bare F6 press asks for.
 pub(super) fn region_key(key: gtk4::gdk::Key, state: gtk4::gdk::ModifierType) -> Option<bool> {
     use gtk4::gdk::ModifierType as M;
     if key != gtk4::gdk::Key::F6 {
@@ -72,8 +70,7 @@ impl Region {
 }
 
 impl AgentTerminalWindow {
-    /// The regions shown now, in F6 order. None while a dialog is open over the window (focus
-    /// stays in it) or the window is closing.
+    /// Returns the regions shown now, in F6 order.
     pub(super) fn focus_regions(&self) -> Vec<Region> {
         let obj = self.obj();
         if obj.visible_dialog().is_some() || self.is_closing() {
@@ -153,10 +150,7 @@ impl AgentTerminalWindow {
         regions
     }
 
-    /// Moves focus to the next region (`forward`) or the previous one; the name of the region
-    /// that took it, or `None` when focus could not move. Leaving a sidebar laid over the
-    /// thread (a collapsed split view) hides it once another region has the focus, so focus
-    /// never stays behind it; when none takes it the sidebar stays shown.
+    /// Moves focus to the next or previous region and returns its name.
     pub(super) fn cycle_region(&self, forward: bool) -> Option<&'static str> {
         let regions = self.focus_regions();
         let focus = gtk4::prelude::GtkWindowExt::focus(&*self.obj());
@@ -220,8 +214,7 @@ impl AgentTerminalWindow {
             .is_some_and(|f| f.ancestor(super::Terminal::static_type()).is_some())
     }
 
-    /// Bare F6 and Shift+F6, in the window's capture phase, ahead of the panes that bind F6
-    /// themselves; left to a focused terminal, and handled only when focus moved.
+    /// Installs the F6 key handling in the window's capture phase.
     pub(super) fn install_region_keys(&self) {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);

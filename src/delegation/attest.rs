@@ -592,8 +592,7 @@ impl Supervisor {
             }
         });
     }
-    /// Same authority, fresh process credentials. A real concurrent revocation still latches
-    /// the tree and makes the later authority check fail.
+    /// Rotates a worker's process credentials without changing its authority.
     pub(super) fn rotate_before_stop(&self, worker: &WorkerId, generation: ProcessGeneration) {
         let (conn, session) = {
             let mut state = self.state.borrow_mut();
@@ -833,9 +832,7 @@ mod tests {
         calls.len()
     }
 
-    /// The Local runner's own item for a delegation call is observed under its item id, and
-    /// attests exactly that call; an MCP item of another server, a malformed id, a model's own
-    /// tool card or a withheld argument list never is.
+    /// Checks that the Local runner's items are observed under its own key.
     #[test]
     fn local_items_are_observed_under_the_runners_own_key() {
         let limits = agent_core::delegation::Limits::default();
@@ -883,8 +880,7 @@ mod tests {
         );
     }
 
-    /// The same call is observed whichever case agy spells its parameters in, and a call to
-    /// another server never is.
+    /// Checks that agy calls are observed in every parameter spelling.
     #[test]
     fn agy_calls_are_observed_in_every_parameter_spelling() {
         let args = json!({"after": "c1"});

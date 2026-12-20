@@ -35,8 +35,7 @@ class SandboxError(Exception):
 
 
 def assert_sandbox(path):
-    """Refuse any cwd that is not a live-smoke sandbox under the temp dir. Returns the
-    resolved path. The guard is what keeps a slip (a recorded agy run used $HOME) from happening."""
+    """Refuses any cwd that is not a live-smoke sandbox and returns the resolved path."""
     if not path or not os.path.isabs(str(path)):
         raise SandboxError(f"sandbox must be an absolute path, got {str(path)!r}")
     real = Path(path).resolve()
@@ -75,8 +74,7 @@ def _ns(**kw):
 
 
 def build_plan(agent, program, model, timeout, sandbox, frames):
-    """The ordered scenarios for an agent. Each: name, kind, argv, prompts, decisions, ns,
-    out. `sandbox` and `frames` are paths (placeholders in --dry-run)."""
+    """Returns the ordered scenarios for an agent."""
     sandbox = str(sandbox)
     frames = Path(frames)
 
@@ -128,8 +126,7 @@ def render_plan(agent, plan, sandbox):
 
 
 def load_entries(path):
-    """JSONL → list of {dir, frame} entries. Recorder files already have that shape; any
-    other line (an agy event) becomes {"dir": "out", "frame": line}."""
+    """Loads a JSONL file as a list of direction and frame entries."""
     entries = []
     for line in Path(path).read_text().splitlines():
         if not line.strip():

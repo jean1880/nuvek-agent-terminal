@@ -10,8 +10,7 @@ model = (root / "reported-model").read_text() if (root / "reported-model").exist
 
 
 def sandbox_settings():
-    """Whether a `--settings` on the command line turns the command sandbox on, as Claude
-    reports in its `init` (`sandbox_enabled`)."""
+    """Returns whether a `--settings` on the command line turns the command sandbox on."""
     for at, arg in enumerate(sys.argv[:-1]):
         if arg == "--settings":
             try:

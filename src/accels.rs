@@ -98,10 +98,7 @@ pub fn apply(app: &impl IsA<gtk4::Application>) {
     }
 }
 
-/// A key matched by hand in a widget's own controller, which no table can enumerate. It is
-/// listed so the test can check it against the application accelerators. Gathered by reading
-/// every `EventControllerKey`, `ShortcutController` and `gdk::Key::` use under `src/`; a new
-/// controller must be added here.
+/// A key matched by hand in a widget's own controller.
 #[cfg(test)]
 struct HandBound {
     accel: &'static str,
@@ -231,9 +228,7 @@ const ALLOWED_OVERLAPS: &[(&str, &str, &str)] = &[];
 #[cfg(test)]
 const KNOWN_DUPLICATES: &[(&str, &str)] = &[];
 
-/// Reduces an accelerator string to a form that is equal for equal bindings: modifiers sorted
-/// and spelled one way (`<Primary>`, `<Control>` and `<Ctrl>` agree; on macOS `<Primary>` is
-/// the Command key), the key lower-cased (`<Shift>T` and `<Shift>t` agree).
+/// Reduces an accelerator string to a form that is equal for equal bindings.
 #[cfg(test)]
 fn normalise(accel: &str) -> String {
     let mut mods = std::collections::BTreeSet::new();
@@ -321,8 +316,7 @@ mod tests {
         }
     }
 
-    /// An application accelerator is caught before the focused widget: a bare F6 bound there
-    /// would never reach a terminal program. Region cycling has Ctrl+F6 instead.
+    /// Checks that a bare F6 is left to the focused widget.
     #[test]
     fn bare_f6_is_left_to_the_focused_widget() {
         for (action, accels) in all() {

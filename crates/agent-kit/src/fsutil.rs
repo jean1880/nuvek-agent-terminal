@@ -8,18 +8,12 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Writes `bytes` to `path` through a `0600` temp file in the same directory, `sync_all`, a
-/// rename, then a sync of the directory, so a crash leaves the old file or the new one and never
-/// a half-written one, and the contents are never readable by anyone else, even briefly. The
-/// directory is created when missing. A failure removes the temp file.
+/// Writes bytes to a path atomically through a private temp file.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_private_atomic_checked(path, bytes, |_| Ok(()))
 }
 
-/// [`write_private_atomic`] with a check between the write and the rename: `validate` gets the
-/// complete temp file (named `<file>.tmp<pid>-<n>`, so a loader that picks files by extension
-/// never sees it) and an `Err` from it leaves `path` exactly as it was. The temp file is
-/// created exclusively (`O_EXCL`), so a link planted at its name is never followed.
+/// Writes bytes atomically after a validation check on the temp file.
 pub fn write_private_atomic_checked(
     path: &Path,
     bytes: &[u8],
@@ -57,9 +51,7 @@ pub fn write_private_atomic_checked(
     result
 }
 
-/// What identifies one version of a file: its modification time and size, and the inode and
-/// change time, so a same-length edit within one mtime tick, or a file renamed into place, is
-/// still seen.
+/// Identifies one version of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
     modified: Option<std::time::SystemTime>,
@@ -107,8 +99,7 @@ impl From<std::io::Error> for ReadError {
     }
 }
 
-/// Opens `path` without blocking (a FIFO or device would otherwise hang the open) and checks,
-/// on the open file itself, that it is a regular file: the stamp is of what will be read.
+/// Opens a path without blocking and checks it is a regular file.
 pub fn open_regular(path: &Path) -> Result<(std::fs::File, FileStamp), ReadError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -121,8 +112,7 @@ pub fn open_regular(path: &Path) -> Result<(std::fs::File, FileStamp), ReadError
     Ok((file, FileStamp::of(&meta)))
 }
 
-/// All of `file` as UTF-8 text, at most `max` bytes: read through `take(max + 1)`, so a file
-/// that grows after it was checked is still bounded.
+/// Reads all of a file as UTF-8 text, up to a byte limit.
 pub fn read_limited(file: std::fs::File, max: u64) -> Result<String, ReadError> {
     use std::io::Read;
     let mut buf = Vec::new();
@@ -133,7 +123,7 @@ pub fn read_limited(file: std::fs::File, max: u64) -> Result<String, ReadError> 
     String::from_utf8(buf).map_err(|_| ReadError::Io(std::io::ErrorKind::InvalidData))
 }
 
-/// [`open_regular`] then [`read_limited`]: the one bounded reader of a small settings file.
+/// Reads a small settings file within a bound.
 pub fn read_bounded(path: &Path, max: u64) -> Result<(FileStamp, String), ReadError> {
     let (file, stamp) = open_regular(path)?;
     if stamp.len() > max {
@@ -142,8 +132,7 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<(FileStamp, String), ReadEr
     Ok((stamp, read_limited(file, max)?))
 }
 
-/// An exclusive advisory lock on `path` (created `0600` if missing), held until the guard is
-/// dropped. Blocks: callers run off the main thread.
+/// An exclusive advisory lock on a path, held until dropped.
 pub struct FileLock {
     _file: std::fs::File,
 }

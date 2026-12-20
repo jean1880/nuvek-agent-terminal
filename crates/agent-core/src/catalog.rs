@@ -20,9 +20,7 @@ pub struct CatalogModel {
     pub tools: Option<bool>,
 }
 
-/// Finds the `models` array in an `initialize` control response, whether given as the bare
-/// payload, the `{response: {...}}` envelope, or the whole recorded frame.
-/// A `models` that is not an array is passed over, and the search goes on.
+/// Finds the `models` array in an `initialize` control response.
 fn models_array(v: &Value) -> Option<&Vec<Value>> {
     crate::adapter::response_chain(v).find_map(|cur| cur.get("models").and_then(Value::as_array))
 }
@@ -70,9 +68,7 @@ pub fn parse_claude_initialize(response_json: &Value) -> Vec<CatalogModel> {
         .collect()
 }
 
-/// Codex's models from the `model/list` result (`{data: [...]}`; hidden models are left out).
-/// Efforts are `supportedReasoningEfforts` in the server's order and `default_effort` is the one
-/// the model starts on. The id is the `model` slug `turn/start` takes.
+/// Parses Codex's models from the `model/list` result.
 pub fn parse_codex_models(result: &Value) -> Vec<CatalogModel> {
     let mut models = crate::codex::parse_codex_models(result);
     models.sort_by_key(|m| !m.is_default);
@@ -104,7 +100,7 @@ fn effort_rank(effort: &str) -> usize {
         .unwrap_or(EFFORT_ORDER.len())
 }
 
-/// Splits an agy id into (base, effort) when it ends in `-<effort>`.
+/// Splits an agy id into its base and effort.
 fn split_effort(id: &str) -> Option<(&str, &'static str)> {
     EFFORT_ORDER.iter().find_map(|e| {
         let base = id.strip_suffix(e)?.strip_suffix('-')?;
@@ -112,7 +108,7 @@ fn split_effort(id: &str) -> Option<(&str, &'static str)> {
     })
 }
 
-/// `Gemini 3.1 Pro (High)` -> `Gemini 3.1 Pro` when the parenthetical is the effort.
+/// Returns a display name without its effort.
 fn strip_effort_label(display: &str, effort: &str) -> String {
     let tail = format!("({})", effort);
     let display = display.trim();
@@ -124,8 +120,7 @@ fn strip_effort_label(display: &str, effort: &str) -> String {
 }
 
 impl CatalogModel {
-    /// The effort a row starts on when nothing says otherwise: `medium` if offered, else the
-    /// first (lowest) one; `None` when the model has no efforts.
+    /// Returns the effort a model row starts on when nothing says otherwise.
     pub fn default_effort(&self) -> Option<&str> {
         if let Some(own) = self.default_effort.as_deref() {
             if self.efforts.iter().any(|e| e == own) {
@@ -139,9 +134,7 @@ impl CatalogModel {
         }
     }
 
-    /// The value to pass as the model for `effort` (see [`Self::default_effort`] when `None`).
-    /// agy encodes effort in the id (`<base>-<effort>`); Claude takes it separately, so its id
-    /// is returned unchanged. An effort the model does not offer falls back to the default.
+    /// Returns the value to pass as the model for an effort.
     pub fn model_id_for(&self, effort: Option<&str>) -> String {
         if self.driver != Driver::Agy || self.efforts.is_empty() {
             return self.id.clone();
@@ -155,12 +148,12 @@ impl CatalogModel {
         }
     }
 
-    /// Whether `model_id` (what a thread reports as its model) names this model at any effort.
+    /// Returns whether a model id names this model at any effort.
     pub fn is_model(&self, model_id: &str) -> bool {
         model_id == self.id || self.effort_in(model_id).is_some()
     }
 
-    /// The effort encoded in `model_id` when it is this (agy) model at one of its efforts.
+    /// Returns the effort encoded in a model id.
     pub fn effort_in(&self, model_id: &str) -> Option<&str> {
         if self.driver != Driver::Agy {
             return None;
@@ -173,12 +166,7 @@ impl CatalogModel {
     }
 }
 
-/// agy's models from `agy models` output: `id<TAB>Display` per line, with the effort folded into
-/// the id suffix (`gemini-3.1-pro-high`) and the display (`Gemini 3.1 Pro (High)`). Variants of
-/// one base model become ONE entry: id = the base, display without the parenthetical, efforts =
-/// the offered suffixes in low..max order. An id without an effort suffix stays as it is, with no
-/// efforts. Blank lines, lines without a tab or with an empty id, and ids with whitespace are
-/// ignored.
+/// Parses agy's models from `agy models` output.
 pub fn parse_agy_models(tsv: &str) -> Vec<CatalogModel> {
     let mut out: Vec<CatalogModel> = Vec::new();
     for line in tsv.lines() {
@@ -231,8 +219,7 @@ pub fn parse_agy_models(tsv: &str) -> Vec<CatalogModel> {
     out
 }
 
-/// The numbers of a model id, in order (`claude-sonnet-5-5` is `[5, 5]`, `gemini-3.1-pro` is
-/// `[3, 1]`): newer versions compare greater.
+/// Returns the numbers of a model id, in order.
 fn version_key(id: &str) -> Vec<u64> {
     let mut out = Vec::new();
     let mut digits = String::new();
@@ -249,10 +236,7 @@ fn version_key(id: &str) -> Vec<u64> {
     out
 }
 
-/// A model id without its version, its effort, a `claude` vendor prefix and bracketed suffixes:
-/// the family and tier that a newer model of the same line shares (`claude-sonnet-5-5` and
-/// `sonnet` are `sonnet`; `gemini-3.1-pro-high` is `gemini-pro`; `gpt-5-codex-mini` is
-/// `gpt-codex-mini`).
+/// Returns a model id without its version, effort, vendor prefix and bracketed suffixes.
 pub fn family_of(id: &str) -> String {
     let id = id.split('[').next().unwrap_or(id).to_lowercase();
     id.split(['-', '.', '_', ' '])
@@ -264,9 +248,7 @@ pub fn family_of(id: &str) -> String {
 }
 
 impl CatalogModel {
-    /// An alias that tracks the newest model of its line by itself (Claude's `opus`, `sonnet`,
-    /// `haiku`, `default`): no version in the id. Threads store the alias, so they follow the
-    /// agent's updates without being ported.
+    /// Returns whether the model id is an alias that tracks the newest model of its line.
     pub fn is_alias(&self) -> bool {
         self.driver == Driver::Claude && !self.id.chars().any(|c| c.is_ascii_digit())
     }
@@ -280,12 +262,7 @@ pub struct Replacement {
     pub effort: Option<String>,
 }
 
-/// The model a thread on `retired` should move to, among `models` (one agent's current list).
-///
-/// The same family and tier first (the newest of `sonnet`-line models for a retired
-/// `claude-sonnet-*`), preferring an alias when there is one; else the agent's default model (the
-/// `default` alias, else the head of the list). The thread's `effort` is kept when the target
-/// offers it, else the target's own default. `None` only when the list is empty.
+/// Returns the model a thread on a retired model should move to.
 pub fn suggest_replacement(
     models: &[CatalogModel],
     retired: &str,
@@ -320,10 +297,7 @@ pub enum ModelNotice {
     },
 }
 
-/// Decides [`ModelNotice`] for a thread on `stored` (the model it was last set to; `None` or
-/// `default` is the agent's own). `models` is the agent's list and `fresh` says it came from a
-/// fetch in this run: a cached list, or one still loading, is never grounds to call a model
-/// retired (`ModelNotice::None`), only a fresh one is.
+/// Decides the notice for a thread's stored model.
 pub fn model_notice(
     models: &[CatalogModel],
     fresh: bool,
@@ -345,10 +319,7 @@ pub fn model_notice(
     }
 }
 
-/// The picker's rows: when `current` is provided, that agent's models float to the top; otherwise
-/// native Claude first, then Antigravity, then Codex, each in catalog order, filtered by
-/// a case-insensitive substring of id, display name or description (every whitespace-separated
-/// word of `query` must match somewhere). Empty groups are dropped.
+/// Groups models for the picker, filtered by a query.
 pub fn group_for_picker<'a>(
     models: &'a [CatalogModel],
     query: &str,
@@ -383,8 +354,7 @@ fn query_words(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }
 
-/// Whether every word is found in `m`'s id, display name, description or route, or in `extra`
-/// (the name of the group the row is in).
+/// Returns whether every word is found in a model row.
 fn row_matches(m: &CatalogModel, extra: &str, words: &[String]) -> bool {
     let hay = format!(
         "{} {} {} {} {}",
@@ -408,7 +378,7 @@ pub enum SourceState {
 }
 
 impl SourceState {
-    /// What the group's heading says instead of rows; `None` while it has rows.
+    /// Returns what the group's heading says instead of rows.
     pub fn note(self) -> Option<&'static str> {
         match self {
             Self::Listed => None,
@@ -419,8 +389,7 @@ impl SourceState {
     }
 }
 
-/// One group of the model picker: an agent as one of its profiles runs it (on its vendor or on a
-/// model server), with that source's models. Choosing a row runs the thread on `profile`.
+/// One group of the model picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceGroup {
     pub driver: Driver,
@@ -432,8 +401,7 @@ pub struct SourceGroup {
     pub models: Vec<CatalogModel>,
 }
 
-/// `models` as one group per agent (the picker of a source that knows no profiles): each agent's
-/// own name, its rows in catalog order, `current`'s marked.
+/// Groups models into one group per agent.
 pub fn groups_by_agent(models: &[CatalogModel], current: Option<Driver>) -> Vec<SourceGroup> {
     Driver::ALL
         .into_iter()
@@ -453,11 +421,7 @@ pub fn groups_by_agent(models: &[CatalogModel], current: Option<Driver>) -> Vec<
         .collect()
 }
 
-/// The picker's groups for `query`, each with its matching rows: the group the thread runs on
-/// first, then the other groups of its agent, then the rest in the order given. A row matches as
-/// [`group_for_picker`]'s do, or by its group's name, so a server's name finds all its models.
-/// With no query, a group with no rows (a server not listed yet, offline, or with no chat model)
-/// is kept, to say so; with one, only groups with matching rows are.
+/// Filters the picker's groups by a query.
 pub fn filter_groups<'a>(
     groups: &'a [SourceGroup],
     query: &str,
@@ -488,7 +452,7 @@ mod tests {
 
     const CONTROLS: &str = include_str!("../tests/fixtures/claude-controls-slash.ndjson");
 
-    /// The recorded `init-1` frame (`dir: out`), whole.
+    /// Returns the recorded `init-1` frame.
     fn init_frame() -> Value {
         records(CONTROLS, Malformed::Skip)
             .into_iter()

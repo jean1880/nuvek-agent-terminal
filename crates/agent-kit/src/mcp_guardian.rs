@@ -20,8 +20,7 @@ pub(super) struct Launch {
     pub env: BTreeMap<String, String>,
 }
 
-/// Must run before GTK or logging. stdin starts with one bounded private setup frame,
-/// followed by the server's protocol stream; no buffered read may consume protocol bytes.
+/// Runs the guardian role that owns an MCP process group.
 pub fn main() -> i32 {
     match run() {
         Ok(()) => 0,
@@ -117,7 +116,7 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the child `pid` has exited, leaving it unreaped (`WNOWAIT`).
+/// Returns whether the child has exited, leaving it unreaped.
 fn exited(pid: i32) -> io::Result<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let r = unsafe {

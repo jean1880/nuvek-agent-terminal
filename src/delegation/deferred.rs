@@ -24,8 +24,7 @@ const LATE_STEER_WINDOW: u32 = 20;
 
 pub(super) const TASK_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The run a delivery starts (`None` for a live write or steer, which start none), whether the
-/// delivery reserved it itself, and the process generation it was meant for.
+/// What a delivery starts: the run, who reserved it and the generation.
 struct Dispatch {
     run: Option<RunId>,
     fresh: bool,
@@ -532,11 +531,7 @@ impl Supervisor {
             }
         }
     }
-    /// A steer the run refused: `auto` falls back to the next turn (`mailbox::on_steer_refused`):
-    /// the message waits for it again and its operation is accepted again, durably, before it is
-    /// queued, so the next delivery reserves it with every check and confirms it in the run it
-    /// reaches. That delivery is a new attempt with a correlation of its own: a late answer for
-    /// this one can never settle it. `this_run` has no next turn: it fails.
+    /// Handles a steer the run refused.
     fn steer_refused(self: &Rc<Self>, worker: &WorkerId, mut entry: Delivery) {
         if entry.policy != DeliveryPolicy::Auto {
             self.record_fact(
@@ -577,11 +572,7 @@ impl Supervisor {
             sup.drain_deferred(&worker);
         });
     }
-    /// An `auto` steer or live write refused `stale_run` before anything was written (the run
-    /// it was planned for ended while it was accepted or reserved) was never given to the
-    /// agent: it takes a refused steer's way to the next turn ([`Self::steer_refused`]) and is
-    /// never failed. A worker being cancelled or closed is left to that path. Whether it was
-    /// requeued.
+    /// Moves an unwritten auto steer or live write to the next turn.
     fn unwritten_auto_to_next_turn(self: &Rc<Self>, entry: &Delivery, code: ErrorCode) -> bool {
         let live = matches!(
             entry.input.plan,
@@ -609,11 +600,7 @@ impl Supervisor {
         self.steer_refused(&entry.worker, entry.clone());
         true
     }
-    /// A steer's answer may come after its turn ended (the correlation outlives the turn). One
-    /// with no answer within [`STEER_SETTLE`] may yet have been taken: its outcome is recorded
-    /// `unknown` (a replay says so), it is never delivered again on a guess, and its correlation
-    /// is kept for a late answer, which settles it (`delivery_control`), for
-    /// [`LATE_STEER_WINDOW`] times the wait.
+    /// Arms the deadline after which an unanswered steer is recorded unknown.
     pub(super) fn arm_steer_settle(self: &Rc<Self>, worker: &WorkerId, tag: String) {
         let wait = self.state.borrow().steer_settle.unwrap_or(STEER_SETTLE);
         let weak = self.weak.clone();
@@ -648,7 +635,7 @@ impl Supervisor {
                 .retain(|(t, _)| t != &tag);
         });
     }
-    /// A late answer accepted an overdue steer: it was delivered, into the run it was pinned to.
+    /// Marks an overdue steer as accepted late.
     fn confirm_late_steer(&self, entry: Delivery) {
         let InputSource::Message { id, .. } = entry.input.source else {
             return;
@@ -730,23 +717,14 @@ impl Supervisor {
             }
         }
     }
-    /// A delivery that failed before anything reached the agent. Its operation fails, and the
-    /// run it would have started ends with it, in memory and in the store alike, so `list` (which
-    /// reads the store's run, as `cancel` does) never names a run that is already over. A spawn's
-    /// task that cannot be delivered leaves the worker nothing to do: the worker fails, saying why.
-    ///
-    /// The handling is scoped to the delivery's own run and process generation. If either moved
-    /// on, or the worker was closed, that path owns the outcome and nothing else is done. A
-    /// cancel that landed after the task left `pending` (so `cancel_bound_run` could not end it)
-    /// ends the run as interrupted, as a cancel does, and never turns into a worker failure.
+    /// Fails a delivery that failed before anything reached the agent.
     fn fail_dispatch(self: &Rc<Self>, entry: &Delivery, used: &Dispatch, e: ToolError) {
         self.end_failed_dispatch(entry, used, e);
         if !matches!(entry.input.source, InputSource::Task) {
             self.drain_deferred(&entry.worker);
         }
     }
-    /// Tests: fails `entry`'s delivery after it reserved `run` itself, in the worker's current
-    /// generation, as a write the session refused would.
+    /// Fails a delivery after it reserved a run itself, for tests.
     #[cfg(test)]
     pub(super) fn fail_reserved_delivery(self: &Rc<Self>, entry: &Delivery, run: RunId) {
         let Some(generation) = self
@@ -769,8 +747,7 @@ impl Supervisor {
             error(ErrorCode::ProviderUnavailable, "child session unavailable"),
         );
     }
-    /// A delivery that failed before it reserved a run: its operation fails, and the worker's
-    /// next queued entry is tried, as [`Self::fail_dispatch`] does.
+    /// Fails a delivery that failed before it reserved a run.
     fn fail_undispatched(self: &Rc<Self>, entry: &Delivery, e: ToolError) {
         self.record_fact(entry.input.operation.clone(), DispatchFact::Failed(e));
         if !matches!(entry.input.source, InputSource::Task) {
@@ -868,10 +845,7 @@ impl Supervisor {
             });
         self.notify_registry();
     }
-    /// A task handed to the agent must open its turn within the deadline, or the worker is
-    /// stalled: it fails with that reason (stopping its process and ending its run) rather than
-    /// staying `starting` with nothing to show. A run whose turn opened (`opened_run`), a run
-    /// that already ended, and a worker being cancelled or closed are left alone.
+    /// Arms the deadline within which a task must open its turn.
     fn arm_task_start(self: &Rc<Self>, worker: &WorkerId, run: &RunId) {
         let deadline = self
             .state

@@ -69,7 +69,7 @@ pub(super) fn identity_text(agent: &SubagentSummary) -> String {
     }
 }
 
-/// A value the parent asked for, which the provider never confirmed.
+/// Returns the text of a requested value.
 fn requested_text(value: Option<&str>) -> String {
     match value {
         Some(value) => format!("{value} (requested; effective unknown)"),
@@ -93,8 +93,7 @@ pub(super) fn set_brand(image: &gtk4::Image, driver: Option<agent_core::adapter:
     }
 }
 
-/// The explorer's order: running sub-agents first, then the finished ones, each in the order they
-/// began.
+/// Returns the sub-agents with the running ones first.
 pub fn running_first(agents: &[SubagentSummary]) -> Vec<SubagentSummary> {
     let mut ordered = agents.to_vec();
     ordered.sort_by_key(|a| {
@@ -109,8 +108,7 @@ pub fn running_first(agents: &[SubagentSummary]) -> Vec<SubagentSummary> {
     ordered
 }
 
-/// How many of `agents` are at work (running), done or idle between runs, and neither (status
-/// unknown). A cancelled worker waiting for its parent's next message is idle, not active.
+/// Counts the sub-agents that are at work, done or idle.
 pub(super) fn counts<'a>(
     agents: impl IntoIterator<Item = &'a SubagentSummary>,
 ) -> (usize, usize, usize) {
@@ -123,14 +121,14 @@ pub(super) fn counts<'a>(
     (active, finished, total.saturating_sub(active + finished))
 }
 
-/// An empty brand mark of `size` pixels, for [`set_brand`] to fill.
+/// Builds an empty brand mark of a size.
 pub(super) fn brand_slot(size: i32) -> gtk4::Image {
     let image = gtk4::Image::new();
     image.set_pixel_size(size);
     image
 }
 
-/// The header button's text: how many sub-agents, and how many of them still run.
+/// Returns the header button's text.
 pub fn count_text(agents: &[SubagentSummary]) -> String {
     let (active, finished, unknown) = counts(agents);
     let known = format!("{active} active · {finished} finished");
@@ -219,8 +217,7 @@ impl ListRow {
     }
 }
 
-/// Leaves a label alone when its text is already right (no relayout while it streams, no lost
-/// selection).
+/// Sets a label's text only when it changed.
 pub(super) fn set_if_changed(l: &gtk4::Label, text: &str) {
     if l.text() != text {
         l.set_text(text);
@@ -248,9 +245,7 @@ fn group(agent: &SubagentSummary) -> &'static str {
     }
 }
 
-/// Heads each row that starts a group with its name. A list box places and draws a row's header
-/// only from its header function: one set on the row from outside was never shown, which left
-/// a blank gap above each group.
+/// Heads each row that starts a group with its name.
 fn head_groups(list: &gtk4::ListBox, groups: Rc<RefCell<Vec<&'static str>>>) {
     list.set_header_func(move |row, before| {
         let groups = groups.borrow();
@@ -282,7 +277,7 @@ fn head_groups(list: &gtk4::ListBox, groups: Rc<RefCell<Vec<&'static str>>>) {
 }
 
 impl SubagentButton {
-    /// `open` is called with a sub-agent's item id when its row is chosen.
+    /// Creates the panel with a function called when a row is chosen.
     pub fn new(open: impl Fn(&str) + 'static) -> Rc<Self> {
         let root = gtk4::MenuButton::new();
         root.add_css_class("flat");
@@ -329,9 +324,7 @@ impl SubagentButton {
         &self.root
     }
 
-    /// Shows the sub-agents it is given, in that order (the view passes all of them, running
-    /// first); hidden while there are none. Rows are rebuilt only when the set or order of
-    /// sub-agents changes; otherwise their labels are set in place.
+    /// Shows the given sub-agents in order.
     pub fn set(&self, agents: &[SubagentSummary]) {
         self.root.set_visible(!agents.is_empty());
         let counts = count_text(agents);
@@ -498,8 +491,7 @@ impl SubagentPanel {
         })
     }
 
-    /// How the panel asks its owner for a refresh, once the user asked for earlier steps (the
-    /// panel holds no model of its own).
+    /// Sets how the panel asks its owner for a refresh.
     pub(super) fn set_refresher(&self, refresh: impl Fn() + 'static) {
         *self.refresher.borrow_mut() = Some(Rc::new(refresh));
     }
@@ -512,8 +504,7 @@ impl SubagentPanel {
         &self.dialog
     }
 
-    /// Brings the panel up to date: new steps are added, `changed` ones (ids the view flushed)
-    /// are updated, and the header and sections are set in place. Never rebuilds what is there.
+    /// Brings the panel up to date with new and changed steps.
     pub fn refresh(
         &self,
         model: &Transcript,
@@ -565,7 +556,7 @@ impl SubagentPanel {
         self.error.set_visible(!error.is_empty());
     }
 
-    /// Adds scoped worker controls above the transcript while reusing every native card.
+    /// Adds scoped worker controls above the transcript.
     pub(super) fn add_controls(&self, widget: &impl IsA<gtk4::Widget>) {
         self.controls.append(widget);
     }
@@ -586,15 +577,12 @@ impl SubagentPanel {
         }
     }
 
-    /// Lets the lists of `owners` (cards, or the panel itself under its own id) build all their
-    /// steps at the next refresh, not only the newest.
+    /// Lets the lists of the owners build all their steps at the next refresh.
     pub(super) fn uncap(&self, owners: impl IntoIterator<Item = String>) {
         self.uncapped.borrow_mut().extend(owners);
     }
 
-    /// Brings step `id` to the top of the panel once it is laid out. The panel opens on its
-    /// end and its cards settle over a few frames, so the place is held until it stays put.
-    /// False when the step is not built.
+    /// Brings a step to the top of the panel once it is laid out.
     pub(super) fn show_step(&self, id: &str) -> bool {
         const MARGIN: f64 = 12.0;
         const SETTLED: u32 = 5;
@@ -646,8 +634,7 @@ impl SubagentPanel {
             })
     }
 
-    /// A supervised worker owns its own reducer. Its turn/model/usage state never enters the
-    /// root reducer; this panel renders its top-level rows using the identical card builder.
+    /// Refreshes the panel from a supervised worker's own transcript.
     pub(super) fn refresh_scoped(
         &self,
         model: &Transcript,
@@ -667,8 +654,7 @@ impl SubagentPanel {
         self.sync_list(model, &self.id, model.order(), &self.steps, changed);
     }
 
-    /// Shows `model`, a part of a stored conversation, under `title` and a line saying what it
-    /// is.
+    /// Shows part of a stored conversation under a title.
     pub(super) fn refresh_excerpt(
         &self,
         model: &Transcript,
@@ -687,9 +673,7 @@ impl SubagentPanel {
         self.sync_list(model, &self.id, model.order(), &self.steps, changed);
     }
 
-    /// Syncs the steps `ids` of `key` under `parent`: the first time, only the newest
-    /// [`CHILD_CAP`] of them are built, under a button that builds the rest; once the user asked
-    /// for those, they are built in place above the others.
+    /// Syncs the steps of a key under a parent.
     fn sync_list(
         &self,
         model: &Transcript,
@@ -764,8 +748,7 @@ impl SubagentPanel {
         button
     }
 
-    /// Builds `id` under `parent` the first time it is seen, else updates it when it changed;
-    /// then the same for its own children.
+    /// Builds an item under a parent the first time it is seen, else updates it.
     fn sync(&self, model: &Transcript, id: &str, parent: &gtk4::Box, changed: &HashSet<String>) {
         let Some(item) = model.get(id) else { return };
         let built = self.rows.borrow().contains_key(id);
@@ -790,7 +773,7 @@ impl SubagentPanel {
         }
     }
 
-    /// Hands a computed diff to the panel's copy of a file-change card, when it shows one.
+    /// Hands a computed diff to the panel's copy of a file-change card.
     pub fn show_diff(&self, id: &str, reply: &crate::chat::DiffReply) {
         if let Some(Row::Tool(card)) = self.rows.borrow().get(id) {
             card.show_diff(reply);
@@ -812,7 +795,7 @@ impl SubagentPanel {
         }
     }
 
-    /// The same widget is kept for a step across refreshes (tests).
+    /// Returns the widget kept for a step.
     #[cfg(test)]
     pub fn row_widget(&self, id: &str) -> Option<gtk4::Widget> {
         self.rows.borrow().get(id).map(Row::widget)
@@ -859,8 +842,7 @@ pub(crate) mod tests {
         assert_eq!(provenance_text(&value), "unknown");
     }
 
-    /// A long sub-agent's panel opens on its newest steps; "earlier steps" builds the rest in
-    /// place above them; steps arriving later are added.
+    /// Checks that a long sub-agent opens on its newest steps.
     pub(crate) fn a_long_sub_agent_opens_on_its_newest_steps() {
         use agent_core::adapter::Driver;
         use agent_core::event::{Envelope, ItemKind};
@@ -959,11 +941,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Regression: the list was as wide as its minimum, one character for a wrapping name, so
-    /// `senior-engineer` ran down the popover a letter per line beside its status. The list now
-    /// takes the rows' natural width (the whole name and its status on one line), and a name
-    /// squeezed anyway keeps a floor of several characters. Needs GTK (the window smoke test runs
-    /// it, through `chat::view::tests::ui_checks`).
+    /// Checks that names are never squeezed into a column.
     pub(crate) fn names_are_never_squeezed_into_a_column() {
         let button = SubagentButton::new(|_| {});
         let mut worker = agent("w1", ToolStatus::Completed);

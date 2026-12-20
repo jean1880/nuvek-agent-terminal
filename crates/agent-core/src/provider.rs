@@ -51,9 +51,7 @@ impl ProviderKind {
         ProviderKind::OpenAiCompatible,
     ];
 
-    /// Whether a model on this kind of server costs nothing per token unless the user says
-    /// otherwise. A gateway (LiteLLM) and a server of unknown kind may proxy a paid cloud
-    /// model, so they are metered until the profile says it is free.
+    /// Returns whether a model on this kind of server costs nothing per token by default.
     pub fn free_by_default(self) -> bool {
         match self {
             ProviderKind::Ollama
@@ -83,9 +81,7 @@ impl ProviderKind {
         }
     }
 
-    /// Where the server listens when it runs on this machine with its own defaults (from each
-    /// server's documentation, 2026-10). Empty for [`ProviderKind::OpenAiCompatible`]: its
-    /// address must be given.
+    /// Returns the address the server listens on by default on this machine.
     pub fn default_base_url(self) -> &'static str {
         match self {
             ProviderKind::Ollama => "http://localhost:11434",
@@ -101,8 +97,7 @@ impl ProviderKind {
         }
     }
 
-    /// What a server of this kind needs set up to call tools, for Settings to say when a model
-    /// answers without them. `None`: nothing beyond a model that supports them.
+    /// Returns what a server of this kind needs set up to call tools.
     pub fn tool_setup_hint(self) -> Option<&'static str> {
         match self {
             ProviderKind::Vllm => {
@@ -117,8 +112,7 @@ impl ProviderKind {
         }
     }
 
-    /// The token Claude Code is given when no key is configured: the value each server's own
-    /// documentation uses. The server ignores it unless it was set up to require a key.
+    /// Returns the token Claude Code is given when no key is configured.
     fn placeholder_token(self) -> &'static str {
         match self {
             ProviderKind::Ollama => "ollama",
@@ -129,8 +123,7 @@ impl ProviderKind {
     }
 }
 
-/// A profile's model server: what kind it is, where (`None`: the kind's default on this
-/// machine), and the name of the environment variable holding its API key, if it needs one.
+/// A profile's model server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProvider {
     pub kind: ProviderKind,
@@ -140,8 +133,7 @@ pub struct ModelProvider {
     pub api_key_env: Option<String>,
 }
 
-/// What an agent process gets for its provider: arguments to add after the profile's own,
-/// environment to set (after the profile's, so it wins), and variables to remove first.
+/// What an agent process gets for its provider.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProviderLaunch {
     pub args: Vec<String>,
@@ -197,18 +189,17 @@ pub const CLAUDE_KEY_VAR: &str = "AGENT_TERMINAL_PROVIDER_KEY";
 
 pub const KEY_FILE_HELPER: &str = "\u{1}agent-terminal:key-file";
 
-/// The overlay's `apiKeyHelper` without a key configured: the server's placeholder, no secret.
+/// Returns the overlay's key helper when no key is configured.
 fn placeholder_helper(token: &str) -> String {
     format!("printf %s '{token}'")
 }
 
-/// The overlay's `apiKeyHelper` for the key file at `path`: `cat` of it, the path quoted.
+/// Returns the overlay's key helper for a key file.
 pub fn key_file_helper(path: &str) -> String {
     format!("cat -- '{}'", path.replace('\'', r"'\''"))
 }
 
-/// Binds the [`KEY_FILE_HELPER`] of a `--settings` overlay in `args` to read the key file at
-/// `path`. Whether one was there: a launch with a key needs its file written first.
+/// Binds the key-file helper of a settings overlay to read the key file at a path.
 pub fn bind_key_file_args(args: &mut [String], path: &str) -> bool {
     let mut bound = false;
     for arg in args.iter_mut() {
@@ -231,7 +222,7 @@ pub fn bind_key_file_args(args: &mut [String], path: &str) -> bool {
     bound
 }
 
-/// Whether `args` still holds an unbound [`KEY_FILE_HELPER`]: never started that way.
+/// Returns whether the arguments still hold an unbound key-file helper.
 pub fn needs_key_file(args: &[String]) -> bool {
     let marker = serde_json::Value::from(KEY_FILE_HELPER).to_string();
     let marker = marker.trim_matches('"');
@@ -252,8 +243,7 @@ pub const CLAUDE_MODEL_VARS: [&str; 9] = [
     "CLAUDE_CODE_AUTO_MODE_MODEL",
 ];
 
-/// Binds a launch environment's [`THREAD_MODEL`] values to `model`, the model the process starts
-/// on; with none known, those variables are dropped rather than exported unbound.
+/// Binds a launch environment's thread-model values to a model.
 pub fn bind_thread_model(env: &mut Vec<(String, String)>, model: Option<&str>) {
     match model.filter(|m| !m.trim().is_empty()) {
         Some(model) => {
@@ -265,8 +255,7 @@ pub fn bind_thread_model(env: &mut Vec<(String, String)>, model: Option<&str>) {
     }
 }
 
-/// Where a `--settings` flag is in `args`: the index of the flag and its value (`--settings
-/// <value>` or `--settings=<value>`). A flag with no value is `Err`.
+/// Returns where each `--settings` flag is in the arguments.
 fn settings_flags(args: &[String]) -> Result<Vec<(usize, usize, String)>, String> {
     let mut found = Vec::new();
     let mut i = 0;
@@ -285,12 +274,7 @@ fn settings_flags(args: &[String]) -> Result<Vec<(usize, usize, String)>, String
     Ok(found)
 }
 
-/// Every `--settings` in a command line made one, since Claude Code reads only the last: the
-/// objects merged in order, a later one's top-level key replacing an earlier one's whole (so an
-/// app-made block, a delegated worker's `sandbox`, is never mixed with a `sandbox` of the
-/// profile's), kept where the last flag was. One or none: unchanged. With more than one, a
-/// value that is not an inline JSON object (a file) is `Err`, since it cannot be merged without
-/// reading it.
+/// Merges every `--settings` in a command line into one.
 pub fn collapse_settings(args: Vec<String>) -> Result<Vec<String>, String> {
     let found = settings_flags(&args)?;
     if found.len() < 2 {
@@ -324,13 +308,7 @@ pub fn collapse_settings(args: Vec<String>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A profile's own arguments (`profile_args`) followed by what its provider launch adds
-/// (`launch_args`). Claude Code reads only the last `--settings`, so when the launch carries its
-/// overlay ([`ModelProvider::args`]) a `--settings` of the profile's own is not passed beside it
-/// but merged under it: the profile's object, with the overlay's keys on top (its `env` merged
-/// variable by variable, the overlay's winning). Only inline JSON can be merged here, without
-/// reading a file: a file path, or a value that is not a JSON object, refuses the launch with
-/// the reason, rather than be dropped. With no overlay the arguments go through as they are.
+/// Returns a profile's own arguments followed by what its provider launch adds.
 pub fn with_profile_settings(
     profile_args: &[String],
     launch_args: Vec<String>,
@@ -395,9 +373,7 @@ pub fn with_profile_settings(
     Ok(out)
 }
 
-/// [`bind_thread_model`] for the `--settings` overlay a provider launch gave Claude
-/// ([`ModelProvider::args`]): its [`THREAD_MODEL`] values name `model`, or go with none known. Any
-/// other `--settings` (a profile's own) is left as it is.
+/// Binds the thread-model values of a provider's settings overlay to a model.
 pub fn bind_thread_model_args(args: &mut [String], model: Option<&str>) {
     let model = model.filter(|m| !m.trim().is_empty());
     let mut settings_next = false;
@@ -436,15 +412,13 @@ pub fn bind_thread_model_args(args: &mut [String], model: Option<&str>) {
     }
 }
 
-/// Whether a launch's arguments and environment run its agent on a model server: what
-/// [`ModelProvider::launch`] gave it (Claude's thread-model placeholder, Codex's provider).
+/// Returns whether a launch's arguments and environment run its agent on a model server.
 pub fn launch_on_server(args: &[String], env: &[(String, String)]) -> bool {
     let codex = format!("model_provider={}", toml_string(CODEX_PROVIDER_ID));
     env.iter().any(|(_, v)| v == THREAD_MODEL) || args.contains(&codex)
 }
 
-/// Whether `driver` can run on a provider. agy only speaks to Google's own models; the Local agent
-/// runs on nothing else.
+/// Returns whether a driver can run on a provider.
 pub fn supports(driver: Driver) -> bool {
     match driver {
         Driver::Claude | Driver::Codex | Driver::Local => true,
@@ -452,15 +426,12 @@ pub fn supports(driver: Driver) -> bool {
     }
 }
 
-/// Whether `driver` must have a provider: the Local agent has no vendor to fall back to, so a
-/// profile without one runs on the default server kind's address on this machine.
+/// Returns whether a driver must have a provider.
 pub fn required(driver: Driver) -> bool {
     matches!(driver, Driver::Local)
 }
 
-/// `text` as a server base URL: `http://` or `https://`, a host, no credentials, query or
-/// fragment, and nothing that needs quoting. A trailing `/` or `/v1` is dropped, since each
-/// agent adds its own path. The error says what is wrong, for Settings to show.
+/// Normalizes text as a server base URL.
 pub fn normalize_base_url(text: &str) -> Result<String, String> {
     let text = text.trim();
     let rest = text
@@ -515,7 +486,7 @@ pub fn normalize_base_url(text: &str) -> Result<String, String> {
     Ok(url)
 }
 
-/// Whether `name` can be an environment variable's name (`[A-Za-z_][A-Za-z0-9_]*`).
+/// Returns whether a name can be an environment variable's name.
 pub fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
@@ -533,8 +504,7 @@ impl ModelProvider {
         }
     }
 
-    /// The server's base URL, normalized: the configured one, else the kind's default (a kind
-    /// with none needs one configured).
+    /// Returns the server's normalized base URL.
     pub fn base(&self) -> Result<String, String> {
         match self.base_url.as_deref().filter(|u| !u.trim().is_empty()) {
             Some(url) => normalize_base_url(url),
@@ -545,7 +515,7 @@ impl ModelProvider {
         }
     }
 
-    /// The configured key variable, trimmed; `None` when there is none.
+    /// Returns the configured key variable, trimmed.
     pub fn key_env(&self) -> Result<Option<&str>, String> {
         match self.api_key_env.as_deref().map(str::trim) {
             None | Some("") => Ok(None),
@@ -566,10 +536,7 @@ impl ModelProvider {
         Ok(format!("{}/v1/models", self.base()?))
     }
 
-    /// What `driver` is started with to use this provider. `key` is the value of the key
-    /// variable ([`Self::key_env`]) in the agent's environment, `None` when it is unset. A
-    /// configured key variable that is unset is refused: the server would only answer 401.
-    /// Never falls back to the agent's own vendor: every error means "do not start".
+    /// Returns what a driver is started with to use this provider.
     pub fn launch(&self, driver: Driver, key: Option<&str>) -> Result<ProviderLaunch, String> {
         let args = self.args(driver)?;
         let base = self.base()?;
@@ -609,9 +576,7 @@ impl ModelProvider {
         })
     }
 
-    /// The arguments [`Self::launch`] gives `driver`, which never hold the key: what a command
-    /// line built before the agent's environment is known (a terminal tab's) can use. Refuses
-    /// what `launch` refuses for any reason but an unset key.
+    /// Returns the arguments a launch gives a driver, never holding the key.
     pub fn args(&self, driver: Driver) -> Result<Vec<String>, String> {
         let base = self.base()?;
         let key_env = self.key_env()?;
@@ -688,10 +653,7 @@ fn toml_string(s: &str) -> String {
     out
 }
 
-/// The arguments that start `driver`'s own CLI on `model`, for a command line the app builds
-/// itself (a terminal tab's), where no adapter passes it: `--model` for Claude, `-m` for Codex.
-/// Neither takes it from the environment, and left out each starts on its own setting, which on
-/// a model server names a vendor model.
+/// Returns the arguments that start a driver's own CLI on a model.
 pub fn model_args(driver: Driver, model: &str) -> Vec<String> {
     match driver {
         Driver::Claude => vec!["--model".to_owned(), model.to_owned()],
@@ -700,16 +662,13 @@ pub fn model_args(driver: Driver, model: &str) -> Vec<String> {
     }
 }
 
-/// The model a profile on a server starts on when nothing names one: the first of `ids` (the
-/// server's order) that is not an embedding model. Ollama and LM Studio list those beside chat
-/// models with nothing but the name to tell them apart, and one cannot hold a conversation.
+/// Returns the first of the ids that is not an embedding model.
 pub fn first_chat_model<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     ids.into_iter()
         .find(|id| !id.to_ascii_lowercase().contains("embed"))
 }
 
-/// What is known of one model a server lists: whether it can hold a conversation (not an
-/// embedding model) and, when the server says, whether it can call tools.
+/// What is known of one model a server lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
@@ -728,9 +687,7 @@ impl ModelInfo {
     }
 }
 
-/// What an Ollama `POST /api/show` answer says of a model: `(chat, tools)` from its
-/// `capabilities` (`completion`, `embedding`, `tools`, …). `None` when it lists none (an older
-/// server), so the name decides.
+/// Parses an Ollama `POST /api/show` answer into chat and tools support.
 pub fn parse_ollama_show(json: &str) -> Option<(bool, bool)> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let caps: Vec<&str> = value
@@ -746,9 +703,7 @@ pub fn parse_ollama_show(json: &str) -> Option<(bool, bool)> {
     Some((chat, caps.contains(&"tools")))
 }
 
-/// What an LM Studio `GET /api/v1/models` answer (0.4 and later) says of each model, by key:
-/// `type` `llm` is a chat model (`embedding` is not), and `capabilities.trained_for_tool_use`
-/// says whether it calls tools. Models it does not describe are left to their names.
+/// Parses an LM Studio model list answer into model infos.
 pub fn parse_lmstudio_models(json: &str) -> Vec<ModelInfo> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
@@ -772,8 +727,7 @@ pub fn parse_lmstudio_models(json: &str) -> Vec<ModelInfo> {
         .collect()
 }
 
-/// The model ids of a `/v1/models` answer (`{"data": [{"id": …}, …]}`), in the server's order,
-/// without duplicates, empty or oversized ids, or control characters; at most [`MAX_MODELS`].
+/// Parses the model ids of a `/v1/models` answer.
 pub fn parse_models(json: &str) -> Result<Vec<String>, String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|_| "The server's model list is not JSON".to_owned())?;
@@ -1321,9 +1275,7 @@ mod tests {
         assert!(parse_models(&long).unwrap().is_empty());
     }
 
-    /// A model server's overlay (or a profile's own settings) and a worker's sandbox become one
-    /// `--settings`, the later block replacing an earlier one whole; one is left alone, and a
-    /// file beside another is refused.
+    /// Checks that every settings block collapses into one.
     #[test]
     fn collapse_settings_merges_every_settings_into_one() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();

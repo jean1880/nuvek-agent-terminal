@@ -57,8 +57,7 @@ pub(crate) struct ChangesContent {
     pub(crate) columns: Vec<ChangesColumn>,
 }
 
-/// The paths changed in every one of `columns` (each ready, at least two), in the first one's
-/// order: where the sides' work overlaps.
+/// Returns the paths changed in every column.
 pub(crate) fn changed_in_all(columns: &[ChangesColumn]) -> Vec<String> {
     let diffs: Vec<&crate::git::TabDiff> = columns
         .iter()
@@ -107,12 +106,11 @@ thread_local! {
     static LAST_OPENED: RefCell<Option<WeakCompareWindow>> = const { RefCell::new(None) };
 }
 
-/// A compare window. Cheap to clone: every clone is the same window, which stays alive until
-/// its `adw::Window` is destroyed, whoever holds a clone.
+/// A compare window.
 #[derive(Clone)]
 pub(crate) struct CompareWindow(Rc<Inner>);
 
-/// A weak hold on a [`CompareWindow`], for async reads that must not keep a closed window alive.
+/// A weak hold on a compare window.
 #[derive(Clone)]
 pub(crate) struct WeakCompareWindow(std::rc::Weak<Inner>);
 
@@ -123,8 +121,7 @@ impl WeakCompareWindow {
 }
 
 impl CompareWindow {
-    /// A window titled `title`, sized from `parent` and closed with it, showing a spinner until
-    /// the first [`Self::show`]. Not yet presented.
+    /// Creates a compare window titled and sized from its parent.
     pub(crate) fn new(parent: &gtk4::Window, title: &str) -> Self {
         let heading = adw::WindowTitle::new(title, "");
         let refresh = gtk4::Button::builder()
@@ -240,27 +237,23 @@ impl CompareWindow {
         &self.0.window
     }
 
-    /// Calls `refresh` with this window when Refresh is clicked: it should read again
-    /// ([`Self::begin`]). Handed the window, so it need not hold one (which would keep the
-    /// window alive through its own callback).
+    /// Sets the function called with this window when Refresh is clicked.
     pub(crate) fn connect_refresh(&self, refresh: impl Fn(&CompareWindow) + 'static) {
         *self.0.on_refresh.borrow_mut() = Some(Rc::new(refresh));
     }
 
-    /// Calls `keep` with this window and the column whose Keep This One was clicked (a column
-    /// shown as [`KeepState::Offered`]). Handed the window, as Refresh is.
+    /// Sets the function called with this window and the column whose Keep This One was clicked.
     pub(crate) fn connect_keep(&self, keep: impl Fn(&CompareWindow, usize) + 'static) {
         *self.0.on_keep.borrow_mut() = Some(Rc::new(keep));
     }
 
-    /// Starts a read: its generation, which only [`Self::show`] or [`Self::show_error`] of the
-    /// newest read draws. What is shown stays until then; Refresh waits for the answer.
+    /// Starts a read and returns its generation.
     pub(crate) fn begin(&self) -> u64 {
         self.0.refresh.set_sensitive(false);
         self.0.generation.next()
     }
 
-    /// Draws `content`, unless a newer read has started since `generation`.
+    /// Draws the content of a read.
     pub(crate) fn show(&self, generation: u64, content: &CompareContent) {
         if !self.0.generation.is_current(generation) {
             return;
@@ -279,7 +272,7 @@ impl CompareWindow {
         self.replace_page(&page);
     }
 
-    /// Says why the read failed, unless a newer read has started since `generation`.
+    /// Shows why the read failed.
     pub(crate) fn show_error(&self, generation: u64, why: &str) {
         if !self.0.generation.is_current(generation) {
             return;
@@ -297,15 +290,13 @@ impl CompareWindow {
         replace_shown(&self.0.stack, page);
     }
 
-    /// Starts a read of the Changes tab (showing the tab's switcher from then on): its
-    /// generation, which only the newest [`Self::show_changes`] or
-    /// [`Self::show_changes_error`] draws.
+    /// Starts a read of the Changes tab and returns its generation.
     pub(crate) fn begin_changes(&self) -> u64 {
         self.0.switcher.set_visible(true);
         self.0.changes_generation.next()
     }
 
-    /// Draws the Changes tab, unless a newer read of it has started since `generation`.
+    /// Draws the Changes tab.
     pub(crate) fn show_changes(&self, generation: u64, content: &ChangesContent) {
         if !self.0.changes_generation.is_current(generation) {
             return;
@@ -313,7 +304,7 @@ impl CompareWindow {
         replace_shown(&self.0.changes, &changes_page(content));
     }
 
-    /// Says why the Changes tab could not be read, unless a newer read has started.
+    /// Shows why the Changes tab could not be read.
     pub(crate) fn show_changes_error(&self, generation: u64, why: &str) {
         if !self.0.changes_generation.is_current(generation) {
             return;
@@ -348,8 +339,7 @@ fn replace_shown(stack: &gtk4::Stack, page: &gtk4::Widget) {
     stack.set_visible_child_name("shown");
 }
 
-/// The Changes tab for `content`: its note, the files changed on every side, then a column
-/// per side with its totals and its files.
+/// Builds the Changes tab page for its content.
 fn changes_page(content: &ChangesContent) -> gtk4::Widget {
     let outer = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -430,8 +420,7 @@ fn label(text: &str, classes: &[&str]) -> gtk4::Label {
         .build()
 }
 
-/// The footer under the columns: Keep This One for each column that offers it (calling `keep`
-/// with the column), or what was decided. `None` when no column has anything to show.
+/// Builds the footer under the columns, if any column has something to show.
 fn keep_footer(
     content: &CompareContent,
     keep: &(impl Fn(usize) + Clone + 'static),
@@ -479,8 +468,7 @@ fn keep_footer(
     Some(grid.upcast())
 }
 
-/// The page for `content`: a heading per column, then the rows lined up by turn, then the
-/// columns' footer ([`keep_footer`]).
+/// Builds the page for its content.
 fn content_page(
     content: &CompareContent,
     keep: &(impl Fn(usize) + Clone + 'static),
@@ -578,7 +566,7 @@ fn content_page(
     outer.upcast()
 }
 
-/// One cell: its entries in order, or a dim note when the column has no such turn.
+/// Builds one cell.
 fn cell_widget(cell: &[Entry], kind: RowKind) -> gtk4::Widget {
     let cell_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -600,7 +588,7 @@ fn cell_widget(cell: &[Entry], kind: RowKind) -> gtk4::Widget {
     cell_box.upcast()
 }
 
-/// What an entry's status adds to its line: nothing once it completed.
+/// Returns what an entry's status adds to its line.
 fn status_note(entry: &Entry) -> Option<&'static str> {
     if entry.open() {
         return Some("running");
@@ -688,9 +676,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The window lines two columns up by turn, says what a short column lacks, draws only the
-    /// newest read, and its every button has a name. Run from the window test (GTK is
-    /// initialised there).
+    /// Checks that the window lines columns up by turn.
     pub(crate) fn the_window_lines_columns_up_by_turn(parent: &gtk4::Window) {
         let ctx = glib::MainContext::default();
         let window = CompareWindow::new(parent, "Compare Forks");

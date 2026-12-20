@@ -42,12 +42,7 @@ enum ProfileArg {
     DropWithValue,
 }
 
-/// agy is a Go binary: its flag parser takes one or two leading dashes and an optional
-/// `=value`. Names are compared with `-` and `_` treated alike, so near-spellings are caught too.
-/// The undocumented config-directory flags ([`agy_guard::CONFIG_DIR_FLAGS`]) move agy's whole
-/// configuration (hooks, MCP servers, settings) away from `$HOME/.gemini`, the one the app's
-/// delegation checks (verified live for `--gemini_dir=`, agy 1.3.5); they take a value, inline
-/// or as the next argument.
+/// Classifies one profile argument as owned by the adapter or passed through.
 fn classify_profile_arg(arg: &str) -> ProfileArg {
     let Some((name, inline_value)) = agy_guard::flag_name(arg) else {
         return ProfileArg::Keep;
@@ -65,8 +60,7 @@ fn classify_profile_arg(arg: &str) -> ProfileArg {
     ProfileArg::Keep
 }
 
-/// The profile arguments with every launch decision the adapter owns removed, after a `--` too:
-/// Go's `--` ends only the FlagSet parsing it, and a subcommand's FlagSet parses what follows.
+/// Returns the profile arguments with every launch decision the adapter owns removed.
 fn profile_args(extra_args: &[String]) -> Vec<String> {
     let mut kept = Vec::with_capacity(extra_args.len());
     let mut args = extra_args.iter();
@@ -84,12 +78,7 @@ fn profile_args(extra_args: &[String]) -> Vec<String> {
 
 const HOOK_DENIAL: &str = "tool call denied by pre-tool hook";
 
-/// Whether a step's error is agy's own report that a hook refused it before it ran (then the
-/// step is [`ItemStatus::Declined`]), rather than the failure of a tool that did run
-/// ([`ItemStatus::Failed`]). Only that report's exact shape counts, as agy writes it (recorded
-/// in `tests/fixtures/agy-hook-approval.ndjson`): an error object of type `TOOL_ERROR` whose
-/// message begins with the refusal, on a step with no tool output. A tool that ran can put any
-/// text in its error, the refusal's words included, and a tool that ran may leave output.
+/// Returns whether a step's error is agy's report that a hook refused it before it ran.
 fn refused_before_running(error: Option<&Value>, output: Option<&Value>) -> bool {
     let Some(error) = error else {
         return false;
@@ -133,7 +122,7 @@ impl Default for AgyAdapter {
 }
 
 impl AgyAdapter {
-    /// `program` is the binary used for side processes; [`Adapter::argv`] uses the session's own.
+    /// Creates an adapter that uses a program for side processes.
     pub fn new(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
@@ -156,9 +145,7 @@ impl AgyAdapter {
         }
     }
 
-    /// Item id for step `index`: `<conv8>:<kind>-<n>` (first 8 chars of the conversation id,
-    /// so ids stay unique across conversations), else the adapter's own prefix. An item already
-    /// open under an earlier prefix keeps it.
+    /// Returns the item id for a step index.
     fn item_id(&self, kind: &str, index: u64) -> String {
         let suffix = format!(":{kind}-{index}");
         if let Some(open) = self.open_items.iter().find(|i| i.ends_with(&suffix)) {
@@ -171,8 +158,7 @@ impl AgyAdapter {
         format!("{prefix}{suffix}")
     }
 
-    /// The whole text of a response item, as a snapshot so the store scrubs it in one piece (a
-    /// secret split across deltas is only caught there).
+    /// Emits the whole text of a response item as one snapshot.
     fn flush_text(&mut self, out: &mut Vec<Envelope>, id: &str) {
         let text = self.resp_text.remove(id).and_then(BoundedText::into_whole);
         if let Some(text) = text.filter(|t| !t.is_empty()) {
@@ -218,9 +204,7 @@ impl AgyAdapter {
         crate::adapter::start_open_item(&mut self.open_items, out, id, kind, title, input);
     }
 
-    /// Opens a thinking item. agy hands over each thinking block whole (its transcript has it,
-    /// stdout does not stream it), so the block is Complete from the start: never streamed for
-    /// show.
+    /// Opens a thinking item that is complete from the start.
     fn start_thinking(&mut self, out: &mut Vec<Envelope>, id: &str) {
         self.start_item(out, id, ItemKind::Reasoning, "Thinking".to_owned());
         out.push(
@@ -529,9 +513,7 @@ impl Adapter for AgyAdapter {
         &self.caps
     }
 
-    /// Every process runs with the skip flag alone: headless agy cannot ask before acting.
-    /// Profile arguments cannot supply another skip flag or redirect the configuration away
-    /// from `$HOME/.gemini`, where delegation checks its registration.
+    /// Returns the command-line arguments for an agy process.
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         let mut argv = vec![session.program.clone()];
         argv.extend(profile_args(&session.extra_args));
@@ -709,9 +691,7 @@ impl Adapter for AgyAdapter {
         }
     }
 
-    /// A side command is a reading, never the thread's work: it raises no `RateLimited`, which
-    /// says the agent refused a turn (and may arrive after the next turn has started). A usage
-    /// reading at 100 % is still a `QuotaUpdated`, which the window reads as out of quota.
+    /// Feeds the output of a side command into the session as a reading.
     fn feed_side(&mut self, id: &str, stdout: &str, success: bool) -> Vec<Envelope> {
         let kind = self.side_kinds.remove(id).unwrap_or(SideKind::Json);
         let mut quota = None;
@@ -799,8 +779,7 @@ fn env(event: Event) -> Envelope {
     Envelope::new(event)
 }
 
-/// A thinking block's whole text: a snapshot, so a repeated step update replaces it rather than
-/// appending it again.
+/// Returns a thinking block's whole text as a snapshot envelope.
 fn thinking_text(id: &str, text: &str) -> Envelope {
     Envelope::new(Event::ContentSnapshot {
         stream: StreamKind::Reasoning,
@@ -866,10 +845,7 @@ fn error_message(v: &Value) -> Option<String> {
     }
 }
 
-/// One `denied_actions` entry as words. agy writes either a bare name or an object; its policy
-/// writes `{"action":"command","display_name":"RunCommand"}` (seen in stored threads,
-/// 2026-10-10), shown as `RunCommand (command)`. Older or other shapes name the tool under
-/// `name`/`tool_name`/`tool`. Anything unrecognised falls back to its JSON rather than nothing.
+/// Returns one `denied_actions` entry as words.
 fn denied_name(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -894,7 +870,7 @@ fn denied_name(v: &Value) -> String {
     }
 }
 
-/// `agy models`: `id<TAB>display` per line. A line without a tab is an id with no display name.
+/// Parses `agy models` output into ids and display names.
 fn parse_models(stdout: &str) -> Value {
     let models: Vec<Value> = stdout
         .lines()
@@ -908,7 +884,7 @@ fn parse_models(stdout: &str) -> Value {
     Value::Array(models)
 }
 
-/// The JSON document of a side command; the last JSON line wins, plain text is kept as a string.
+/// Returns the JSON document of a side command.
 fn parse_side_json(stdout: &str) -> Value {
     let text = stdout.trim();
     if let Ok(v) = serde_json::from_str::<Value>(text) {
@@ -920,8 +896,7 @@ fn parse_side_json(stdout: &str) -> Value {
         .unwrap_or_else(|| Value::String(text.to_owned()))
 }
 
-/// Reads an explicit JSON `null` as the type's default, so a frame carrying
-/// `"state": null` still parses (`#[serde(default)]` only covers a missing key).
+/// Deserializes an explicit JSON `null` as the type's default.
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1027,8 +1002,7 @@ struct AgyUsage {
 }
 
 impl From<&AgyUsage> for Usage {
-    /// agy's `total_tokens` equals input + output, so thinking is already inside `output_tokens`
-    /// and cache reads inside `input_tokens` (matching the canonical convention).
+    /// Converts agy's usage report into the canonical usage.
     fn from(u: &AgyUsage) -> Self {
         Usage {
             input_tokens: u.input_tokens,
@@ -1068,7 +1042,7 @@ mod tests {
         events
     }
 
-    /// True when the envelope belongs to the item `<conv8>:<tail>`.
+    /// Returns whether the envelope belongs to an item.
     fn is_item(e: &Envelope, tail: &str) -> bool {
         e.item
             .as_deref()
@@ -1344,9 +1318,7 @@ mod tests {
         );
     }
 
-    /// Only agy's own report of a hook refusal is a step refused before it ran (`Declined`). A
-    /// tool that ran and failed stays `Failed`, even when its error quotes the refusal's words
-    /// (a command can print anything).
+    /// Checks that only agy's own hook refusal report makes a step declined.
     #[test]
     fn only_a_hook_refusal_is_declined_never_a_failure_that_quotes_one() {
         let status = |message: &str| {
@@ -1377,9 +1349,7 @@ mod tests {
         }
     }
 
-    /// The refusal is recognised by the whole shape of agy's report (the fixture's step 4: a
-    /// `TOOL_ERROR` object, the refusal first, no output), never by its words alone: a tool that
-    /// ran and whose own error begins with the refusal sentence is still `Failed`.
+    /// Checks that a tool that ran and failed with a refusal-like error stays failed.
     #[test]
     fn an_executed_tool_whose_error_begins_with_the_refusal_is_still_failed() {
         let fixture_step = HOOK
@@ -1488,8 +1458,7 @@ mod tests {
         assert!(matches!(ev[1].event, Event::TurnCompleted { .. }));
     }
 
-    /// agy's policy writes `{"action","display_name"}` objects (the frame below is a real one,
-    /// from a stored thread): the notice names them, never their JSON.
+    /// Checks that policy denials are named instead of dumped as JSON.
     #[test]
     fn policy_denials_are_named_not_dumped_as_json() {
         let mut a = AgyAdapter::default();
@@ -1534,8 +1503,7 @@ mod tests {
         assert_eq!(name(json!({"what": 1})), r#"{"what":1}"#);
     }
 
-    /// An unexpected exit right after a turn with denials says which, and that a message
-    /// resumes; an expected exit, or one after a new prompt, adds nothing.
+    /// Checks that an unexpected exit right after denials names them.
     #[test]
     fn an_exit_right_after_denials_names_them() {
         let denial = r#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":"command","display_name":"RunCommand"}]}}"#;
@@ -1640,8 +1608,7 @@ mod tests {
         assert!(!a.capabilities().live_input);
     }
 
-    /// agy's stream input is text only (live, 2026-11-02): a prompt with images is refused before
-    /// anything is written, never sent without them.
+    /// Checks that a prompt with images is refused whole.
     #[test]
     fn a_prompt_with_images_is_refused_whole() {
         let mut a = AgyAdapter::new("/usr/bin/agy");
@@ -1927,8 +1894,7 @@ mod tests {
         }
     }
 
-    /// A profile cannot move the configuration away from the directory delegation checks or
-    /// supply its own skip flag. Every launch carries exactly one skip flag.
+    /// Checks that extra arguments cannot move the config directory or set the skip flag.
     #[test]
     fn extra_args_cannot_move_the_config_dir_or_set_the_skip_flag() {
         let a = AgyAdapter::default();
@@ -2158,9 +2124,7 @@ mod tests {
         assert!(events.iter().any(|e| matches!(&e.event, Event::ContentDelta { stream: StreamKind::Assistant, text } if text == "The file looks good.")));
     }
 
-    /// A step whose stdout carries no parameters takes them from the transcript's record of
-    /// the call, decoded, and titles
-    /// `Read /etc/hostname`.
+    /// Checks that transcript calls fill a bare step and title it.
     #[test]
     fn w0_transcript_calls_fill_a_bare_step_and_title_it() {
         let transcript: Value = serde_json::from_str(
@@ -2199,9 +2163,7 @@ mod tests {
         );
     }
 
-    /// An image read (live, 2026-11-14: `read_file` on a PNG, no output on stdout) shows the copy
-    /// agy gave its model, which the session put on the step: a `ToolImage` on the read's own
-    /// card, before it completes. Any other kind of step shows none, media or not.
+    /// Checks that an image read shows the copy agy gave its model.
     #[test]
     fn an_image_read_shows_the_copy_agy_gave_its_model() {
         let mut a = AgyAdapter::default();
@@ -2246,10 +2208,7 @@ mod tests {
         );
     }
 
-    /// Recorded agy frames (`read-outside-project.jsonl`) with the thinking the
-    /// session reads from agy's transcript put on the step, as `enrich_agy_step` does: one
-    /// reasoning block, Complete at once (never Streaming), its text whole, delivered once even
-    /// though the step is reported twice (ACTIVE, then DONE).
+    /// Checks that agy thinking is one whole block, never streamed.
     #[test]
     fn w0_agy_thinking_is_one_whole_block_never_streamed() {
         let fixture = include_str!("../../../tests/fixtures/real/agy/read-outside-project.jsonl");

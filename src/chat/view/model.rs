@@ -90,7 +90,7 @@ impl Body {
     }
 }
 
-/// How the one reasoning widget shows a block: the four states of the UX contract.
+/// How the reasoning widget shows a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReasoningView {
     pub state: ReasoningState,
@@ -100,7 +100,7 @@ pub struct ReasoningView {
     pub expandable: bool,
 }
 
-/// The view of a reasoning block (pure; the widget only applies it).
+/// The view of a reasoning block.
 pub fn reasoning_view(
     text: &str,
     streaming: bool,
@@ -149,8 +149,7 @@ pub fn reasoning_view(
     }
 }
 
-/// The agent a command card launches, read from its input (structured, else the streamed text
-/// once it parses); `None` for anything else.
+/// Returns the agent a command card launches, read from its input.
 pub(super) fn shell_launch(tool: &Tool) -> Option<agent_core::agent_command::AgentCommand> {
     if tool.kind != ItemKind::Command {
         return None;
@@ -171,7 +170,7 @@ pub(super) fn shell_launch(tool: &Tool) -> Option<agent_core::agent_command::Age
     agent_core::agent_command::from_command_input(input)
 }
 
-/// Empty plans and wholly completed plans do not occupy the active-work shelf.
+/// Returns whether a plan occupies the active-work shelf.
 pub(super) fn plan_is_active(steps: &[PlanStep]) -> bool {
     steps
         .iter()
@@ -187,8 +186,7 @@ pub enum Tone {
 const LIVE_HEAD_CHARS: usize = 5_000;
 const LIVE_TAIL_CHARS: usize = agent_core::import::MAX_TOOL_OUTPUT_CHARS - LIVE_HEAD_CHARS;
 
-/// Where a tool's kept output was cut: the note's place in bytes, and how many characters it
-/// stands for.
+/// Where a tool's kept output was cut.
 #[derive(Debug, Clone, Copy)]
 struct Cut {
     at: usize,
@@ -199,9 +197,7 @@ fn cut_note(chars: usize) -> String {
     format!("\n[… {chars} characters of output cut here …]\n")
 }
 
-/// Keeps `output` to its start and its newest end, with a note between them saying how much was
-/// cut. `cut` is where an earlier call left that note; it counts only while the note is still
-/// there, so an output rewritten since is cut from the start.
+/// Keeps an output to its start and newest end with a note between them.
 fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
     let found = cut.take().and_then(|c| {
         let note = cut_note(c.chars);
@@ -268,7 +264,7 @@ pub struct SubagentSummary {
 }
 
 impl SubagentSummary {
-    /// What it was asked to do, or a line saying it did not say.
+    /// Returns what the sub-agent was asked to do.
     pub fn task_text(&self) -> &str {
         if self.task.is_empty() {
             "No task reported"
@@ -293,9 +289,7 @@ impl SubagentSummary {
         }
     }
 
-    /// Whether it is at work right now. A delegated worker between runs (its last turn done or
-    /// interrupted, waiting for its parent's next message) is active but not running: only a
-    /// worker with a current run is.
+    /// Returns whether the worker is running right now.
     pub fn running(&self) -> bool {
         if self.waiting_on_user {
             return true;
@@ -308,9 +302,7 @@ impl SubagentSummary {
         }
     }
 
-    /// A delegated worker between runs: alive and open to its parent's next message, but with
-    /// nothing running (a cancelled run leaves it here). The lists file it with the finished
-    /// ones rather than the active.
+    /// Returns whether the worker is between runs.
     pub fn idle(&self) -> bool {
         self.active() && !self.running()
     }
@@ -347,8 +339,7 @@ impl SubagentSummary {
         }
     }
 
-    /// A shell command that launches an agent (`cross-agent agy …`, `claude -p …`): a sub-agent
-    /// no delegation tool announced, on the agent it launched. `None` for any other command.
+    /// Returns the sub-agent summary of a shell command that launches an agent.
     fn of_shell(item: &Item, tool: &Tool) -> Option<Self> {
         let launch = shell_launch(tool)?;
         let label = launch.driver.info().label;
@@ -427,8 +418,7 @@ impl SubagentSummary {
     }
 }
 
-/// Everything [`SubagentSummary::of`] or [`SubagentSummary::of_shell`] (`shell`) reads from a
-/// tool item besides its id: an item whose source is unchanged reads the same summary.
+/// What a sub-agent summary reads from a tool item besides its id.
 #[derive(Debug)]
 struct SummarySource {
     shell: bool,
@@ -467,7 +457,7 @@ impl SummarySource {
     }
 }
 
-/// A tool item's summary as last read ([`Transcript::subagents`]), with its source.
+/// A tool item's summary as last read.
 #[derive(Debug)]
 struct SummaryMemo {
     source: SummarySource,
@@ -475,8 +465,7 @@ struct SummaryMemo {
     pass: u64,
 }
 
-/// The string value of `"key":` in JSON that may still be arriving (cut anywhere). Only a value
-/// whose closing quote has arrived counts, so a half-streamed description is never shown.
+/// Returns the string value of a key in JSON that may still be arriving.
 fn partial_string_field(text: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let after = &text[text.find(&needle)? + needle.len()..];
@@ -558,8 +547,7 @@ pub enum QuestionState {
     Expired,
 }
 
-/// A form (or link) a tool server asked for. What the user typed is never kept here: the card
-/// sends it and only the outcome is stored.
+/// A form or link a tool server asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormCard {
     pub request: String,
@@ -570,8 +558,7 @@ pub struct FormCard {
     pub refused: bool,
 }
 
-/// Whether a form can be shown and answered: fields that pass the checks, or a link that may be
-/// opened. A form that cannot be is closed on arrival and raises no badge or notification.
+/// Returns whether a form can be shown and answered.
 pub fn form_answerable(form: &Form) -> bool {
     match form {
         Form::Fields { fields } => form::check_form(fields).is_ok(),
@@ -631,8 +618,7 @@ impl Gauge {
     }
 }
 
-/// What the thread is doing, counting its background work as well as the main agent's turn: the
-/// one status the view shows.
+/// What the thread is doing, counting background work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Activity {
     Idle,
@@ -650,8 +636,7 @@ pub enum Activity {
 }
 
 impl Activity {
-    /// What the header shows given where the agent process is in its life: a start in progress
-    /// says so over anything else, since nothing the thread does can show until the agent is up.
+    /// Returns the activity given where the agent process is in its life.
     pub fn with_lifecycle(self, lifecycle: crate::chat::Lifecycle) -> Self {
         if lifecycle.starting {
             return Self::Starting;
@@ -659,8 +644,7 @@ impl Activity {
         self
     }
 
-    /// The thread's status from the main turn and the background task list. `ran`: a turn has
-    /// run in this thread (so an idle one has finished rather than never started).
+    /// Returns the thread's status from the main turn and the background tasks.
     pub fn of(main_running: bool, background: &[BackgroundTask], ran: bool) -> Self {
         if main_running {
             Self::Working {
@@ -677,7 +661,7 @@ impl Activity {
         }
     }
 
-    /// What the header says; `None` shows nothing.
+    /// What the header says.
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Idle => None,
@@ -725,7 +709,7 @@ impl Activity {
         }
     }
 
-    /// Whether a spinner turns: something is still running.
+    /// Returns whether a spinner turns.
     pub fn busy(&self) -> bool {
         matches!(
             self,
@@ -741,9 +725,7 @@ impl Activity {
 
 const STATUS_TASKS: usize = 3;
 
-/// The item ids of the sub-agents `env` says were started or are at work. One it named before
-/// is named again: whoever asks tells the new ones apart. A command that launches one is known
-/// only once its input is ([`Transcript::launches`]).
+/// Returns the item ids of the sub-agents an envelope says started or are at work.
 pub fn begun(env: &Envelope, driver: Driver) -> Vec<ItemId> {
     match &env.event {
         Event::ItemStarted {
@@ -759,8 +741,7 @@ pub fn begun(env: &Envelope, driver: Driver) -> Vec<ItemId> {
     }
 }
 
-/// A background task as the status names it: its description's first line, else what kind of
-/// task it is.
+/// Returns a background task's name.
 pub fn task_name(task: &BackgroundTask) -> String {
     let first_line = |d: &str| {
         d.lines()
@@ -863,8 +844,7 @@ impl Transcript {
         self.items.keys().cloned().collect()
     }
 
-    /// User prompts in display order, for the composer's per-thread recall history. The prompt a
-    /// busy switch sent for the user is not theirs, so it is left out.
+    /// Returns the user prompts in display order.
     pub fn user_messages(&self) -> Vec<String> {
         self.order
             .iter()
@@ -878,9 +858,7 @@ impl Transcript {
             .collect()
     }
 
-    /// Every image in the thread in display order, a card's nested steps after the card: the
-    /// user's, a reply's, a tool's result and what an agent showed. `agent` names the agent the
-    /// image came from (the one last heard before it), for the viewer's "from …".
+    /// Returns every image in the thread in display order.
     pub fn images(&self) -> Vec<ThreadImage> {
         fn walk(
             t: &Transcript,
@@ -926,9 +904,7 @@ impl Transcript {
         out
     }
 
-    /// Shows the choices a reply ended with, replacing any chips still showing. Nothing pends on
-    /// them: they are no [`PendingInterruption`], no request is registered, and a question
-    /// without options offers nothing.
+    /// Shows the choices a reply ended with as quick-reply chips.
     fn offer_quick_replies(
         &mut self,
         request: Option<&str>,
@@ -949,8 +925,7 @@ impl Transcript {
         out
     }
 
-    /// Takes the quick-reply chips away (the user sent a prompt, a turn began, or they chose
-    /// Dismiss).
+    /// Takes the quick-reply chips away.
     pub fn dismiss_quick_replies(&mut self) -> Vec<Change> {
         let ids: Vec<ItemId> = self
             .order
@@ -973,7 +948,7 @@ impl Transcript {
             .any(|i| matches!(i.body, Body::QuickReplies(_)))
     }
 
-    /// Removes an item from the transcript (e.g. popping a queued user message).
+    /// Removes an item from the transcript.
     pub fn remove_item(&mut self, id: &str) -> Vec<Change> {
         self.cuts.remove(id);
         if let Some(item) = self.items.remove(id) {
@@ -987,7 +962,7 @@ impl Transcript {
         }
     }
 
-    /// Returns the most recent unhandled approval or question requiring operator action, if any.
+    /// Returns the most recent unhandled approval or question, if any.
     pub fn pending_interruption(&self) -> Option<PendingInterruption> {
         for id in self.order.iter().rev() {
             if let Some(item) = self.items.get(id) {
@@ -1025,7 +1000,7 @@ impl Transcript {
         None
     }
 
-    /// How many approvals, questions and forms wait on the user (the shelf shows the newest).
+    /// Returns how many approvals, questions and forms wait on the user.
     pub fn pending_count(&self) -> usize {
         self.order
             .iter()
@@ -1055,7 +1030,7 @@ impl Transcript {
             .collect()
     }
 
-    /// Whether `id` is a sub-agent or one of its steps (at any depth): what the explorer shows.
+    /// Returns whether an id is a sub-agent or one of its steps.
     pub fn in_subagent(&self, id: &str) -> bool {
         let mut next = Some(id);
         while let Some(id) = next {
@@ -1094,8 +1069,7 @@ impl Transcript {
         held.iter().any(|r| r.id == image)
     }
 
-    /// Every sub-agent the thread started, nested ones and agents its shell commands launched
-    /// included, in the order they began.
+    /// Returns every sub-agent the thread started, in the order they began.
     pub fn subagents(&self) -> Vec<SubagentSummary> {
         let mut memo = self.summaries.borrow_mut();
         let pass = self.summary_pass.get().wrapping_add(1);
@@ -1183,8 +1157,7 @@ impl Transcript {
         out
     }
 
-    /// Says which sub-agent started each of `agents`: the one whose steps hold its call, or the
-    /// worker its provider or the delegation registry names.
+    /// Sets which sub-agent started each of the agents.
     fn name_starters(&self, agents: &mut [SubagentSummary]) {
         let workers: Vec<(String, ItemId)> = agents
             .iter()
@@ -1207,8 +1180,7 @@ impl Transcript {
         }
     }
 
-    /// The sub-agent whose steps item `id` is among, one a shell command launched included
-    /// (`None`: the thread's own, or not known).
+    /// Returns the sub-agent whose steps hold an item.
     pub fn starter_of(&self, id: &str) -> Option<ItemId> {
         let up = |id: &str| self.items.get(id).and_then(|item| item.parent.clone());
         std::iter::successors(up(id), |at| up(at)).find(|at| {
@@ -1230,7 +1202,7 @@ impl Transcript {
         self.requests.get(request)
     }
 
-    /// Extra access the user granted Codex for its session, one line each (empty: none).
+    /// Returns the extra access the user granted Codex for its session.
     pub fn extra_access(&self) -> &[String] {
         &self.extra_access
     }
@@ -1239,16 +1211,13 @@ impl Transcript {
         self.last_model.as_deref()
     }
 
-    /// Every sub-agent of the thread whatever started it: [`Self::subagents`], plus `supervised`,
-    /// the delegation registry's workers. Registry handles are canonical; a linked snapshot of a
-    /// supervised worker in this stream must not make a second row for it.
+    /// Returns every sub-agent of the thread, merged with the supervised workers.
     #[cfg(test)]
     pub fn subagents_with(&self, supervised: Vec<SubagentSummary>) -> Vec<SubagentSummary> {
         Self::with_supervised(self.subagents(), supervised)
     }
 
-    /// `own` ([`Self::subagents`], computed once by a caller that needs it too) with
-    /// `supervised` merged in as [`Self::subagents_with`] does.
+    /// Returns the thread's sub-agents merged with the supervised workers.
     pub fn with_supervised(
         mut agents: Vec<SubagentSummary>,
         supervised: Vec<SubagentSummary>,
@@ -1264,14 +1233,13 @@ impl Transcript {
         agents
     }
 
-    /// The agents the thread's running sub-agents are on (any route: the agent's own, the
-    /// provider's workers, the delegation registry's `supervised`), each once, in slot order.
+    /// Returns the agents the running sub-agents are on.
     #[cfg(test)]
     pub fn running_drivers(&self, supervised: Vec<SubagentSummary>) -> Vec<Driver> {
         Self::running_drivers_among(&self.subagents_with(supervised))
     }
 
-    /// [`Self::running_drivers`] of `agents`, a [`Self::subagents_with`] the caller already has.
+    /// Returns the running drivers of the given agents.
     pub fn running_drivers_among(agents: &[SubagentSummary]) -> Vec<Driver> {
         Driver::ALL
             .into_iter()
@@ -1283,23 +1251,19 @@ impl Transcript {
             .collect()
     }
 
-    /// The thread's status. `main_running`: the main agent's turn runs (the model's own view of
-    /// it, or the backend's). The view counts delegated workers too ([`Self::activity_with`]).
+    /// Returns the thread's status.
     #[cfg(test)]
     pub fn activity(&self, main_running: bool) -> Activity {
         self.activity_with(main_running, Vec::new())
     }
 
-    /// [`Self::activity`], counting `supervised` (the delegation registry's workers) as the
-    /// thread's sub-agents: a parent whose turn is over while a delegated worker runs is waiting
-    /// on it, not finished.
+    /// Returns the thread's status counting the supervised workers.
     #[cfg(test)]
     pub fn activity_with(&self, main_running: bool, supervised: Vec<SubagentSummary>) -> Activity {
         self.activity_among(main_running, &self.subagents_with(supervised))
     }
 
-    /// [`Self::activity_with`], given `agents`: a [`Self::subagents_with`] the caller already
-    /// has, so a status refresh walks the items once.
+    /// Returns the thread's status given the sub-agents the caller already has.
     pub fn activity_among(&self, main_running: bool, agents: &[SubagentSummary]) -> Activity {
         if let Some(pending) = self.pending_interruption() {
             return match pending {
@@ -1355,8 +1319,7 @@ impl Transcript {
         activity
     }
 
-    /// Whether `event`, just applied to item `id`, says of a running command that it launches an
-    /// agent: its start, or its input arriving whole after it.
+    /// Returns whether an event says a running command launches an agent.
     pub fn launches(&self, id: &str, event: &Event) -> bool {
         let whole = match event {
             Event::ItemStarted {
@@ -1373,15 +1336,13 @@ impl Transcript {
         whole && self.get(id).is_some_and(running) && self.is_launch(id)
     }
 
-    /// Whether item `id` is a command that launches an agent: it has a card as a sub-agent has.
+    /// Returns whether an item is a command that launches an agent.
     pub fn is_launch(&self, id: &str) -> bool {
         self.get(id)
             .is_some_and(|item| matches!(&item.body, Body::Tool(t) if shell_launch(t).is_some()))
     }
 
-    /// Everything running in the background: the agent's task list, then the workers among
-    /// `agents` still at work (a worker's id is its sub-agent item's). `agents` is a
-    /// [`Self::subagents_with`] the caller already has.
+    /// Returns everything running in the background.
     pub fn background_with(&self, agents: &[SubagentSummary]) -> Vec<BackgroundTask> {
         let mut background = self.background.clone();
         for worker in agents
@@ -1523,7 +1484,7 @@ impl Transcript {
             .collect();
     }
 
-    /// Disconnected/replayed active workers have unknown live state, never an invented closure.
+    /// Returns the state of disconnected or replayed active workers.
     fn settle_workers(&mut self) -> bool {
         let mut changed = !self.waiting_for.is_empty();
         self.waiting_for.clear();
@@ -1548,9 +1509,7 @@ impl Transcript {
         changed
     }
 
-    /// The input an approval card shows. A Codex file-change request names the item it is about
-    /// but carries no diff itself; the diff is in that item's `changes`, which is merged in so the
-    /// card can render it. Everything else is the request's own input.
+    /// Returns the input an approval card shows.
     fn approval_input(&self, input: &Value, item: Option<&str>) -> Value {
         if !agent_kit::editdiff::preview_from_input(input).is_empty() {
             return input.clone();
@@ -1577,9 +1536,7 @@ impl Transcript {
         format!("{prefix}:{}", self.seq)
     }
 
-    /// Where a summary of the turn that ended with top-level item `after` goes: before the first
-    /// row after it that is not another turn's summary (the next turn, prompted or not). `None`:
-    /// at the end (`after` unknown, or nothing since).
+    /// Returns the row a turn's summary goes before.
     fn row_after_turn(&self, after: &str) -> Option<ItemId> {
         let at = self.order.iter().position(|id| id == after)?;
         self.order[at + 1..]
@@ -1593,11 +1550,7 @@ impl Transcript {
             .cloned()
     }
 
-    /// Inserts a top-level item just before `anchor` when that is a known top-level item; else at
-    /// the end, like [`Self::insert`]. An approval goes before the step it asks about: that step's
-    /// card usually started first, so its result (a failure, say) read above the approval that
-    /// let it run. A step inside a sub-agent is not an anchor: approvals stay top-level, where
-    /// the shelf above the composer finds the pending one.
+    /// Inserts a top-level item just before an anchor.
     fn insert_before(&mut self, id: ItemId, body: Body, anchor: Option<&str>) -> ItemId {
         let anchor = anchor
             .and_then(|a| self.items.get(a))
@@ -1616,7 +1569,7 @@ impl Transcript {
         id
     }
 
-    /// Inserts an item (nested under `parent` when that item exists) and returns its id.
+    /// Inserts an item and returns its id.
     fn insert(&mut self, id: ItemId, body: Body, parent: Option<ItemId>) -> ItemId {
         let expanded = matches!(&body, Body::Tool(t) if t.kind == ItemKind::Subagent)
             || matches!(&body, Body::Approval(_) | Body::Question(_) | Body::Form(_));
@@ -1654,7 +1607,7 @@ impl Transcript {
         id
     }
 
-    /// The newest top-level row, not counting prompts still queued behind it.
+    /// Returns the newest top-level row.
     fn newest_row(&self) -> Option<&Item> {
         let end = self.order.len().saturating_sub(self.queued_count);
         self.order[..end]
@@ -1667,7 +1620,7 @@ impl Transcript {
         matches!(self.newest_row().map(|i| &i.body), Some(Body::Notice { text: t, .. }) if t == text)
     }
 
-    /// A row the view adds itself (built-in command output such as `/help`).
+    /// Adds a row the view builds itself.
     pub fn push_notice(&mut self, text: impl Into<String>, tone: Tone) -> Vec<Change> {
         let id = self.next_id("notice");
         let id = self.insert(
@@ -1681,7 +1634,7 @@ impl Transcript {
         vec![Change::Added(id)]
     }
 
-    /// The user answered an approval card; it shows as sent until the agent confirms.
+    /// Marks an approval card as answered.
     pub fn mark_approval_sent(&mut self, request: &str, decision: Decision) -> Vec<Change> {
         self.update_requested(Some(request), |body| match body {
             Body::Approval(a) if a.state == ApprovalState::Pending => {
@@ -1702,7 +1655,7 @@ impl Transcript {
         })
     }
 
-    /// The user submitted or declined a form card; it shows as sent until the agent confirms.
+    /// Marks a form card as submitted or declined.
     pub fn mark_form_sent(&mut self, request: &str) -> Vec<Change> {
         self.update_requested(Some(request), |body| match body {
             Body::Form(f) if f.state == FormState::Pending => {
@@ -1714,8 +1667,7 @@ impl Transcript {
         })
     }
 
-    /// The agent did not accept the answer just sent: the card is answerable again, with a line
-    /// saying so. Does nothing once the form was resolved some other way meanwhile.
+    /// Reopens a form card whose answer the agent did not accept.
     pub fn mark_form_refused(&mut self, request: &str) -> Vec<Change> {
         self.update_requested(Some(request), |body| match body {
             Body::Form(f) if f.state == FormState::Sent => {
@@ -1727,8 +1679,7 @@ impl Transcript {
         })
     }
 
-    /// Applies `f` to the body of the item `request` belongs to: `Updated` when `f` says it
-    /// changed it, nothing for an unknown request.
+    /// Applies a function to the body of the item a request belongs to.
     fn update_requested(
         &mut self,
         request: Option<&str>,
@@ -1748,9 +1699,7 @@ impl Transcript {
         }
     }
 
-    /// Dangerous permissive mode ends with the process that ran it (no new process starts in
-    /// it): once that is gone, the header falls back to the session's own mode. True when it
-    /// was shown.
+    /// Forgets dangerous permissive mode once its process is gone.
     fn forget_bypass(&mut self) -> bool {
         if self.mode == Some(Mode::Bypass) {
             self.mode = None;
@@ -1759,12 +1708,7 @@ impl Transcript {
         false
     }
 
-    /// Closes out what replayed history left open when no agent is alive to finish it: a thread
-    /// stored by an older build (or cut off by a crash) can end mid-turn, with no
-    /// `TurnCompleted`. The turn stops running, streaming text ends, Running tool and sub-agent
-    /// items become Interrupted, unanswered approvals and questions expire (nothing could take
-    /// the answer), and the background list empties. A session that starts later emits its own
-    /// fresh events, so nothing here fights it. Returns whether anything changed.
+    /// Closes out what replayed history left open.
     pub fn settle_stale(&mut self) -> bool {
         let mut changed = self.running || !self.background.is_empty();
         changed |= !self.retire_plan(Some(TurnState::Interrupted)).is_empty();
@@ -1800,9 +1744,7 @@ impl Transcript {
         changed
     }
 
-    /// Whether the tool item `id`, or a sub-agent it runs under, is background work: a call that
-    /// returned while it works on (`run_in_background`, a listed background task) or a worker
-    /// with its own lifecycle. Such work outlives a turn that failed or was stopped.
+    /// Returns whether an item or its sub-agent is background work.
     fn in_background(&self, id: &str) -> bool {
         let mut at = Some(id.to_owned());
         while let Some(id) = at {
@@ -1832,11 +1774,7 @@ impl Transcript {
         false
     }
 
-    /// Ends what a turn that failed or was stopped, or a session that exited, leaves open:
-    /// streaming text stops streaming, and a tool still Running becomes Interrupted (its card's
-    /// spinner stops, as a replayed thread's does in [`Self::settle_stale`]), so no row stays
-    /// busy. With `keep_background`, background work and its steps are left running: they
-    /// outlive the turn. The changed items, in order.
+    /// Ends what a failed or stopped turn, or an exited session, leaves open.
     fn settle_open(&mut self, keep_background: bool) -> Vec<Change> {
         let mut ids: Vec<ItemId> = self
             .items
@@ -1864,11 +1802,7 @@ impl Transcript {
         ids.into_iter().map(Change::Updated).collect()
     }
 
-    /// A sub-agent that finished cannot finish its own steps any more: one still Running (its
-    /// completion was lost) becomes Interrupted, as [`Self::settle_stale`] settles them, so its
-    /// spinner stops, and its text that was still streaming stops. Only its direct steps: a nested sub-agent still running keeps its own
-    /// steps. A background sub-agent (its call returns while it works on) and a worker with its
-    /// own lifecycle are left alone. The changed steps.
+    /// Settles the steps left running by a finished sub-agent.
     fn settle_finished_subagent(&mut self, id: &str) -> Vec<Change> {
         let Some(item) = self.items.get(id) else {
             return Vec::new();
@@ -1917,9 +1851,7 @@ impl Transcript {
         out
     }
 
-    /// Expires every approval, question and form still waiting on the user (or sent and not yet
-    /// acknowledged): nothing can take the answer any more, because the turn that asked ended
-    /// (stopped or failed) or no agent is alive. Returns the items changed.
+    /// Expires every approval, question and form still waiting on the user.
     fn expire_requests(&mut self) -> Vec<ItemId> {
         let mut changed = Vec::new();
         for (id, item) in &mut self.items {
@@ -1950,9 +1882,7 @@ impl Transcript {
         changed
     }
 
-    /// A question the agent withdrew without an answer (its request cancelled or expired, as
-    /// Claude reports any request it drops: `ApprovalResolved { Cancel }`). `expired`: nothing
-    /// can answer it now. Questions already answered keep their state.
+    /// Marks a question the agent withdrew without an answer.
     fn withdraw_question(&mut self, env: &Envelope, expired: bool) -> Vec<Change> {
         self.update_requested(env.request.as_deref(), |body| match body {
             Body::Question(q)
@@ -1969,10 +1899,7 @@ impl Transcript {
         })
     }
 
-    /// Marks every finished reasoning block loaded from history as Replayed (it did not come
-    /// from the live agent). A block the model did not share stays Unavailable, and one still
-    /// streaming (a live session resumed mid-block) is left to its agent.
-    /// Whether any reasoning block's state moved.
+    /// Marks every finished reasoning block loaded from history as replayed.
     pub fn mark_replayed(&mut self) -> bool {
         let mut changed = false;
         for item in self.items.values_mut() {
@@ -2000,8 +1927,7 @@ impl Transcript {
         }
     }
 
-    /// Opens every card item `id` sits in, so its row is built in sight; their ids, innermost
-    /// first.
+    /// Opens every card an item sits in.
     pub fn open_around(&mut self, id: &str) -> Vec<ItemId> {
         let mut owners: Vec<ItemId> = Vec::new();
         let mut next = self.get(id).and_then(|i| i.parent.clone());
@@ -2013,7 +1939,7 @@ impl Transcript {
         owners
     }
 
-    /// Retire the shelf without inferring that pending work was completed.
+    /// Retires the shelf.
     fn retire_plan(&mut self, outcome: Option<TurnState>) -> Vec<Change> {
         let mut changes = Vec::new();
         if let Some(id) = self.plan_item.take() {
@@ -2034,8 +1960,7 @@ impl Transcript {
         changes
     }
 
-    /// Applies one envelope. `driver` is the agent the thread is on right now (the envelope
-    /// does not carry it); it colours assistant rows and detects provider switches.
+    /// Applies one envelope to the transcript.
     pub fn apply(&mut self, env: &Envelope, driver: Driver) -> Vec<Change> {
         let mut out = Vec::new();
         let entering = self.last_driver.is_some_and(|d| d != driver);
@@ -2743,8 +2668,7 @@ impl Transcript {
         out
     }
 
-    /// Forgets the context reading: the process now runs where it means nothing (another
-    /// profile or model server on the same agent and model).
+    /// Forgets the context reading.
     pub fn clear_gauge(&mut self) -> Vec<Change> {
         if self.gauge.take().is_some() {
             vec![Change::Gauge]
@@ -2761,8 +2685,7 @@ impl Transcript {
         }
     }
 
-    /// The thread moved to `driver`: the old agent's workers are done, its gauge means nothing,
-    /// and a divider says where the thread went (and whether it was there before).
+    /// Moves the thread to another agent.
     fn enter_agent(&mut self, driver: Driver, model: Option<String>) -> Vec<Change> {
         let mut out = Vec::new();
         if self.settle_workers() {
@@ -2812,9 +2735,7 @@ impl Transcript {
         vec![Change::Added(id)]
     }
 
-    /// Finishes `id` only when it sits under the same parent as the block that just began: a
-    /// sub-agent's stream (or a background one's) interleaves with the main reply and with
-    /// other sub-agents, and none of those ends another's text.
+    /// Finishes an item only when it sits under the same parent as the new block.
     fn finish_text_beside(&mut self, id: &str, new_parent: Option<&ItemId>) -> Vec<Change> {
         let same = self
             .items
@@ -2839,8 +2760,7 @@ impl Transcript {
         }
     }
 
-    /// The item a content event writes to, creating an implicit assistant/reasoning item when
-    /// the adapter sent text without opening one.
+    /// Returns the item a content event writes to.
     fn text_target(
         &mut self,
         env: &Envelope,
@@ -2897,7 +2817,7 @@ impl Transcript {
         Some(id)
     }
 
-    /// Appends (or with `replace`, sets) a stream's text. Returns whether anything changed.
+    /// Appends or sets a stream's text and returns whether anything changed.
     fn write_stream(&mut self, id: &str, stream: StreamKind, text: &str, replace: bool) -> bool {
         let Some(item) = self.items.get_mut(id) else {
             return false;
@@ -2933,8 +2853,7 @@ impl Transcript {
         true
     }
 
-    /// A permission request answered "Allow for this session": what it granted joins the
-    /// header's "Extra access" list (each line once).
+    /// Records what a session-wide permission grant added to the extra access list.
     fn note_session_grant(&mut self, env: &Envelope) {
         let Some(Body::Approval(a)) = env
             .request
@@ -2980,8 +2899,7 @@ fn rate_limit_notice(resets_at: Option<&str>, now: i64) -> String {
     }
 }
 
-/// A quota reset time as an agent reports it, in epoch seconds: epoch seconds or milliseconds
-/// (Claude), or RFC 3339 (agy, Codex windows).
+/// Parses a quota reset time into epoch seconds.
 pub(crate) fn reset_epoch(at: &str) -> Option<i64> {
     match at.parse::<i64>() {
         Ok(epoch) if at.len() == 13 && at.bytes().all(|b| b.is_ascii_digit()) => Some(epoch / 1000),
@@ -2992,7 +2910,7 @@ pub(crate) fn reset_epoch(at: &str) -> Option<i64> {
     }
 }
 
-/// `at` (epoch seconds) on the local clock: `16:40` on `now`'s day, else `2026-10-27 16:40`.
+/// Formats an epoch time on the local clock.
 pub(crate) fn reset_clock(at: i64, now: i64) -> Option<String> {
     let local = gtk4::glib::DateTime::from_unix_local(at).ok()?;
     let today = gtk4::glib::DateTime::from_unix_local(now).ok();
@@ -3006,8 +2924,7 @@ pub(crate) fn reset_clock(at: i64, now: i64) -> Option<String> {
         .map(Into::into)
 }
 
-/// Adds `refs` an item does not show yet to `held`, up to
-/// [`agent_core::attachment::MAX_PER_ITEM`]; true when anything was added.
+/// Adds the refs an item does not show yet, up to the per-item maximum.
 fn add_images(held: &mut Vec<AttachmentRef>, refs: &[AttachmentRef]) -> bool {
     let before = held.len();
     for r in refs {
@@ -3021,8 +2938,7 @@ fn add_images(held: &mut Vec<AttachmentRef>, refs: &[AttachmentRef]) -> bool {
     held.len() != before
 }
 
-/// Compact token count for the gauge and the compaction divider: `950`, `21k`, `1.2M`.
-/// Whether a user message is the prompt a busy switch sent for the user.
+/// Returns whether a user message is the prompt a busy switch sent for the user.
 pub fn is_switch_continuation(text: &str) -> bool {
     text == crate::chat::SWITCH_CONTINUATION
 }
@@ -3080,10 +2996,7 @@ mod tests {
         }
     }
 
-    /// A stopped or failed turn, or an exited session, leaves no row growing: open text stops
-    /// streaming and running tools become Interrupted, each reported as an update, so its row
-    /// stops being busy. Background work outlives the turn, not the session. A new block of
-    /// text ends the one before it.
+    /// Checks that nothing stays open after a stop, a failure or an exit.
     #[test]
     fn nothing_stays_open_after_a_stop_a_failure_or_an_exit() {
         use crate::chat::view::cards::row_busy;
@@ -3469,9 +3382,7 @@ mod tests {
             .collect()
     }
 
-    /// The recorded Claude turn (`--thinking-display summarized` on 2.1.293),
-    /// through the adapter into the model, renders each thinking block as a non-empty Complete
-    /// "Thought process"; the same events loaded from the store render Replayed.
+    /// Checks that a recorded Claude turn renders its thinking as a complete block.
     #[test]
     fn w0_claude_thinking_renders_complete_live_and_replayed_from_history() {
         use agent_core::adapter::Adapter;
@@ -3507,7 +3418,7 @@ mod tests {
         }
     }
 
-    /// The one widget's four states, and its fallbacks when the adapter says nothing.
+    /// Checks that the reasoning view covers the four states.
     #[test]
     fn reasoning_view_covers_the_four_states() {
         use ReasoningLabel::{Summary, Thinking};
@@ -3862,8 +3773,7 @@ mod tests {
         assert!(changes.iter().any(|change| matches!(change, Change::Mode)));
     }
 
-    /// A replayed or exited dangerous permissive mode is not shown as running: no process
-    /// starts in it, so the header falls back to the session's own mode.
+    /// Checks that dangerous permissive mode is forgotten with its process.
     #[test]
     fn dangerous_permissive_mode_is_forgotten_with_its_process() {
         let bypass = ev(Event::ModeChanged { mode: Mode::Bypass });
@@ -4097,9 +4007,7 @@ mod tests {
         .request(request)
     }
 
-    /// A turn's changes are read after it ends, so the summary may come once the next turn has
-    /// begun: it is shown at the end of its own turn, before the next prompt; with no anchor (or
-    /// one not shown) it goes last.
+    /// Checks that a late turn summary lands at the end of its own turn.
     #[test]
     fn a_late_turn_summary_lands_at_the_end_of_its_own_turn() {
         let changes = |n: &str, after: Option<&str>| {
@@ -4150,8 +4058,7 @@ mod tests {
             .all(|id| matches!(t.items[id].body, Body::TurnChanges { .. })));
     }
 
-    /// The approval reads before the step it let run, so a failure lands below "Allowed", not
-    /// above it. A step inside a sub-agent keeps its approval top-level, where the shelf finds it.
+    /// Checks that approvals read before the step they ask about.
     #[test]
     fn approvals_read_before_the_step_they_ask_about() {
         let mut t = Transcript::new();
@@ -4197,9 +4104,7 @@ mod tests {
         }
     }
 
-    /// A user message's images come with its first `ItemStarted` (live and replayed alike, so the
-    /// bubble never draws without them), survive being queued then sent, and a tool's images
-    /// arrive by `Attachments`, once each, up to the per-item cap.
+    /// Checks that images reach the items they belong to.
     #[test]
     fn images_reach_the_items_they_belong_to() {
         use agent_core::attachment::{user_message_input, Origin, MAX_PER_ITEM};
@@ -4273,8 +4178,7 @@ mod tests {
         assert_eq!(t.order().len(), before);
     }
 
-    /// The thread's images come in display order, a sub-agent's after its card and before what
-    /// follows it, each with the item that holds it and who it came from.
+    /// Checks that a thread's images are listed in display order.
     #[test]
     fn a_threads_images_are_listed_in_display_order() {
         use agent_core::attachment::{user_message_input, Origin};
@@ -4346,8 +4250,7 @@ mod tests {
         }
     }
 
-    /// The summaries `subagents` keeps between walks never differ from a fresh read: through a
-    /// streamed input, new steps, a same-length edit, a shell launch and a removed item.
+    /// Checks that kept sub-agent summaries always match a fresh read.
     #[test]
     fn kept_subagent_summaries_always_match_a_fresh_read() {
         let fresh = |t: &Transcript| {
@@ -4400,9 +4303,7 @@ mod tests {
         assert!(!t.summaries.borrow().contains_key("nested"));
     }
 
-    /// A finished sub-agent's steps still running stop (their completions were lost); those of
-    /// a sub-agent still at work, of a nested sub-agent still running, and of a background
-    /// sub-agent keep running.
+    /// Checks that a finished sub-agent settles its steps left running.
     #[test]
     fn a_finished_subagent_settles_its_steps_left_running() {
         let status = |t: &Transcript, id: &str| match t.get(id).map(|i| &i.body) {
@@ -4862,8 +4763,7 @@ mod tests {
         assert_eq!(t.get("orphan").and_then(|i| i.parent.as_deref()), None);
     }
 
-    /// The agent's own sub-agent runs on its agent: the dots light that agent while it runs, and
-    /// no other.
+    /// Checks that running drivers follow the agent's own sub-agents.
     #[test]
     fn running_drivers_follow_the_agents_own_sub_agents() {
         let mut t = Transcript::new();
@@ -4876,8 +4776,7 @@ mod tests {
         assert!(t.running_drivers(Vec::new()).is_empty());
     }
 
-    /// An agent the thread's agent launches from its shell is its sub-agent, on the agent it
-    /// launched; any other command is not.
+    /// Checks that a shell-launched agent is a sub-agent.
     #[test]
     fn a_shell_launched_agent_is_a_sub_agent() {
         let mut t = Transcript::new();
@@ -5225,8 +5124,7 @@ mod tests {
         }
     }
 
-    /// A form blocks the turn like a question: it is the pending interruption (shelf, sidebar
-    /// badge, notification, composer hint) and the thread says it needs an answer.
+    /// Checks that a form is a pending interruption and needs an answer.
     #[test]
     fn a_form_is_a_pending_interruption_and_needs_an_answer() {
         let mut t = Transcript::new();
@@ -5261,7 +5159,7 @@ mod tests {
         assert_ne!(t.activity(true), Activity::NeedsAnswer);
     }
 
-    /// A cancel the view did not start expires the card; the user's own is a dismissal.
+    /// Checks that a cancel the view did not start expires the card.
     #[test]
     fn a_cancel_the_user_did_not_make_is_an_expiry() {
         let cancel = ev(Event::FormResolved {
@@ -5281,8 +5179,7 @@ mod tests {
         assert_eq!(form_state(&own), FormState::Resolved(FormAction::Cancel));
     }
 
-    /// A refused answer reopens the card (pending again, with the refusal noted); a form this
-    /// build never offered keeps its own wording whatever later resolves it.
+    /// Checks that a refused answer reopens the card.
     #[test]
     fn a_refused_answer_reopens_the_card_and_an_unanswerable_one_is_not_relabelled() {
         let mut t = Transcript::new();
@@ -5312,7 +5209,7 @@ mod tests {
         assert!(!form_answerable(&Form::Unknown));
     }
 
-    /// The shelf counts what waits: approvals, questions and answerable forms.
+    /// Checks that the shelf counts approvals, questions and answerable forms.
     #[test]
     fn pending_count_counts_every_open_interruption() {
         let mut t = Transcript::new();
@@ -5337,7 +5234,7 @@ mod tests {
         assert_eq!(t.pending_count(), 1);
     }
 
-    /// A link form reports itself as a link, and a repeated request id is not a second card.
+    /// Checks that a link form is pending once.
     #[test]
     fn a_link_form_is_pending_once() {
         let mut t = Transcript::new();
@@ -5353,8 +5250,7 @@ mod tests {
         ));
     }
 
-    /// Fail closed: a form kind this build does not know, a link that is not a plain web address
-    /// and fields that fail the checks are never answerable, so never an interruption.
+    /// Checks that forms the app cannot answer are closed, not pending.
     #[test]
     fn forms_it_cannot_answer_are_closed_not_pending() {
         for form in [
@@ -5392,8 +5288,7 @@ mod tests {
         }
     }
 
-    /// History replay: an answered form replays as resolved; one left open with no live agent
-    /// expires and is never answerable; no typed answer exists anywhere in the model.
+    /// Checks that replayed forms are resolved or expired, never answerable.
     #[test]
     fn replayed_forms_are_resolved_or_expired_never_answerable() {
         let mut answered = Transcript::new();
@@ -5460,9 +5355,7 @@ mod tests {
         .request(request)
     }
 
-    /// "Extra access" follows what the user allowed for the session, and only that: a turn-long
-    /// grant, a refusal or an unreadable request add nothing, and a new or ended Codex session
-    /// forgets the lot.
+    /// Checks that extra access follows session grants until the session ends.
     #[test]
     fn extra_access_follows_session_grants_until_the_session_ends() {
         let entries = json!([permission_path("write", "/w/out")]);
@@ -5549,8 +5442,7 @@ mod tests {
         t
     }
 
-    /// A reply question is not an interruption: no shelf entry, no NeedsAnswer, and the thread
-    /// reads as idle. (The old behaviour rendered every `QuestionRequested` as a pending card.)
+    /// Checks that a reply question is not an interruption.
     #[test]
     fn a_reply_question_is_not_an_interruption() {
         let t = with_chips();
@@ -5640,8 +5532,7 @@ mod tests {
         assert!(t.has_quick_replies());
     }
 
-    /// What a reduced thread shows of its agents: who each reply is credited to, and each
-    /// divider's agent and whether it says the agent changed.
+    /// Returns what a reduced thread shows of its agents.
     fn credits(t: &Transcript) -> Vec<(String, Driver, bool)> {
         t.order()
             .iter()
@@ -6027,8 +5918,7 @@ mod tests {
         assert_eq!(now(&t), Activity::Finished);
     }
 
-    /// A thread stored mid-turn by an older build (no `TurnCompleted`): an approval and a question
-    /// still waiting, a sub-agent and a reply still running, background work listed.
+    /// Returns the envelopes of a thread stored mid-turn by an older build.
     fn stale_history() -> Vec<Envelope> {
         vec![
             ev(Event::TurnStarted { model: None }),
@@ -6057,9 +5947,7 @@ mod tests {
         ]
     }
 
-    /// The reported bug: stopping the agent while it asked a question left the question
-    /// "unanswered" for good (the shelf kept pointing at it). Claude asks through a permission
-    /// request and drops one as a cancelled approval, which only updated approval cards.
+    /// Checks that a question the agent drops or a stop cuts off stops waiting.
     #[test]
     fn a_question_the_agent_drops_or_a_stop_cuts_off_stops_waiting() {
         let asked = |t: &mut Transcript, request: &str| {
@@ -6147,8 +6035,7 @@ mod tests {
         assert_eq!(state(&t, "q4"), QuestionState::Answered);
     }
 
-    /// End to end through the Claude adapter's own frames: AskUserQuestion arrives as a
-    /// `can_use_tool` request; a `control_cancel_request` (what a stop brings) clears it.
+    /// Checks that a cancelled Claude question clears through the adapter.
     #[test]
     fn a_cancelled_claude_question_clears_through_the_adapter() {
         use agent_core::adapter::Adapter;

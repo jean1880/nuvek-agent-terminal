@@ -30,11 +30,7 @@ pub(super) struct Readback {
     plan_turns: PlanTurns,
 }
 
-/// What a sandboxed Codex plan worker's next `turn/started` must have been sent, and what Codex
-/// last reported in effect. Codex reports a turn's settings (`thread/settings/updated`, always
-/// whole: `approvalPolicy` and `sandboxPolicy` are required) only when a turn changes them, so a
-/// turn sent the policy already in effect has none; one sent another must report it before it
-/// starts.
+/// What a sandboxed Codex plan worker's next turn must have been sent and what Codex last reported.
 #[derive(Default)]
 struct PlanTurns {
     withdrawn: bool,
@@ -56,7 +52,7 @@ impl Readback {
             ..Self::default()
         }
     }
-    /// The capabilities the child was declared with (its Local read-back checks them).
+    /// Sets the capabilities the child was declared with.
     pub(super) fn with_capabilities(
         mut self,
         capabilities: Option<Vec<agent_core::delegation::authority::Capability>>,
@@ -80,25 +76,23 @@ impl Readback {
         }
     }
 
-    /// Whether the Codex launch being read back inherits the user's MCP servers: they are
-    /// then decided from the `config/read` result its adapter asks for.
+    /// Sets whether the Codex launch inherits the user's MCP servers.
     pub(super) fn with_shared_mcp(mut self, shared: bool) -> Self {
         self.shared_mcp = shared && self.driver == Some(Driver::Codex);
         self
     }
 
-    /// The servers inherited by a Codex launch, once, when its configuration has been read.
+    /// Takes the servers inherited by a Codex launch, once.
     pub(super) fn take_inherited_mcp(&mut self) -> Option<ChildMcpGrants> {
         std::mem::take(&mut self.mcp_read).then(|| self.child_mcp.clone())
     }
 
-    /// What a refusal has to say in the worker's thread, once: its process is stopped before
-    /// its adapter reads the frame that would have said it.
+    /// Takes the note a refusal has to say in the worker's thread.
     pub(super) fn take_note(&mut self) -> Option<&'static str> {
         self.note.take()
     }
 
-    /// Whether the worker was launched to run its commands sandboxed (`ChildSpec::sandboxed`).
+    /// Sets whether the worker was launched to run its commands sandboxed.
     pub(super) fn with_sandboxed(
         mut self,
         sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
@@ -110,16 +104,13 @@ impl Readback {
         self
     }
 
-    /// The launch's final snapshot found the worker's sandboxed commands gone: its process is
-    /// started, and read back, asking for every command.
+    /// Drops the worker's sandboxed commands from the launch.
     pub(super) fn drop_sandbox(&mut self) {
         self.sandboxed = false;
         self.sandbox_network = false;
     }
 
-    /// The session withdrew the worker's sandbox (the setting turned off, or its worker
-    /// narrowed): a Codex plan worker's turns sent from now on ask for every command, with no
-    /// network, and must be reported so.
+    /// Records that the session withdrew the worker's sandbox.
     pub(super) fn sandbox_withdrawn(&mut self) {
         if self.plan_turns.withdrawn {
             return;
@@ -128,9 +119,7 @@ impl Readback {
         self.plan_turns.transition = !self.plan_turns.running;
     }
 
-    /// Whether the turn settings a sandboxed Codex plan worker reported may be in effect for its
-    /// next turn: the policy it is sent now, `never` with the declared network or, once
-    /// withdrawn, `untrusted` with none (either just after a withdrawal while idle).
+    /// Returns whether reported turn settings may be in effect for the next turn.
     fn plan_turn_allowed(&self, effective: &(String, bool)) -> bool {
         let sandboxed = ("never", self.sandbox_network);
         let asking = ("untrusted", false);
@@ -143,8 +132,7 @@ impl Readback {
         }
     }
 
-    /// The `approvalPolicy` a sandboxed Codex plan worker is sent: `never`, unless it inherited
-    /// MCP servers and so asks about their calls alone ([`codex_plan_mcp_approval`]).
+    /// Returns the approval policy a sandboxed Codex plan worker is sent.
     fn plan_approval(&self) -> Value {
         if self.child_mcp.inherited().is_empty() {
             json!("never")
@@ -166,9 +154,7 @@ impl Readback {
         }
     }
 
-    /// The child's process has spawned. agy has no read-back of its own (its launch was proven
-    /// before the spawn), but its session takes input only once that spawn is done: before it,
-    /// a task is refused as `runtime_unavailable`. So agy becomes ready here, and only here.
+    /// Records that the child's process has spawned.
     pub(super) fn started(&mut self) -> Step {
         if self.driver != Some(Driver::Agy) || self.failed || self.ready {
             return Step::Wait;
@@ -489,9 +475,7 @@ pub(crate) struct CodexRequested {
     pub sandbox_type: String,
 }
 
-/// Extracts the read-back expectation from a Codex `(approvalPolicy, sandboxPolicy)` pair, as
-/// `agent_core::codex::mode_policy` (roots) or the child mapping returns it. `None` when
-/// the sandbox policy has no string `type`: nothing could be checked, so the child must not start.
+/// Extracts the read-back expectation from a Codex policy pair.
 #[cfg(test)]
 pub(crate) fn codex_requested(policy: &(&'static str, Value)) -> Option<CodexRequested> {
     let (approval, sandbox) = policy;
@@ -502,11 +486,7 @@ pub(crate) fn codex_requested(policy: &(&'static str, Value)) -> Option<CodexReq
     })
 }
 
-/// The policy a sandboxed Codex plan worker's thread or turn reports in effect, as
-/// `(approvalPolicy, networkAccess)`, or `None` when it is not one it can have been sent
-/// ([`agent_core::codex::child_mode_policy`]): a `readOnly` sandbox with no writable folder and
-/// a boolean `networkAccess`. `sandboxed` is what it is sent for `never`
-/// ([`Readback::plan_approval`]), which is what it is reported as here.
+/// Returns the policy a sandboxed Codex plan worker reports in effect.
 fn codex_plan_effective(
     sandboxed: &Value,
     approval: Option<&Value>,
@@ -529,8 +509,7 @@ fn codex_plan_effective(
     Some((approval.to_owned(), network))
 }
 
-/// Whether a `thread/start` or `thread/resume` `result` reads back exactly what was requested:
-/// `approvalPolicy` equal, and `sandbox.type` equal. A missing field fails.
+/// Returns whether a thread start or resume result reads back what was requested.
 pub(crate) fn codex_policy_read_back(requested: &CodexRequested, result: &Value) -> bool {
     let policy = result.get("approvalPolicy");
     let sandbox = result
@@ -607,10 +586,7 @@ mod tests {
         assert!(matches!(guard.line(&json!({"method":"mcpServer/startupStatus/updated","params":{"name":"foreign","status":"ready"}})),Step::Stop(_)));
         assert!(!guard.ready);
     }
-    /// A sandboxed Codex worker must read back `on-request`, its declared network exactly and
-    /// no writable folder beside its worktree; one that asks for every command still
-    /// `untrusted`. Either the other way round, network it was not given or that is missing or
-    /// malformed, or an extra writable root, stops it.
+    /// Checks that a sandboxed Codex child reads back on-request.
     #[test]
     fn a_sandboxed_codex_child_reads_back_on_request() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -675,9 +651,7 @@ mod tests {
         }
     }
 
-    /// A sandboxed Codex plan worker reads back `never` with a `readOnly` sandbox whose network
-    /// is reported and never on unless declared (its turns carry the declared network); one that
-    /// is not sandboxed reads back `untrusted`, so its commands ask (and are refused).
+    /// Checks that a sandboxed Codex plan child reads back never with a read-only sandbox.
     #[test]
     fn a_sandboxed_codex_plan_child_reads_back_never_and_read_only() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -729,13 +703,7 @@ mod tests {
         }
     }
 
-    /// A sandboxed Codex plan worker's turns: each must start with the policy it was sent in
-    /// effect, `never` with the declared network or, once its sandbox is withdrawn, `untrusted`
-    /// with none. Codex reports a turn's settings (`thread/settings/updated`, the shape recorded
-    /// in tests/fixtures/real/delegation/codex/d6-sandbox-policy, and observed live before
-    /// `turn/started` for a read-only turn sent network, after a resume too) only when they
-    /// change, so a turn sent the policy already in effect needs none, and one sent another fails
-    /// without it. A mismatch either way fails the worker, even after it took its task.
+    /// Checks that a sandboxed Codex plan child's turns start with the policy they were sent.
     #[test]
     fn a_sandboxed_codex_plan_childs_turns_start_with_the_policy_they_were_sent() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -843,8 +811,7 @@ mod tests {
         assert!(matches!(plain.line(&turn_started), Step::Wait));
     }
 
-    /// A sandboxed Claude plan worker takes its task only when its `init` lists `Bash` and
-    /// reports the sandbox on; one that is not sandboxed fails with `Bash` listed.
+    /// Checks that a sandboxed Claude plan child needs Bash and its sandbox.
     #[test]
     fn a_sandboxed_claude_plan_child_needs_bash_and_its_sandbox_reported_on() {
         use agent_core::delegation::launch::{
@@ -891,7 +858,7 @@ mod tests {
         ));
     }
 
-    /// A sandboxed Claude worker takes its task only when its `init` reports the sandbox on.
+    /// Checks that a sandboxed Claude worker takes its task only when its init reports the sandbox.
     #[test]
     fn a_sandboxed_claude_child_needs_its_sandbox_reported_on() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -947,8 +914,7 @@ mod tests {
         let mut claude = Readback::child(Driver::Claude, TaskMode::Plan);
         assert!(matches!(claude.started(), Step::Wait));
     }
-    /// A Local child takes its task only after its runner reported the exact policy (with its
-    /// client connected and no user MCP server) and then started; anything else stops it.
+    /// Checks that a Local child is ready only after its policy is read back.
     #[test]
     fn a_local_child_is_ready_only_after_its_policy_is_read_back() {
         use agent_core::delegation::authority::Capability;
@@ -1129,8 +1095,7 @@ mod tests {
             .expect("a recorded frame")
     }
 
-    /// `config/read` of a user file defining `fake` and `shared`, under a project adding
-    /// `planted` and arguments to `shared`.
+    /// Returns a layered `config/read` result for tests.
     fn layered() -> Value {
         recorded(
             include_str!(
@@ -1185,9 +1150,7 @@ mod tests {
         assert!(matches!(wrong.line(&never), Step::Stop(_)));
     }
 
-    /// A sandboxed plan worker with inherited servers is sent the granular policy on its turns
-    /// too: that is what Codex must report in effect, and `never` is then not it. Unsandboxed,
-    /// it is `untrusted`, which asks about MCP calls already.
+    /// Checks that a sharing plan child's turns report the approval policy.
     #[test]
     fn a_sharing_plan_childs_turns_report_the_approval_policy_it_was_sent() {
         use agent_core::delegation::sandbox::SandboxedCommands;

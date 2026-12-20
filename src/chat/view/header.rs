@@ -11,7 +11,7 @@ use agent_core::context_meter::{
     MeterAction,
 };
 
-/// Hookless agy cannot enforce a new policy mid-turn without interrupting it.
+/// Asks the user to confirm a mode switch for hookless agy.
 pub fn confirm_mode_switch(parent: &impl IsA<gtk4::Widget>, then: impl Fn() + 'static) {
     let dialog = crate::dialogs::confirm_dialog(
         "Change Antigravity mode now?",
@@ -44,8 +44,7 @@ pub fn mode_index(mode: Mode) -> u32 {
     }
 }
 
-/// Draws the mode names: the dangerous mode with a warning icon in danger colours and, in the
-/// popup's list (`list`), a divider above it.
+/// Builds the factory that draws the mode names.
 fn mode_factory(list: bool) -> gtk4::SignalListItemFactory {
     let factory = gtk4::SignalListItemFactory::new();
     factory.connect_setup(move |_, obj| {
@@ -109,24 +108,23 @@ fn mode_factory(list: bool) -> gtk4::SignalListItemFactory {
     factory
 }
 
-/// Gauge fill (0..=1) and the auto-compact threshold as a fraction, when known.
+/// Returns the gauge fill and the auto-compact threshold.
 pub fn gauge_fraction(g: &Gauge) -> Option<(f64, Option<f64>)> {
     g.meter().bar()
 }
 
-/// The button's text: "N% left", or a dim "context ?" when the window is not known.
+/// Returns the button's text.
 #[cfg(test)]
 pub fn gauge_text(g: &Gauge) -> String {
     g.meter().text()
 }
 
-/// What the window holds, "50k / 200k" or "1.2k tokens" (the `/context` panel's big number).
+/// Returns what the window holds as text.
 pub fn gauge_used_text(g: &Gauge) -> String {
     g.meter().used_text()
 }
 
-/// The gauge's tooltip. With no known window it says so, so a tooltip from an earlier reading
-/// never outlives the bar it described.
+/// Returns the gauge's tooltip text.
 #[cfg(test)]
 pub fn gauge_tooltip(g: &Gauge) -> String {
     g.meter().tooltip()
@@ -139,8 +137,7 @@ const MIN_WIDTH: i32 = 340;
 
 type MeterHandler = Rc<RefCell<Option<Rc<dyn Fn(MeterAction)>>>>;
 
-/// What the gauge opens: the numbers and state, then Compact, Continue and the breakdown. Each
-/// row is a labelled button with its reason underneath while it is off.
+/// The popover the gauge opens.
 struct GaugePopover {
     popover: gtk4::Popover,
     summary: gtk4::Label,
@@ -270,10 +267,7 @@ pub struct Header {
     steady_height: Rc<Cell<i32>>,
 }
 
-/// Fits `bin`'s height request to `root`'s minimum height. Steady strip changes (items coming and
-/// going across turns or breakpoints) ratchet `steady_height` upward so the header does not jump
-/// by a few pixels, while transient multi-line states (`pending_mode`) release their extra height
-/// once cleared.
+/// Fits a bin's height request to the minimum height of its root.
 fn fit_height(
     bin: &adw::BreakpointBin,
     root: &gtk4::Box,
@@ -290,8 +284,7 @@ fn fit_height(
     }
 }
 
-/// The effort the chip adds after the model, if any: not when the model's id already ends with
-/// it (agy composes `<base>-<effort>`), nor when there is none.
+/// Returns the effort the chip adds after the model, if any.
 fn chip_effort<'a>(model_text: &str, effort: Option<&'a str>) -> Option<&'a str> {
     let effort = effort.filter(|e| !e.is_empty())?;
     let base = model_text.trim_end_matches(" (pending)");
@@ -307,7 +300,7 @@ fn set_mode_names(mode: &gtk4::DropDown, guard: &Cell<bool>, names: &[&str]) {
 }
 
 impl Header {
-    /// Re-fits the bin to the strip after its contents changed (see [`fit_height`]).
+    /// Re-fits the bin to the strip.
     pub fn fit_height(&self) {
         fit_height(
             &self.bin,
@@ -317,8 +310,7 @@ impl Header {
         );
     }
 
-    /// A callback for widgets placed in the strip that change size on their own (the usage
-    /// meter): re-fits the bin, holding it weakly.
+    /// Returns a callback that re-fits the bin when a strip widget changes size.
     pub fn refitter(&self) -> impl Fn() + 'static {
         let (bin, root, pending_mode) = (
             self.bin.downgrade(),
@@ -577,7 +569,7 @@ impl Header {
         }
     }
 
-    /// Puts the plan-usage indicator after the activity (dropped first as the strip narrows).
+    /// Puts the plan-usage indicator after the activity.
     pub fn set_usage(&self, widget: &impl IsA<gtk4::Widget>) {
         while let Some(old) = self.usage_slot.first_child() {
             self.usage_slot.remove(&old);
@@ -592,8 +584,7 @@ impl Header {
         self.fit_height();
     }
 
-    /// Whether the strip has dropped its gauge (or more): too narrow for words that can be
-    /// icons.
+    /// Returns whether the strip has dropped its gauge or more.
     pub fn is_narrow(&self) -> bool {
         let current = self.bin.current_breakpoint();
         self.breakpoints[1..]
@@ -601,8 +592,7 @@ impl Header {
             .any(|b| current.as_ref() == Some(b))
     }
 
-    /// Calls `f` with whether the strip is narrow ([`Self::is_narrow`]): now, and whenever that
-    /// changes.
+    /// Calls a function with whether the strip is narrow, now and whenever that changes.
     pub fn connect_narrow(&self, f: impl Fn(bool) + 'static) {
         let f = Rc::new(f);
         f(self.is_narrow());
@@ -621,7 +611,7 @@ impl Header {
         self.fit_height();
     }
 
-    /// The chip: the agent (and the model server it runs on, `server`), its model and effort.
+    /// Sets the chip's agent, model and effort.
     pub fn set_agent(
         &self,
         driver: Driver,
@@ -688,9 +678,7 @@ impl Header {
             ))]);
     }
 
-    /// Locks the mode picker on dangerous permissive mode while the agent runs in it because
-    /// nothing can gate it (`reason`), and unlocks it on `None`; the caller then shows the user's
-    /// own mode again with [`Self::set_mode`].
+    /// Locks or unlocks the mode picker on dangerous permissive mode.
     pub fn set_forced(&self, reason: Option<&str>) {
         match reason {
             Some(reason) => {
@@ -749,8 +737,7 @@ impl Header {
         self.fit_height();
     }
 
-    /// Shows the "Extra access" chip while `grants` (one line each) is not empty, and lists
-    /// them in its tooltip and menu. Cheap to call on every change.
+    /// Shows the "Extra access" chip while there are grants.
     pub fn set_extra_access(&self, grants: &[String]) {
         if *self.shown_access.borrow() == grants {
             return;
@@ -779,9 +766,7 @@ impl Header {
         })
     }
 
-    /// Shows what the thread is doing: its agent starting, resuming or paused, the main agent
-    /// working, only background work left (its spinner in the background colour), finished, or
-    /// nothing.
+    /// Shows what the thread is doing.
     pub fn set_activity(&self, activity: &Activity) {
         if *self.shown.borrow() == *activity {
             return;
@@ -836,8 +821,7 @@ impl Header {
                 || self.lifecycle_text.is_visible())
     }
 
-    /// The right edge of the last visible item of the strip, and the width the strip has, in px
-    /// (tests): the item is clipped by the window when the first exceeds the second.
+    /// Returns the right edge of the last visible item and the width of the strip.
     #[cfg(test)]
     pub fn right_edge(&self) -> (f32, f32) {
         let mut edge = 0f32;
@@ -886,13 +870,12 @@ impl Header {
         ));
     }
 
-    /// Called with the popover action the user picked (the popover is already closed).
+    /// Sets the function called with the popover action picked.
     pub fn connect_meter_action(&self, f: impl Fn(MeterAction) + 'static) {
         *self.gauge_pop.handler.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// The warning threshold the bar turns amber at (Settings → General → Threads); the gauge
-    /// is drawn again against it.
+    /// Sets the warning threshold the bar turns amber at.
     pub fn set_warning(&self, warning: ContextWarning, gauge: Option<&Gauge>) {
         self.warning.set(warning);
         self.set_gauge(gauge);

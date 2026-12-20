@@ -35,9 +35,7 @@ const PREPARE_REVOCATION_WAIT: std::time::Duration = std::time::Duration::from_s
 pub(super) const HISTORY_EVENTS: usize = 4096;
 pub(super) const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
-/// The stored events of one run of a worker (`scope`'s generation and run), oldest first: what
-/// a view that dropped that run reads it back from. Attributed to runs as the replay is, and
-/// bounded as it is. A blocking read.
+/// Returns the stored events of one run of a worker, oldest first.
 pub(crate) fn run_events(
     s: &agent_kit::store::Store,
     scope: &agent_core::delegation::scope::Scope,
@@ -94,8 +92,7 @@ pub(crate) fn run_events(
     }
 }
 
-/// Buffers committed live delivery while a history snapshot is read, retaining sequence
-/// numbers so events included in that snapshot are never delivered twice.
+/// Buffers committed live delivery while a history snapshot is read.
 struct ReplayGate {
     subscriber: Weak<dyn WorkerSubscriber>,
     buffered: RefCell<Vec<(Option<i64>, agent_core::delegation::scope::ScopedEnvelope)>>,
@@ -189,8 +186,7 @@ mod tests {
             }),
         )
     }
-    /// Capabilities lists the catalogue's models with their tags and effort per tier, each
-    /// profile's usage (never its account), the vocabulary and the effort policy.
+    /// Checks that capabilities carry models, tags and usage.
     #[test]
     fn capabilities_carry_models_tags_and_usage() {
         use crate::model_tags_file::TagsState;
@@ -271,7 +267,7 @@ mod tests {
             assert!(!caps.to_string().contains("person@example.test"));
         });
     }
-    /// A capability revoked while capabilities awaited (the usage refresh) gets no answer.
+    /// Checks that capabilities recheck the caller after their awaits.
     #[test]
     fn capabilities_recheck_the_caller_after_their_awaits() {
         let sup_slot: Rc<RefCell<Option<std::rc::Weak<Supervisor>>>> = Rc::default();
@@ -476,12 +472,11 @@ mod tests {
         let (_, root) = insert_root(&sup, dir.path(), "root", "root", Some(Mode::Ask));
         (dir, sup, root)
     }
-    /// Another thread with its own delegation root, beside the harness's: (thread, root).
+    /// Inserts another thread with its own delegation root.
     fn add_root(sup: &Rc<Supervisor>, dir: &std::path::Path) -> (String, WorkerId) {
         insert_root(sup, dir, "second root", "second root", Some(Mode::Ask))
     }
-    /// A new thread titled `title` with a delegation root `name` in `dir`, registered with the
-    /// supervisor: (thread, root). `mode` is the root's runtime mode, if one is set.
+    /// Inserts a new thread with a delegation root and returns both.
     fn insert_root(
         sup: &Rc<Supervisor>,
         dir: &std::path::Path,
@@ -537,9 +532,7 @@ mod tests {
             .with_thread_default(|| context.block_on(f))
             .expect("main context");
     }
-    /// Waits for `check`, failing with the caller's line if it never holds. The budget is twice
-    /// the agent stop path's own worst case: many checks wait for a stop, and one that took the
-    /// SIGTERM-then-SIGKILL fallback (seen on loaded CI runners) is slow, not hung.
+    /// Returns a check that pumps the main loop until a condition holds.
     #[track_caller]
     fn pump_until(mut check: impl FnMut() -> bool) -> impl std::future::Future<Output = ()> {
         let at = std::panic::Location::caller();
@@ -776,8 +769,7 @@ mod tests {
         });
     }
 
-    /// `show_image` reaches its handler through the authenticated bridge and answers the model in
-    /// lines of text: a path outside the caller's folder is refused, never read.
+    /// Checks that `show_image` answers in lines and refuses a path outside the caller's folder.
     #[test]
     fn show_image_answers_in_lines_and_refuses_a_path_outside_the_folder() {
         in_context(async {
@@ -819,8 +811,7 @@ mod tests {
         });
     }
 
-    /// A capability is current only under its root's present epoch, and never once the root is
-    /// gone or the token is.
+    /// Checks that a token is current only under its live root's epoch.
     #[test]
     fn a_token_is_current_only_under_its_live_roots_epoch() {
         in_context(async {
@@ -1067,8 +1058,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// A run is timed from its start, and its end's journal record is written once: the first
-    /// ending takes its start, so a later one (a turn ending after a failure) writes nothing.
+    /// Checks that a delegated run is timed from its start and recorded once.
     #[test]
     fn a_delegated_run_is_timed_from_its_start_and_recorded_once() {
         in_context(async {
@@ -1204,8 +1194,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// A launch that never reached a process releases what its binding issued: the bearer-token
-    /// overlay file is removed and the never-presented token ends, and only its own token.
+    /// Checks that an abandoned launch removes its overlay and token.
     #[test]
     fn an_abandoned_launch_removes_its_overlay_and_token() {
         in_context(async {
@@ -1388,8 +1377,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// Starts `root` on Claude in `dir`, then prepares its switch to agy with binding asked.
-    /// The session is returned so it outlives the switch.
+    /// Starts a root on Claude and prepares its switch to agy.
     async fn switch_claude_root_to_agy(
         dir: &std::path::Path,
         sup: &Rc<Supervisor>,
@@ -1457,8 +1445,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// A workspace that withholds delegation (here a `plugin.json` deep in `.agents`) does not
-    /// fail the switch: agy starts unbound, and the refusal names the file.
+    /// Checks that switching to agy in an untrusted workspace starts it unbound.
     #[test]
     fn switching_to_agy_in_an_untrusted_workspace_starts_it_unbound_and_says_why() {
         in_context(async {
@@ -1889,8 +1876,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// Records what a subscriber was told, in order: `None` for a replayed event, `Some`
-    /// for a registry with the workers it listed.
+    /// Records what a subscriber was told, in order.
     #[derive(Default)]
     struct Recorder {
         log: RefCell<Vec<Option<Vec<WorkerId>>>>,
@@ -1966,8 +1952,7 @@ mod tests {
             self.0.borrow_mut().push((from.clone(), to.clone()));
         }
     }
-    /// A task and each message accepted are said once, with who sent them, to the thread they
-    /// are in and no other; a repeated call and history are not.
+    /// Checks that a thread's views hear who spoke to whom.
     #[test]
     fn a_threads_views_hear_who_spoke_to_whom() {
         in_context(async {
@@ -2039,8 +2024,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// The app's `shutdown` handler runs outside any future, and the store writer closes right
-    /// after it: the shutdown revocation must be committed before then, not left to GLib's flush.
+    /// Checks that shutdown revocations commit before the store writer closes.
     #[test]
     fn shutdown_revocations_commit_before_the_store_writer_closes() {
         let context = glib::MainContext::new();
@@ -2458,10 +2442,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// Turning the setting off while a worker runs takes its sandboxed commands away at once
-    /// (what its gate and session read), and for good: turning it on again reaches only workers
-    /// spawned afterwards. Its next process is then launched, read back and judged asking for
-    /// every command (`narrow_sandbox`).
+    /// Checks that turning the setting off narrows a running worker for good.
     #[test]
     fn turning_the_setting_off_narrows_a_running_worker_for_good() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -2506,9 +2487,7 @@ mod tests {
         });
     }
 
-    /// A command result that says Claude's sandbox cannot run (bubblewrap refused while setting
-    /// up) reaches the supervisor through the session hook: for a sandboxed Claude worker it marks
-    /// the sandbox broken; for a worker that asks for every command it changes nothing.
+    /// Checks that a bubblewrap failure seen by the session hook marks the sandbox broken.
     #[test]
     fn a_bwrap_failure_seen_by_the_session_hook_marks_the_sandbox_broken() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -2598,8 +2577,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// A descendant stopped after its task left `pending` but before its turn opened has no
-    /// turn to end as interrupted; its run must still reach a final state, not stay open.
+    /// Checks that a descendant stopped before its turn opens still ends its run.
     #[test]
     fn a_descendant_stopped_before_its_turn_opens_still_ends_its_run() {
         in_context(async {
@@ -2637,9 +2615,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// Threads are fully isolated: two threads delegate at once, each to its own sub-agent, and
-    /// stopping one (what a confirmed agent switch does) ends only its own sub-agent. App close
-    /// then ends the rest.
+    /// Checks that two threads delegate at once and stopping one never touches the other.
     #[test]
     fn two_threads_delegate_at_once_and_stopping_one_never_touches_the_other() {
         in_context(async {
@@ -2695,8 +2671,7 @@ mod tests {
             pump_until(|| sup.state.borrow().workers[&child_b].generations.is_empty()).await;
         });
     }
-    /// A sub-agent that finished its task but is still up is not busy, yet an agent switch would
-    /// end it: it counts as live, so the switch warns.
+    /// Checks that an idle sub-agent is live though not busy.
     #[test]
     fn an_idle_sub_agent_is_live_though_not_busy() {
         in_context(async {
@@ -2715,7 +2690,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// The same gap through revocation: Stop on the root ends a child whose turn never opened.
+    /// Checks that Stop on the root ends a child whose turn never opened.
     #[test]
     fn root_stop_ends_the_run_of_a_child_whose_turn_never_opened() {
         in_context(async {
@@ -2797,7 +2772,7 @@ mod tests {
             stop(&sup).await;
         });
     }
-    /// Closing one worker bumps the tree's epoch; its siblings keep working under the new one.
+    /// Checks that closing one worker leaves its siblings working.
     #[test]
     fn closing_a_worker_leaves_its_siblings_current() {
         in_context(async {
@@ -2873,7 +2848,7 @@ pub(super) struct RootRt {
     pub transferring: bool,
 }
 impl RootRt {
-    /// A root just registered: not revoking, open, not moving to another agent.
+    /// Creates a root just registered.
     pub fn new(row: RootRow) -> Self {
         Self {
             row,
@@ -2898,7 +2873,7 @@ pub(super) struct TokenSlot {
     pub issued: Instant,
 }
 impl TokenSlot {
-    /// A capability issued now, not yet presented by any connection.
+    /// Creates a capability issued now.
     pub fn new(
         epoch: AuthorityEpoch,
         generation: ProcessGeneration,
@@ -2916,12 +2891,7 @@ impl TokenSlot {
         }
     }
 }
-/// The requests a worker has put to the user that nobody has answered yet (approvals,
-/// questions and forms), keyed by the process generation that asked and the request id. A
-/// request leaves when it is answered, withdrawn or expires; a stopped turn and a process exit
-/// take every request of that generation with them. A failed or completed turn does not:
-/// background work can outlive such a turn and still be waiting on the user, as the view
-/// keeps it.
+/// The requests a worker has put to the user that nobody has answered yet.
 #[derive(Debug, Default)]
 pub(super) struct OpenRequests {
     open: std::collections::BTreeSet<(ProcessGeneration, String)>,
@@ -2956,7 +2926,7 @@ impl OpenRequests {
             _ => {}
         }
     }
-    /// Forgets every request `generation`'s process made (it exited, or its turn was stopped).
+    /// Forgets every request a generation's process made.
     pub fn clear_generation(&mut self, generation: ProcessGeneration) {
         self.open.retain(|(g, _)| *g != generation);
     }
@@ -3003,7 +2973,7 @@ pub(super) struct WorkerRt {
     pub project_instructions: Option<String>,
     pub parsed: RefCell<ParsedRow>,
 }
-/// A row's identity and workspace, parsed again only when their column changes.
+/// A row's identity and workspace.
 #[derive(Default)]
 pub(super) struct ParsedRow {
     identity: Option<(String, Option<agent_core::delegation::identity::Identity>)>,
@@ -3039,7 +3009,7 @@ impl ParsedRow {
     }
 }
 impl WorkerRt {
-    /// Whether the worker's current process has a request open that only the user can answer.
+    /// Returns whether the worker has a request open that only the user can answer.
     pub fn waiting_on_user(&self) -> bool {
         self.open_requests.any_in(self.generation)
     }
@@ -3090,8 +3060,7 @@ pub(super) struct Runtime {
     pub hold_before_insert: Option<Rc<std::cell::Cell<bool>>>,
 }
 impl Runtime {
-    /// Whether `w` holds a capability issued under its root's current authority epoch. No
-    /// token, or a root no longer registered, is stale.
+    /// Returns whether a worker holds a capability issued under its root's current epoch.
     pub fn token_current(&self, w: &WorkerRt) -> bool {
         w.token.as_ref().is_some_and(|t| {
             self.roots
@@ -3119,7 +3088,7 @@ pub(super) fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
-/// `v`'s serde name as the store spells it, `unknown` if it has none.
+/// Returns a value's serde name as the store spells it.
 pub(super) fn enum_value<T: serde::Serialize>(v: &T) -> String {
     agent_core::serde_name::name_of(v).unwrap_or_else(|| "unknown".into())
 }
@@ -3150,8 +3119,7 @@ impl Supervisor {
             .insert(run.clone(), Instant::now());
     }
 
-    /// Writes the journal record of `worker`'s `run`, which ended as `outcome` with `usage` and
-    /// `result`: once per run (the first ending seen wins), and only for a delegated worker.
+    /// Writes the journal record of a worker's run once.
     pub(super) fn log_run_end(
         &self,
         worker: &WorkerId,
@@ -3219,9 +3187,7 @@ impl Supervisor {
         self.prepare_root_switch(thread, profile, driver, bind)
             .await
     }
-    /// Moves a thread's root to `profile`. With `bind` false (see [`Self::agy_root_problem`])
-    /// an opted-in profile is treated as opted out for this root: it starts unbound. An agy
-    /// root whose workspace withholds delegation starts unbound too ([`RootSwitch::Unbound`]).
+    /// Moves a thread's root to a profile.
     pub(crate) async fn prepare_root_switch(
         self: &Rc<Self>,
         thread: &str,
@@ -3964,11 +3930,11 @@ impl Supervisor {
             self.release_waits(&id);
         }
     }
-    /// The user's Stop of a root: its tree is revoked and stopped.
+    /// Stops a root and revokes its tree.
     pub(crate) fn root_stop(self: &Rc<Self>, thread: &str) {
         self.stop_root(thread);
     }
-    /// "Stop and Switch": the tree is revoked and stopped as by [`Self::root_stop`].
+    /// Stops a root for a switch and revokes its tree.
     pub(crate) fn root_stop_for_switch(self: &Rc<Self>, thread: &str) {
         self.stop_root(thread);
     }
@@ -4040,10 +4006,7 @@ impl Supervisor {
                 && (w.run.is_some() || w.pending.is_some() || w.preparing || w.dispatching)
         })
     }
-    /// Every delegated sub-agent still alive, in any tree: its name, the folder it works in and
-    /// whether it is working now (as [`Self::root_busy`] counts work) rather than idle between
-    /// turns with its process up, and whether it is in `own_thread`'s tree. A merge into a
-    /// checkout one of them works in waits for it.
+    /// Returns every delegated sub-agent still alive, in any tree.
     pub(crate) fn live_workers(
         &self,
         own_thread: Option<&str>,
@@ -4070,9 +4033,7 @@ impl Supervisor {
             })
             .collect()
     }
-    /// Whether the thread has a sub-agent still alive: working (as [`Self::root_busy`]) or
-    /// idle between turns with its process up. Changing the thread's agent ends every one, so
-    /// the switch warns first.
+    /// Returns whether the thread has a sub-agent still alive.
     pub(crate) fn root_has_live_children(&self, thread: &str) -> bool {
         let state = self.state.borrow();
         let Some(root) = state.threads.get(thread) else {
@@ -4291,8 +4252,7 @@ impl Supervisor {
             }
         });
     }
-    /// Iterates this thread's main context until no revocation is being committed, at most
-    /// `wait`. Called outside any future on that context (the app's `shutdown` handler).
+    /// Iterates the main context until no revocation is being committed.
     pub(crate) fn settle_revokes(&self, wait: std::time::Duration) {
         let context = glib::MainContext::ref_thread_default();
         let deadline = Instant::now() + wait;
@@ -4560,9 +4520,7 @@ impl Supervisor {
         self.release_closed(root);
         Ok(())
     }
-    /// Ends a revocation whose write failed. The stored epoch says whether it committed all the
-    /// same: if not, the tree carries on under it; if it did, or the epoch cannot be read, every
-    /// capability of the tree is dropped, since what each may still do is unknown.
+    /// Ends a revocation whose write failed.
     async fn settle_failed_revoke(&self, root: &WorkerId, revision: u64) {
         let root_id = root.clone();
         let stored = self
@@ -4594,8 +4552,7 @@ impl Supervisor {
         self.state_changed(root);
         self.release_closed(root);
     }
-    /// Drops every capability of `root`'s tree and closes the connections that hold one: what
-    /// each may still do is unknown.
+    /// Drops every capability of a root's tree and closes their connections.
     pub(super) fn drop_tree_tokens(&self, root: &WorkerId) {
         let conns: Vec<_> = self
             .state
@@ -4651,8 +4608,7 @@ impl Supervisor {
             })
             .unwrap_or(Mode::Plan)
     }
-    /// Whether `worker`'s root thread is in dangerous permissive mode now (its live session's
-    /// mode, never a stored one: a root without a session answers nothing).
+    /// Returns whether a worker's root thread is in dangerous permissive mode now.
     pub(super) fn root_bypass(&self, worker: &WorkerId) -> bool {
         let state = self.state.borrow();
         let root = state.workers.get(worker).map(|w| w.root.clone());
@@ -4676,8 +4632,7 @@ impl Supervisor {
             sub.spoke(from, to);
         }
     }
-    /// Something a registry lists may have changed. The listing is built once for all that
-    /// changes in this pass of the main loop ([`Self::publish_registry`]).
+    /// Marks that something a registry lists may have changed.
     pub(super) fn notify_registry(&self) {
         {
             let mut state = self.state.borrow_mut();
@@ -4747,7 +4702,7 @@ impl Supervisor {
             })
             .collect()
     }
-    /// Lists each subscribed thread's workers, once per thread, to its subscribers.
+    /// Lists each subscribed thread's workers to its subscribers.
     fn publish_registry(&self) {
         let mut threads: BTreeMap<String, Vec<Rc<dyn WorkerSubscriber>>> = BTreeMap::new();
         {

@@ -31,7 +31,7 @@ impl Rgb {
         )
     }
 
-    /// `c` drawn over `under`: what a translucent colour (Adwaita's text is one) looks like.
+    /// Returns a colour drawn over another.
     fn over(c: &gdk::RGBA, under: Rgb) -> Rgb {
         under.mix(Rgb::from_rgba(c), f64::from(c.alpha()))
     }
@@ -40,7 +40,7 @@ impl Rgb {
         gdk::RGBA::new(self.0 as f32, self.1 as f32, self.2 as f32, 1.0)
     }
 
-    /// `self` moved `t` (0..=1) of the way to `other`.
+    /// Returns this colour moved part of the way to another.
     pub fn mix(self, other: Rgb, t: f64) -> Rgb {
         let m = |a: f64, b: f64| a + (b - a) * t;
         Rgb(m(self.0, other.0), m(self.1, other.1), m(self.2, other.2))
@@ -58,19 +58,18 @@ impl Rgb {
         0.2126 * l(self.0) + 0.7152 * l(self.1) + 0.0722 * l(self.2)
     }
 
-    /// WCAG 2 contrast ratio with `other` (1..=21).
+    /// Returns the WCAG 2 contrast ratio with another colour.
     pub fn contrast(self, other: Rgb) -> f64 {
         let (a, b) = (self.luminance(), other.luminance());
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// `self`, moved just far enough toward `toward` to reach `min` contrast on `bg` (all the
-    /// way, if even `toward` falls short).
+    /// Returns the colour moved toward another just far enough to reach a contrast on a background.
     pub fn readable_on(self, bg: Rgb, toward: Rgb, min: f64) -> Rgb {
         self.readable_on_all(&[bg], toward, min)
     }
 
-    /// [`Self::readable_on`] against every one of `grounds` at once.
+    /// Returns the colour made readable against every ground at once.
     pub fn readable_on_all(self, grounds: &[Rgb], toward: Rgb, min: f64) -> Rgb {
         (0..=20)
             .map(|step| self.mix(toward, f64::from(step) / 20.0))
@@ -83,7 +82,7 @@ impl Rgb {
         grounds.iter().all(|g| self.contrast(*g) >= min)
     }
 
-    /// Darker (`f` < 1) or lighter (`f` > 1), clamped.
+    /// Returns the colour made darker or lighter.
     pub fn shade(self, f: f64) -> Rgb {
         let s = |a: f64| (a * f).clamp(0.0, 1.0);
         Rgb(s(self.0), s(self.1), s(self.2))
@@ -94,7 +93,7 @@ impl Rgb {
         format!("#{:02x}{:02x}{:02x}", b(self.0), b(self.1), b(self.2))
     }
 
-    /// `rgba(…)` at `alpha`, for the CSS variables that want a translucent colour.
+    /// Returns the colour as `rgba(…)` at an alpha.
     pub fn rgba(self, alpha: f64) -> String {
         let b = |a: f64| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!("rgba({}, {}, {}, {alpha})", b(self.0), b(self.1), b(self.2))
@@ -214,9 +213,7 @@ const GLOW_RECIPES: [(Tone, Tone, f64); CARD_KINDS] = [
 ];
 const CARD_TINT: f64 = 0.08;
 
-/// A card name's value under the system theme: the glow from [`GLOW_RECIPES`] over the desktop's
-/// colours, the fill the strong surface tinted by it. Under high contrast the glow is the text
-/// colour and the fill the window's own, so no card leans on a hue.
+/// Returns a card name's value under the system theme.
 fn system_card_value(index: usize, high_contrast: bool) -> String {
     let kind = index % CARD_KINDS;
     let (a, b, t) = GLOW_RECIPES[kind];
@@ -250,7 +247,7 @@ const KIND_CLASSES: [&str; 8] = [
     "kind-other",
 ];
 
-/// What a kind's colour is made from: one of the scheme's state colours, or its dim text.
+/// What a kind's colour is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Info,
@@ -271,8 +268,7 @@ const KIND_RECIPES: [(Tone, Tone, f64); 8] = [
     (Tone::Dim, Tone::Dim, 0.0),
 ];
 
-/// A tone as the system theme names it: libadwaita's own state colours, which it already tunes
-/// for a light and a dark window (its info is the accent, as [`SYSTEM_COLOURS`] has it).
+/// Returns a tone as the system theme names it.
 fn system_tone(tone: Tone) -> &'static str {
     match tone {
         Tone::Info => "@accent_color",
@@ -283,8 +279,7 @@ fn system_tone(tone: Tone) -> &'static str {
     }
 }
 
-/// Kind `index`'s colour under the system theme: [`KIND_RECIPES`] over the desktop's colours;
-/// under high contrast, the window's text, so no kind leans on a colour.
+/// Returns a kind's colour under the system theme.
 fn system_kind_value(index: usize, high_contrast: bool) -> String {
     if high_contrast {
         return "@window_fg_color".to_owned();
@@ -297,13 +292,12 @@ fn system_kind_value(index: usize, high_contrast: bool) -> String {
     }
 }
 
-/// The class that draws a widget in `sort`'s colour ([`kind_css`]).
+/// Returns the class that draws a widget in a sort's colour.
 pub fn kind_class(sort: agent_core::activity::StepSort) -> &'static str {
     KIND_CLASSES[sort.index()]
 }
 
-/// `sort`'s colour in the scheme in use, for what draws it as a value (the Map's dots, the
-/// Activity tab's bars).
+/// Returns a step sort's colour in the scheme in use.
 pub fn kind_rgb(sort: agent_core::activity::StepSort) -> Rgb {
     let chrome = current();
     if HIGH_CONTRAST_OVERRIDE.with(Cell::get) {
@@ -312,7 +306,7 @@ pub fn kind_rgb(sort: agent_core::activity::StepSort) -> Rgb {
     chrome.kind(sort.index())
 }
 
-/// One rule per kind: its class draws the foreground in its palette name, never a literal.
+/// Returns one css rule per kind.
 pub fn kind_css() -> String {
     KIND_CLASSES
         .iter()
@@ -324,12 +318,7 @@ pub fn kind_css() -> String {
 pub const TAG_CHIP_TINT: f64 = 0.12;
 const TAG_CHIP_BORDER: f64 = 0.7;
 
-/// The sidebar's tag chips: their shape, a text colour of their own (`@at_fg_strong`, set on
-/// the label itself, since the app-wide `label` rule would otherwise win), and for each
-/// [`agent_core::thread_tag::TagColour`] a tint and a border from its palette name (`tag-<key>`
-/// draws `@at_<key>`), never a literal colour, so the system theme draws the desktop's.
-/// Pointing at or pressing a chip changes only its border: the flat button's own wash, toward
-/// the text colour, would take the text below AA on a tinted ground.
+/// Returns the stylesheet for the sidebar's tag chips.
 pub fn tag_chip_css() -> String {
     let mut css = String::from(
         "button.tag-chip {
@@ -375,13 +364,12 @@ pub const SHADOW_NAME: &str = "at_shadow";
 const PALETTE_SHADOW: &str = "rgba(0, 0, 0, 0.35)";
 const SYSTEM_SHADOW: &str = "@shade_color";
 
-/// The class a probe label takes to be coloured `name`, so its value can be read back.
+/// Returns the class a probe label takes for a name.
 fn probe_class(name: &str) -> String {
     format!("at-probe-{}", name.replace('_', "-"))
 }
 
-/// The system theme's stylesheet: the [`SYSTEM_COLOURS`] aliases, and a probe rule per name
-/// ([`resolve_system`] reads them). Nothing of libadwaita's is redefined.
+/// Returns the system theme's stylesheet.
 fn system_css(high_contrast: bool) -> String {
     let mut css = String::new();
     for (name, value) in SYSTEM_COLOURS {
@@ -414,8 +402,7 @@ fn system_css(high_contrast: bool) -> String {
     css
 }
 
-/// The system theme's colours as they now resolve: each name read from a probe label's style.
-/// Translucent ones are composited over the background, as they are drawn.
+/// Resolves the system theme's colours from the desktop.
 fn resolve_system() -> Chrome {
     let read = |name: &str| {
         let probe = gtk4::Label::new(None);
@@ -457,14 +444,12 @@ fn resolve_system() -> Chrome {
 }
 
 impl Chrome {
-    /// The colours of a bundled palette; `None` for the system theme, whose colours are the
-    /// desktop's (see [`resolve_system`]).
+    /// Returns the colours of a bundled palette.
     pub fn for_choice(choice: ThemeChoice) -> Option<Chrome> {
         Self::tuned_for_choice(choice).map(Self::with_visible_controls)
     }
 
-    /// A bundled palette with its text made readable, before what must be seen without being
-    /// text is lifted ([`Self::with_visible_controls`]).
+    /// Returns a bundled palette with its text made readable.
     fn tuned_for_choice(choice: ThemeChoice) -> Option<Chrome> {
         match concrete(choice) {
             ThemeChoice::System => None,
@@ -492,15 +477,12 @@ impl Chrome {
         }
     }
 
-    /// The surfaces a control, a focus ring or a state colour is drawn on: the window, the
-    /// header and sidebar, cards and popovers, raised and hovered surfaces.
+    /// Returns the surfaces a control is drawn on.
     fn control_grounds(&self) -> [Rgb; 4] {
         [self.bg, self.bg_deep, self.surface, self.surface_raised]
     }
 
-    /// The troughs a bar's fill is drawn in (style.css): the header's context bar
-    /// (`mix(@at_surface_strong, @at_border, 0.5)`), and a usage bar's (`alpha(@at_fg, 0.08)`)
-    /// in the sidebar footer and in its popover.
+    /// Returns the troughs a bar's fill is drawn in.
     fn bar_troughs(&self) -> [Rgb; 3] {
         let sidebar = self.bg_deep.mix(self.bg, 0.35);
         [
@@ -510,13 +492,7 @@ impl Chrome {
         ]
     }
 
-    /// What must be seen without being text lifted to [`MIN_NON_TEXT_CONTRAST`] on every
-    /// [`Self::control_grounds`] (the focus ring on the field tint too), each moved toward the
-    /// body text only as far as it must, else toward the strong text: a control's outline
-    /// (`border_strong`, and its hover a step past it), the accent (selection, toggles, the
-    /// context bar), the success, warning, danger and info colours (bars, dots, badges), and
-    /// the focus ring. Readability wins over a scheme's own values; one that already reaches
-    /// it is kept.
+    /// Lifts what must be seen without being text to the minimum non-text contrast.
     fn with_visible_controls(mut self) -> Chrome {
         let grounds = self.control_grounds();
         let (fg, strong) = (self.fg, self.fg_strong);
@@ -548,11 +524,7 @@ impl Chrome {
         self
     }
 
-    /// The secondary text colours (soft, dim, faint) and the body text lifted to
-    /// [`MIN_TEXT_CONTRAST`] on every surface text is drawn on, each moved toward the body text
-    /// only as far as it must (toward the strong text where even the body text falls short), so
-    /// their order is kept. The body text itself moves toward the strong text only as far as it
-    /// must, last, so a scheme whose own text reads on every surface keeps it.
+    /// Lifts the text colours to the minimum text contrast.
     fn with_readable_text(mut self) -> Chrome {
         let grounds = [self.bg, self.surface, self.surface_raised];
         let lift = |c: Rgb| {
@@ -572,7 +544,7 @@ impl Chrome {
         self
     }
 
-    /// The app's own palette, as hand-tuned (the values the stylesheets were written with).
+    /// Returns the app's own palette.
     fn agent_terminal() -> Chrome {
         let h = Rgb::from_hex;
         Chrome {
@@ -607,9 +579,7 @@ impl Chrome {
         }
     }
 
-    /// Every token from a theme's background, foreground and accent, and its success, warning,
-    /// danger and info colours (green, yellow, red, blue). The proportions reproduce the app's
-    /// own palette from its own base colours, near enough.
+    /// Derives every token from a theme's colours.
     pub fn derived(
         bg: Rgb,
         fg: Rgb,
@@ -648,10 +618,7 @@ impl Chrome {
         }
     }
 
-    /// [`Self::derived`] for a light background: surfaces step toward the text instead of
-    /// toward black, and the emphasised and hover colours darken instead of lightening. The
-    /// accent, success, warning, danger and info colours are taken as given; see
-    /// [`Self::with_readable_accents`].
+    /// Derives every token from a theme's colours for a light background.
     pub fn derived_light(
         bg: Rgb,
         fg: Rgb,
@@ -690,11 +657,7 @@ impl Chrome {
         }
     }
 
-    /// A light scheme's accent, success, warning, danger and info colours lifted to
-    /// [`MIN_TEXT_CONTRAST`] on the background, the surface and the raised surface, each moved
-    /// toward the text only as far as it must, and every colour derived from them rebuilt from
-    /// the lifted ones. Lifting the accent also keeps the text on an accent fill (the window
-    /// background) readable.
+    /// Lifts a light scheme's accent and state colours to readable contrast.
     fn with_readable_accents(self) -> Chrome {
         let grounds = [self.bg, self.surface, self.surface_raised];
         let lift = |c: Rgb| c.readable_on_all(&grounds, self.fg, MIN_TEXT_CONTRAST);
@@ -763,9 +726,7 @@ impl Chrome {
         }
     }
 
-    /// Kind `index`'s colour ([`KIND_RECIPES`]), lifted to [`MIN_NON_TEXT_CONTRAST`] on every
-    /// [`Self::control_grounds`] the way the state colours are: an icon, a dot or a bar must be
-    /// seen.
+    /// Returns a kind's colour lifted to be seen.
     pub fn kind(&self, index: usize) -> Rgb {
         let (a, b, t) = KIND_RECIPES[index % KIND_RECIPES.len()];
         let mixed = self.tone(a).mix(self.tone(b), t);
@@ -778,8 +739,7 @@ impl Chrome {
         }
     }
 
-    /// Kind `kind`'s glow ([`GLOW_RECIPES`]), lifted to [`MIN_NON_TEXT_CONTRAST`] on every
-    /// [`Self::control_grounds`] and on the card's own fill: it outlines a card and must be seen.
+    /// Returns a kind's glow lifted to be seen.
     pub fn glow(&self, kind: usize) -> Rgb {
         let (a, b, t) = GLOW_RECIPES[kind % CARD_KINDS];
         let mixed = self.tone(a).mix(self.tone(b), t);
@@ -793,9 +753,7 @@ impl Chrome {
         }
     }
 
-    /// Kind `kind`'s card fill: the strong surface, a little toward its glow, then moved toward
-    /// the plain surface only as far as the text a card holds must read on it (a scheme whose
-    /// strong surface is already too close to its text keeps that much less of the tint).
+    /// Returns a kind's card fill.
     pub fn card_fill(&self, kind: usize) -> Rgb {
         let tinted = self.surface_strong.mix(self.glow(kind), CARD_TINT);
         let texts = [self.fg, self.fg_strong, self.fg_soft];
@@ -883,14 +841,12 @@ thread_local! {
     static ON_CHANGE: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Counts the changes of the colours in use. Anything that took colours as values (Pango
-/// markup, a source view's scheme) compares it with the one it was drawn under.
+/// Returns the count of changes of the colours in use.
 pub fn generation() -> u64 {
     GENERATION.with(Cell::get)
 }
 
-/// Runs `f` after every change of the colours in use, once registered (the same `f` is kept
-/// once). It runs on the main thread, with the new colours already in [`current`].
+/// Registers a function to run after every change of the colours in use.
 pub fn on_change(f: fn()) {
     ON_CHANGE.with(|hooks| {
         let mut hooks = hooks.borrow_mut();
@@ -900,20 +856,17 @@ pub fn on_change(f: fn()) {
     });
 }
 
-/// Whether the colours in use are light: a background nearer white than black, which holds for
-/// every bundled scheme and for the desktop's own light and dark windows alike.
+/// Returns whether the colours in use are light.
 pub fn is_light() -> bool {
     current().bg.luminance() > 0.179
 }
 
-/// The choice whose colours are in use: the applied one, or for Automatic its member in effect.
-/// Never Automatic.
+/// Returns the choice whose colours are in use.
 pub fn in_effect() -> ThemeChoice {
     IN_EFFECT.with(Cell::get)
 }
 
-/// `choice` as a lookup takes it: desktop high contrast overrides every choice temporarily;
-/// otherwise Automatic is the member in effect and every other choice is itself.
+/// Returns a choice as a lookup takes it.
 pub fn concrete(choice: ThemeChoice) -> ThemeChoice {
     if HIGH_CONTRAST_OVERRIDE.with(Cell::get) {
         return ThemeChoice::System;
@@ -927,15 +880,14 @@ pub fn concrete(choice: ThemeChoice) -> ThemeChoice {
     }
 }
 
-/// The colours in use (the app's own until [`apply`] first runs).
+/// Returns the colours in use.
 pub fn current() -> Chrome {
     CURRENT
         .with(|c| c.borrow().clone())
         .unwrap_or_else(Chrome::agent_terminal)
 }
 
-/// What to run after the system theme or Automatic follows a change of the desktop's style:
-/// recolour what took its colours as values.
+/// Sets what to run after the desktop's style changes.
 pub fn set_on_system_change(f: fn()) {
     ON_SYSTEM_CHANGE.with(|slot| slot.set(Some(f)));
 }
@@ -950,10 +902,7 @@ fn set_current(chrome: Chrome) {
     }
 }
 
-/// The libadwaita colour scheme set for a choice: light for a light palette and dark for a dark
-/// one, so popovers, menus and entries follow the palette instead of the opposite default (pale
-/// text on white, or the reverse); the desktop's own for the system theme and Automatic, which
-/// follow it rather than force it.
+/// Returns the libadwaita colour scheme set for a choice.
 fn forced_scheme(choice: ThemeChoice) -> adw::ColorScheme {
     match choice.is_light() {
         Some(true) => adw::ColorScheme::ForceLight,
@@ -962,9 +911,7 @@ fn forced_scheme(choice: ThemeChoice) -> adw::ColorScheme {
     }
 }
 
-/// Restyles the whole app for `choice` (`pair` is what Automatic switches between): defines
-/// every named colour for it, replacing the last theme's. Above the app's own stylesheets, so
-/// the names resolve however they load.
+/// Restyles the whole app for a choice.
 pub fn apply(choice: ThemeChoice, pair: ThemePair) {
     CONFIGURED.with(|c| c.set((choice, pair)));
     SYSTEM_ACTIVE.with(|s| s.set(choice == ThemeChoice::System));
@@ -995,8 +942,7 @@ fn apply_configured(choice: ThemeChoice, pair: ThemePair) {
     }
 }
 
-/// Defines every name for a bundled scheme and makes it the one in effect, leaving the colour
-/// scheme as it is.
+/// Defines every name for a bundled scheme and makes it the one in effect.
 fn apply_palette(bundled: ThemeChoice) {
     let Some(chrome) = Chrome::for_choice(bundled) else {
         return;
@@ -1007,7 +953,7 @@ fn apply_palette(bundled: ThemeChoice) {
     load(&css);
 }
 
-/// The system theme: the desktop's colour scheme, the aliases, and the colours they resolve to.
+/// Applies the system theme.
 fn apply_system() {
     IN_EFFECT.with(|e| e.set(ThemeChoice::System));
     if gdk::Display::default().is_none() {
@@ -1020,8 +966,7 @@ fn apply_system() {
     watch_system();
 }
 
-/// Automatic: the desktop's colour scheme, and the member of `pair` that matches it. With no
-/// display there is no desktop to ask, and the dark member (the app's default polarity) is used.
+/// Applies the Automatic theme for the desktop's colour scheme.
 fn apply_automatic(pair: ThemePair) {
     if gdk::Display::default().is_none() {
         apply_palette(pair.pick(true));
@@ -1033,9 +978,7 @@ fn apply_automatic(pair: ThemePair) {
     watch_system();
 }
 
-/// After the desktop's style changed (`desktop_dark` is its preference now): the system theme
-/// resolves its colours again, Automatic takes the member that matches, and what holds colours
-/// as values is recoloured when anything changed. Nothing for a bundled scheme.
+/// Handles a change of the desktop's style.
 fn desktop_changed(desktop_dark: bool) {
     if gdk::Display::default().is_some() {
         desktop_changed_with_contrast(
@@ -1078,8 +1021,7 @@ fn desktop_changed_with_contrast(desktop_dark: bool, high_contrast: bool) {
     }
 }
 
-/// Under Automatic, after the desktop's preference became `desktop_dark`: the member that
-/// matches it, if it is not the one in effect already. Whether anything changed.
+/// Follows the desktop's preference under Automatic and returns whether anything changed.
 fn follow_desktop(desktop_dark: bool) -> bool {
     let Some(pair) = AUTOMATIC.with(Cell::get) else {
         return false;
@@ -1092,9 +1034,7 @@ fn follow_desktop(desktop_dark: bool) -> bool {
     true
 }
 
-/// Re-resolves the system theme when the desktop's style changes: dark or light, accent,
-/// contrast, or the GTK theme; under Automatic, picks the member for the desktop's preference.
-/// On idle, once the new stylesheet is in.
+/// Watches the desktop's style for changes and re-resolves the system theme.
 fn watch_system() {
     if WATCHING.with(|w| w.replace(true)) {
         return;
@@ -1119,9 +1059,7 @@ fn watch_system() {
     }
 }
 
-/// `css` without its `:root` block when the libadwaita in use (`adw_minor`, of major version 1)
-/// predates 1.6: GTK before 4.16 has no `:root` selector and warns about the rule, and such a
-/// libadwaita reads the legacy named colours instead.
+/// Returns the css without its `:root` block when libadwaita predates 1.6.
 fn without_unsupported_root(css: &str, adw_minor: u32) -> &str {
     if adw_minor >= 6 {
         return css;
@@ -1154,8 +1092,7 @@ fn load(css: &str) {
 mod tests {
     use super::*;
 
-    /// The `:root` variables go only to a libadwaita that reads them (1.6 and later); the
-    /// named colours before them stay for every version.
+    /// Checks that the root block is left out before libadwaita 1.6.
     #[test]
     fn the_root_block_is_left_out_before_libadwaita_1_6() {
         let css = Chrome::agent_terminal().css();
@@ -1166,8 +1103,7 @@ mod tests {
         assert!(old.contains("@define-color window_bg_color"));
     }
 
-    /// Every theme defines every name: a stylesheet naming one a theme lacks would draw it
-    /// transparent (or not at all).
+    /// Checks that every theme defines every name.
     #[test]
     fn every_theme_defines_every_name() {
         for choice in ThemeChoice::ALL {
@@ -1216,8 +1152,7 @@ mod tests {
         "secondary_sidebar_border_color",
     ];
 
-    /// The sidebar's text (libadwaita's `sidebar_fg_color`) reads on its background, in every
-    /// bundled scheme.
+    /// Checks that every theme's sidebar text reads on its background.
     #[test]
     fn every_themes_sidebar_text_reads_on_its_background() {
         for choice in ThemeChoice::ALL {
@@ -1244,8 +1179,7 @@ mod tests {
         }
     }
 
-    /// The system theme defines the same names, each from the desktop's colours only, and
-    /// leaves libadwaita's own colours alone so the desktop's theme shows through.
+    /// Checks that the system theme only aliases the desktop's colours.
     #[test]
     fn the_system_theme_only_aliases_the_desktops_colours() {
         let names: Vec<&str> = Chrome::agent_terminal()
@@ -1265,8 +1199,7 @@ mod tests {
         assert!(css.contains("label.at-probe-at-bg { color: @at_bg; }"));
     }
 
-    /// Every `@at_*` name a stylesheet uses is one the palette defines: GTK drops a property
-    /// whose colour does not resolve, so a typo would silently unstyle it.
+    /// Checks that the stylesheets name only defined colours.
     #[test]
     fn the_stylesheets_name_only_defined_colours() {
         let mut defined: Vec<&str> = Chrome::agent_terminal()
@@ -1292,8 +1225,7 @@ mod tests {
         }
     }
 
-    /// The stylesheets bring no colour of their own: every colour is a palette name, so the
-    /// system theme never shows a literal.
+    /// Checks that the stylesheets hold no literal colour.
     #[test]
     fn the_stylesheets_hold_no_literal_colour() {
         for (sheet, text) in [
@@ -1310,7 +1242,7 @@ mod tests {
         }
     }
 
-    /// The shadow is defined by every theme, from the desktop's own shade under the system one.
+    /// Checks that every theme defines the shadow.
     #[test]
     fn every_theme_defines_the_shadow() {
         let line = format!("@define-color {SHADOW_NAME} ");
@@ -1335,8 +1267,7 @@ mod tests {
         assert_eq!(applied.bg, Chrome::agent_terminal().bg);
     }
 
-    /// A derived theme reads as its terminal does: its background, its text, its accent, and a
-    /// darker header than body.
+    /// Checks that a derived theme follows its terminal.
     #[test]
     fn a_derived_theme_follows_its_terminal() {
         let c = Chrome::for_choice(ThemeChoice::Dracula).expect("a bundled palette");
@@ -1346,7 +1277,7 @@ mod tests {
         assert_ne!(c.accent, c.bg);
     }
 
-    /// Secondary text (soft, dim, faint) reads at WCAG AA on every surface of every bundled theme.
+    /// Checks that secondary text reads at AA on every surface of every bundled theme.
     #[test]
     fn every_bundled_themes_secondary_text_reads() {
         for choice in ThemeChoice::ALL {
@@ -1373,9 +1304,7 @@ mod tests {
         }
     }
 
-    /// What must be seen without being text reaches 3:1 (WCAG 1.4.11) on every surface it is
-    /// drawn on, in every bundled scheme: a control's outline and its hover, the accent, the
-    /// state colours and the focus ring.
+    /// Checks that every palette's controls are seen.
     #[test]
     fn every_palettes_controls_are_seen() {
         for choice in ThemeChoice::ALL {
@@ -1418,10 +1347,7 @@ mod tests {
         }
     }
 
-    /// The header's context bar (`levelbar.context-level` in style.css) and the usage bars:
-    /// each fill is seen on its trough and on the ground around it, in every bundled scheme.
-    /// Neither says its state by colour alone: the gauge and the usage meter print their
-    /// figures beside the bar.
+    /// Checks that the context and usage bars are seen on their troughs.
     #[test]
     fn the_context_and_usage_bars_are_seen_on_their_troughs() {
         let style = include_str!("chat/view/style.css");
@@ -1471,8 +1397,7 @@ mod tests {
         }
     }
 
-    /// Every keyboard focus ring is drawn in `@at_focus`: the app's own rings, and libadwaita's,
-    /// whose colour the brand stylesheet replaces (libadwaita draws it half transparent).
+    /// Checks that focus rings use the focus colour.
     #[test]
     fn focus_rings_use_the_focus_colour() {
         let style = include_str!("chat/view/style.css");
@@ -1487,9 +1412,7 @@ mod tests {
         assert!(main.contains(":focus-visible {\n            outline-color: @at_focus;"));
     }
 
-    /// The system theme's control outline, and the same outline pointed at, reach 3:1 on
-    /// libadwaita's own light and dark windows (light text is itself 80 % opaque; the accent is
-    /// libadwaita's blue).
+    /// Checks that a system theme's controls are seen on Adwaita.
     #[test]
     fn a_system_themes_controls_are_seen_on_adwaita() {
         let value_of = |name: &str| -> &str {
@@ -1542,8 +1465,7 @@ mod tests {
         }
     }
 
-    /// The system theme's alphas reach AA on libadwaita's own light and dark windows (its text
-    /// colour is translucent in light: rgba(0, 0, 6, 0.8) on #fafafb).
+    /// Checks that a system theme's secondary text reads on Adwaita.
     #[test]
     fn a_system_themes_secondary_text_reads_on_adwaita() {
         let alpha_of = |name: &str| -> f64 {
@@ -1575,10 +1497,7 @@ mod tests {
         }
     }
 
-    /// A tag chip's text (`@at_fg_strong`) reads at AA in every bundled scheme, for every tag
-    /// colour and an uncoloured chip, over the chip's own ground: the sidebar, as a row draws it
-    /// (plain, hovered, selected, glowing for attention), tinted by the tag's colour. A pointed
-    /// at or pressed chip keeps that ground ([`tag_chip_css`]), so it is the same.
+    /// Checks that tag chip text reads on every tint.
     #[test]
     fn tag_chip_text_reads_on_every_tint() {
         use agent_core::thread_tag::TagColour;
@@ -1619,8 +1538,7 @@ mod tests {
         }
     }
 
-    /// The chips' stylesheet has a rule for every tag colour, names only palette colours, and
-    /// sets the label's own colour (the app-wide `label` rule would otherwise beat the button's).
+    /// Checks that the tag chip stylesheet names only palette colours.
     #[test]
     fn the_tag_chip_stylesheet_names_only_palette_colours() {
         let css = tag_chip_css();
@@ -1654,9 +1572,7 @@ mod tests {
         }
     }
 
-    /// The kind names and classes follow [`StepSort::index`], every scheme defines every one
-    /// (the system theme from the desktop's colours only, its text under high contrast), and
-    /// the classes draw only those names.
+    /// Checks that every scheme defines each kind of action.
     #[test]
     fn every_scheme_defines_each_kind_of_action() {
         use agent_core::activity::StepSort;
@@ -1707,8 +1623,7 @@ mod tests {
         }
     }
 
-    /// In every bundled scheme each kind's colour is seen (3:1) on every surface it is drawn on,
-    /// and no two coloured kinds share a colour.
+    /// Checks that every bundled scheme's kinds are seen and apart.
     #[test]
     fn every_bundled_schemes_kinds_are_seen_and_apart() {
         for choice in ThemeChoice::ALL {
@@ -1735,8 +1650,7 @@ mod tests {
         }
     }
 
-    /// Every scheme defines the activity panel's card colours: bundled ones as hex, the system
-    /// theme from the desktop's colours only, and under high contrast without a hue.
+    /// Checks that every scheme defines the card colours.
     #[test]
     fn every_scheme_defines_the_card_colours() {
         for choice in ThemeChoice::ALL {
@@ -1770,8 +1684,7 @@ mod tests {
         }
     }
 
-    /// In every bundled scheme each glow is seen (3:1) on every surface and on both card fills,
-    /// the two glows are apart, and the text a card holds reads (AA) on its fill.
+    /// Checks that every bundled scheme's cards are seen and read.
     #[test]
     fn every_bundled_schemes_cards_are_seen_and_read() {
         for choice in ThemeChoice::ALL {
@@ -1811,8 +1724,7 @@ mod tests {
         }
     }
 
-    /// The system theme's glows are seen on libadwaita's light and dark windows and on the
-    /// card fills made from them, the text reads on those fills, and the glows stay apart.
+    /// Checks that a system theme's cards are seen and read on Adwaita.
     #[test]
     fn a_system_themes_cards_are_seen_and_read_on_adwaita() {
         let h = Rgb::from_hex;
@@ -1863,8 +1775,7 @@ mod tests {
         }
     }
 
-    /// The system theme's kinds are seen (3:1) on libadwaita's own light and dark windows and
-    /// headers, from its own state colours, and stay apart.
+    /// Checks that a system theme's kinds are seen on Adwaita.
     #[test]
     fn a_system_themes_kinds_are_seen_on_adwaita() {
         let h = Rgb::from_hex;
@@ -1924,8 +1835,7 @@ mod tests {
             .filter(|c| c.is_light() == Some(true))
     }
 
-    /// The dark schemes' colours, in [`Chrome::named`] order, as they were before the light
-    /// schemes existed: adding them changes no dark value.
+    /// Checks that the dark chrome is unchanged.
     #[test]
     fn dark_chrome_is_unchanged() {
         let golden: [(ThemeChoice, [&str; 27]); 7] = [
@@ -2005,8 +1915,7 @@ mod tests {
         }
     }
 
-    /// Lifting what must be seen to 3:1 moves only the outlines, the accent, the state colours
-    /// and the focus ring: every text colour and surface of every scheme stays as tuned.
+    /// Checks that lifting controls changes only what is not text.
     #[test]
     fn lifting_controls_changes_only_what_is_not_text() {
         const LIFTED: [&str; 8] = [
@@ -2137,8 +2046,7 @@ mod tests {
         }
     }
 
-    /// The window is forced light for a light scheme and dark for a dark one; the system theme
-    /// and Automatic are not forced at all.
+    /// Checks that the forced colour scheme follows the polarity.
     #[test]
     fn the_forced_colour_scheme_follows_the_polarity() {
         assert_eq!(
@@ -2167,10 +2075,7 @@ mod tests {
         }
     }
 
-    /// Both halves of every pair the Automatic theme can be given read at AA: every scheme each
-    /// slot offers, with the body text on the background and the secondary text on every
-    /// surface, and for a light one every text, accent and status colour on every surface (as
-    /// [`every_light_theme_text_reads`] holds them); its diff text and meta lines too.
+    /// Checks that every pair member reads.
     #[test]
     fn every_pair_member_reads() {
         for light in [true, false] {
@@ -2304,10 +2209,7 @@ mod tests {
         assert_eq!(CONFIGURED.with(Cell::get).0, ThemeChoice::System);
     }
 
-    /// Automatic applies the member for the desktop's preference without forcing libadwaita's
-    /// colour scheme, swaps to the other member (recolouring what holds colours as values) when
-    /// the desktop's preference changes, back again, and stops following once a bundled scheme
-    /// replaces it. Lookups by Automatic give the member in effect.
+    /// Checks that an Automatic theme follows the desktop live.
     #[test]
     fn an_automatic_theme_follows_the_desktop_live() {
         crate::testutil::adw_init().expect("libadwaita init");

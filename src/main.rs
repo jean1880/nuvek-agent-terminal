@@ -240,13 +240,7 @@ fn windows(app: &adw::Application) -> impl Iterator<Item = AgentTerminalWindow> 
         .filter_map(|w| w.downcast::<AgentTerminalWindow>().ok())
 }
 
-/// Validates the options in the *launching* process, before they are forwarded.
-///
-/// Doing it here means a bad ID or directory is reported on the terminal that
-/// typed it. The primary instance's stderr may be nowhere, and printing to the
-/// caller from there (`g_application_command_line_printerr`) would need GLib
-/// 2.80. It's also the one place where a relative `--dir` still means the
-/// caller's directory, so it's made absolute here.
+/// Validates the launch options in the launching process.
 fn check_local_options(
     _app: &adw::Application,
     options: &glib::VariantDict,
@@ -291,12 +285,7 @@ fn check_local_options(
     Continue(())
 }
 
-/// Handles a launch's command line, in the primary instance.
-///
-/// With no options this is a plain activation, a new window as before. With
-/// `--resume`, the tab opens in the active window, or in a new window when
-/// there isn't one. The options were checked by [`check_local_options`], but
-/// the ID is re-checked: anything on the session bus can send a command line.
+/// Handles a launch's command line in the primary instance.
 fn handle_command_line(
     app: &adw::Application,
     cmdline: &gio::ApplicationCommandLine,
@@ -341,13 +330,7 @@ fn handle_command_line(
     glib::ExitCode::SUCCESS
 }
 
-/// Initializes logging.
-///
-/// Prefers the systemd journal so a desktop-launched session is discoverable
-/// with `journalctl --user -t agent-terminal -b`, and falls back to
-/// stderr (used by `make start-local`) when the journal is unavailable. Level
-/// defaults to `info` and is overridable via `RUST_LOG`. Also installs a panic
-/// hook so a crash lands in the log instead of vanishing with the process.
+/// Initialises logging and the panic hook.
 fn init_logging() {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -380,8 +363,7 @@ fn init_logging() {
     install_panic_hook();
 }
 
-/// Routes panics through `tracing` (so they reach the journal) before running
-/// the default hook, which still prints the message and any backtrace.
+/// Routes panics through `tracing` before running the default hook.
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -401,8 +383,7 @@ fn install_panic_hook() {
     }));
 }
 
-/// Loads global application styles. Their colours are names (`@at_bg`, `@at_accent`…) that
-/// `palette::apply` defines for the chosen theme; the window applies it before it draws.
+/// Loads the global application styles.
 fn load_css() {
     palette::apply(config::ThemeChoice::default(), config::ThemePair::default());
     brand::install();
@@ -713,9 +694,7 @@ pub(crate) const GLOBAL_CSS: &str = "
 mod brand_css_tests {
     use super::*;
 
-    /// Needs a display and the brand CSS loaded process-wide, so it is not part of the window
-    /// smoke test. Run it on a private display (an isolated Broadway or Xvfb session) with the test
-    /// binary and `coloured_buttons_keep_their_text_colour --ignored --nocapture`.
+    /// Checks that coloured buttons keep their text colour.
     #[test]
     #[ignore = "loads the brand CSS on a display; run on a private display"]
     fn coloured_buttons_keep_their_text_colour() {

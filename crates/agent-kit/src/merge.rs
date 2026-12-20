@@ -36,8 +36,7 @@ pub const REBASE_WORKTREE_HOOKS: [&str; 7] = [
 
 pub const REBASE_BASE_HOOKS: [&str; 1] = ["post-merge"];
 
-/// What `git merge-tree --write-tree` says merging would do. Three states, never two: a
-/// prediction git could not make is never "no conflicts".
+/// What merging would do, as `git merge-tree` predicts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prediction {
     Clean,
@@ -156,8 +155,7 @@ pub struct MergePlan {
     pub refusals: Vec<Refusal>,
 }
 
-/// The linked worktrees `git worktree list --porcelain` lists: every one after the first (the
-/// main working tree).
+/// Lists the linked worktrees in `git worktree list --porcelain` output.
 pub fn linked_worktrees(porcelain: &str) -> Vec<PathBuf> {
     porcelain
         .lines()
@@ -183,8 +181,7 @@ pub struct GitStep {
 }
 
 impl GitStep {
-    /// The step as the preview shows it: the directory, the settings it runs with, then the
-    /// command as a POSIX shell would read it back.
+    /// Returns the step as the preview shows it.
     pub fn shown(&self) -> String {
         let mut text = format!("In {}:\n", self.dir.display());
         if !self.config.is_empty() {
@@ -211,10 +208,7 @@ impl GitStep {
     }
 }
 
-/// `settings` as git's configuration environment: `GIT_CONFIG_COUNT`, then a
-/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` pair each. These override every configuration
-/// file but are themselves overridden by `git -c` options inherited in `GIT_CONFIG_PARAMETERS`,
-/// so that is set empty: nothing from the app's own environment changes what was shown.
+/// Turns git settings into git's configuration environment.
 pub fn config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = vec![
         ("GIT_CONFIG_PARAMETERS".to_owned(), String::new()),
@@ -227,11 +221,7 @@ pub fn config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
     env
 }
 
-/// The settings that would make the merge something other than what the preview shows, turned
-/// off for that one command: `branch.<base>.mergeOptions` (a `--no-commit`, `--squash`, `-s`
-/// there), `merge.ff` (already overridden by `--no-ff`), `merge.log` (which would append a log
-/// to the shown message) and `merge.autoStash`. Hooks and signing are not touched: they run as
-/// at any `git merge`.
+/// Returns the git settings turned off for the merge command.
 pub fn merge_config(base: &str) -> Vec<(String, String)> {
     vec![
         (format!("branch.{base}.mergeOptions"), String::new()),
@@ -241,10 +231,7 @@ pub fn merge_config(base: &str) -> Vec<(String, String)> {
     ]
 }
 
-/// The arguments of the merge of `tip`, the commit the preview read as `branch`'s: always a
-/// merge commit with the message git itself gives a branch merge (one `-m` value), and the exact
-/// commit after `--`, so no name is ever read as an option, no tag of the same name and no
-/// commit made on the branch since the preview is merged in its place.
+/// Builds the arguments of the merge of `tip`.
 pub fn merge_args(branch: &str, tip: &str) -> Vec<String> {
     vec![
         "merge".to_owned(),
@@ -263,7 +250,7 @@ pub fn abort_args() -> Vec<String> {
     ["merge", "--abort"].map(str::to_owned).to_vec()
 }
 
-/// The commands the merge runs, in order: what the preview shows, and what [`merge`] runs.
+/// Lists the commands the merge runs, in order.
 pub fn commands(plan: &MergePlan) -> Vec<GitStep> {
     vec![GitStep {
         dir: plan.base_dir.clone(),
@@ -272,8 +259,7 @@ pub fn commands(plan: &MergePlan) -> Vec<GitStep> {
     }]
 }
 
-/// Config overrides for `git merge --squash`: ignores branch merge options, forces `merge.ff=true`
-/// so a user's `merge.ff=false` or `merge.ff=only` never breaks `--squash`, and disables log/stash.
+/// Returns the configuration overrides for `git merge --squash`.
 pub fn squash_config(base: &str) -> Vec<(String, String)> {
     [
         (format!("branch.{base}.mergeOptions"), ""),
@@ -286,8 +272,7 @@ pub fn squash_config(base: &str) -> Vec<(String, String)> {
     .collect()
 }
 
-/// Config overrides for `git merge --ff-only`: ignores branch merge options and disables auto-stash,
-/// while requiring fast-forward instead of `--no-ff`.
+/// Returns the configuration overrides for `git merge --ff-only`.
 pub fn ff_only_config(base: &str) -> Vec<(String, String)> {
     [
         (format!("branch.{base}.mergeOptions"), ""),
@@ -342,8 +327,7 @@ pub fn ff_only_args(tip: &str) -> Vec<String> {
     ]
 }
 
-/// The commands [`merge_with_method`] runs for `method`. For `Rebase`, the second step takes the
-/// commit SHA produced by step 1, shown here as `<resulting rebased commit>`.
+/// Lists the commands `merge_with_method` runs for a method.
 pub fn commands_for(
     plan: &MergePlan,
     method: MergeMethod,
@@ -385,16 +369,12 @@ pub fn commands_for(
     }
 }
 
-/// Reads what merging `info`'s branch into its base would do. Reads only. `Err` when there is
-/// nothing to plan against: the names cannot be passed to git, the worktree is no longer on
-/// its branch, or a branch is gone.
+/// Reads what merging a worktree's branch into its base would do.
 pub fn preflight(info: &WorktreeInfo) -> Result<MergePlan, String> {
     preflight_with(info, &[])
 }
 
-/// Preflight for merging `branch` into `base` (or `main_toplevel`'s current branch when `None`),
-/// using `worktree` when it is still registered and falling back to branch-only preflight if the
-/// worktree was already cleaned up.
+/// Reads what merging a branch into a base would do.
 pub fn preflight_branch(
     main_toplevel: &Path,
     branch: &str,
@@ -651,9 +631,7 @@ fn predict(repo: &Path, base_tip: &str, branch_tip: &str, env: &[(&str, &OsStr)]
     }
 }
 
-/// Reads `git merge-tree --write-tree --name-only --no-messages -z`: exit 0 is a clean merge, 1
-/// one with conflicts (the tree, then each conflicted path, NUL-terminated, then an empty
-/// field). Anything else, an older git's usage error included, is [`Prediction::Unknown`].
+/// Reads the output of `git merge-tree` as a prediction.
 pub fn read_prediction(code: Option<i32>, stdout: &[u8]) -> Prediction {
     match code {
         Some(0) => Prediction::Clean,
@@ -678,8 +656,7 @@ pub fn read_prediction(code: Option<i32>, stdout: &[u8]) -> Prediction {
     }
 }
 
-/// The folder `dir`'s repository runs hooks from (`core.hooksPath` honoured), and the executable
-/// hooks among `names` installed there.
+/// Returns the hooks folder of a repository and the installed hooks among `names`.
 fn hooks_for_dir(
     dir: &Path,
     names: &[&str],
@@ -718,15 +695,12 @@ pub struct Merged {
     pub after: String,
 }
 
-/// Merges `plan`'s branch into its base, after reading everything again: a plan with a refusal,
-/// or one whose tips, base branch or checkouts moved since it was read, does nothing. Git's (and
-/// a hook's) message on failure, masked, saying whether the merge was undone.
+/// Merges a plan's branch into its base after reading everything again.
 pub fn merge(plan: &MergePlan) -> Result<Merged, String> {
     merge_with(plan, &[], MERGE_TIMEOUT_SECS)
 }
 
-/// Executes `method` (`Merge`, `Squash`, or `Rebase`) on `plan` after re-validating every tip,
-/// branch, checkout and hook against when the preview was read.
+/// Merges a plan's branch into its base by the chosen method.
 pub fn merge_with_method(
     plan: &MergePlan,
     method: MergeMethod,
@@ -838,9 +812,7 @@ fn merge_method_with(
     }
 }
 
-/// Refuses a merge that would write over a file git does not track in the base checkout, an
-/// ignored one above all. `--no-overwrite-ignore` only holds for a fast-forward: a true merge,
-/// squash included, replaces an ignored file without a word.
+/// Refuses a merge that would overwrite an untracked file in the base checkout.
 fn refuse_overwrite(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> {
     let failed = |why: String| {
         format!(
@@ -1349,7 +1321,7 @@ fn recover_rebase_worktree(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_sec
     )
 }
 
-/// Runs [`commands`], undoing the merge if it stops part-way.
+/// Runs the merge commands and reports the result.
 fn execute(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> Result<Merged, String> {
     for step in commands(plan) {
         let settings = step.env();
@@ -1396,9 +1368,7 @@ fn execute(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> Resul
     })
 }
 
-/// Whether the base checkout now holds exactly the merge the preview showed: nothing in
-/// progress, still on the base, and HEAD a new commit whose parents are the base's old commit
-/// and the merged one.
+/// Checks that the base checkout holds exactly the merge the preview showed.
 fn check_merged(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> {
     let not = |what: &str| {
         Err(format!(
@@ -1437,8 +1407,7 @@ fn check_merged(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> 
     Ok(())
 }
 
-/// Whether a git in `git_dir` left its index lock behind (killed mid-write, for one). With
-/// `GIT_OPTIONAL_LOCKS=0`, `git status` succeeds regardless, so this is looked for itself.
+/// Returns whether git left its index lock behind.
 fn index_locked(git_dir: &Path) -> bool {
     std::fs::symlink_metadata(git_dir.join("index.lock")).is_ok()
 }
@@ -1493,8 +1462,7 @@ fn standing(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Option<Standing> {
     })
 }
 
-/// The commands the user may run in `dir` when the app leaves a checkout as git left it:
-/// what it shows, and what puts the tracked files back (said to discard changes).
+/// Builds the commands the user may run when a checkout is left as git left it.
 fn left_as_is(dir: &Path) -> String {
     let git = |args: &[&str]| {
         let mut all = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
@@ -1510,11 +1478,7 @@ fn left_as_is(dir: &Path) -> String {
     )
 }
 
-/// After a merge that failed: undoes it with `git merge --abort`, and only when git recorded a
-/// merge in progress (`MERGE_HEAD`). In every other case the checkout is left exactly as git
-/// left it, since nothing can tell what git wrote from changes of the user's made meanwhile: it
-/// says what state it is in and what the user can run. Says whether the base checkout is
-/// exactly as it was.
+/// Recovers from a failed merge and describes the checkout's state.
 fn recover(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> String {
     let dir = plan.base_dir.display();
     let base = &plan.base;
@@ -2098,7 +2062,7 @@ mod tests {
             assert_eq!(in_progress_op(&f.main.join(".git")), None, "{err}");
         }
 
-        /// Whether process `pid` is gone (or only a zombie waiting to be reaped).
+        /// Returns whether process `pid` is gone.
         fn gone(pid: &str) -> bool {
             match fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
                 Err(_) => true,

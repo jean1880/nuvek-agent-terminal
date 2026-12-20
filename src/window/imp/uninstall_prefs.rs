@@ -31,8 +31,7 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// Looks at what an uninstall would remove (off the main thread: it sources profile env
-    /// files and asks git and the package manager), then asks.
+    /// Reviews what an uninstall would remove, then asks.
     fn review_uninstall(&self, button: &gtk4::Button) {
         button.set_sensitive(false);
         let weak = self.obj().downgrade();
@@ -59,8 +58,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// `remove_data`: the switch's starting state, off when another installed copy that stays
-    /// uses the same data.
+    /// Asks the user to confirm the uninstall.
     fn confirm_uninstall(&self, summary: &str, remove_data: bool, anchor: &gtk4::Button) {
         let dialog = crate::dialogs::confirm_dialog(
             "Uninstall Agent Terminal?",

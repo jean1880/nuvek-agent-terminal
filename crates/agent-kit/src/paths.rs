@@ -1,8 +1,4 @@
 /// Expands a leading `~` to `$HOME`.
-///
-/// Config values are hand-written, so people write `~/...` and expect it to work.
-/// Nothing else does this for us: `read_to_string` takes the tilde literally, and
-/// a path passed to a shell in quotes is not expanded either.
 pub fn expand_tilde(path: &str) -> String {
     match std::env::var("HOME") {
         Ok(home) => expand_tilde_with(path, &home),
@@ -10,9 +6,7 @@ pub fn expand_tilde(path: &str) -> String {
     }
 }
 
-/// [`expand_tilde`] against an explicit home directory. The one place `~` is
-/// interpreted, so the settings dialog, the spawn path and config values all
-/// agree on what a path means.
+/// Expands a leading `~` against an explicit home directory.
 pub fn expand_tilde_with(path: &str, home: &str) -> String {
     let trimmed = path.trim();
     let Some(rest) = trimmed.strip_prefix('~') else {
@@ -24,8 +18,7 @@ pub fn expand_tilde_with(path: &str, home: &str) -> String {
     format!("{home}{rest}")
 }
 
-/// `path` with `home` written as `~`, for showing a path to people. An empty `home` (unknown)
-/// leaves every path as it is rather than turning each into `~/…`.
+/// Writes `home` as `~` in a path for display.
 pub fn tilde(path: &std::path::Path, home: &std::path::Path) -> String {
     match path.strip_prefix(home) {
         Ok(rest) if !home.as_os_str().is_empty() => {

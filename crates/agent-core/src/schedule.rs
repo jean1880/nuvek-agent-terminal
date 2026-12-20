@@ -109,7 +109,7 @@ fn weekday_summary(weekdays: &[bool; 7]) -> String {
     }
 }
 
-/// What happens when one or more occurrences passed while the app was closed or suspended.
+/// How occurrences missed while the app was closed are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissedPolicy {
@@ -157,7 +157,7 @@ pub enum Ends {
     },
 }
 
-/// Recorded outcome of the most recent scheduled check/fire (`schedules.last_outcome`).
+/// The recorded outcome of the most recent scheduled check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastOutcome {
     Ran,
@@ -213,7 +213,7 @@ impl LastOutcome {
     }
 }
 
-/// Why a schedule is paused (`schedules.paused_reason`).
+/// Why a schedule is paused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PausedReason {
     User,
@@ -281,7 +281,7 @@ pub enum Target {
     },
 }
 
-/// Civil local date and time fields used by [`LocalClock`].
+/// Civil local date and time fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CivilDateTime {
     pub year: i32,
@@ -293,7 +293,7 @@ pub struct CivilDateTime {
     pub second: u8,
 }
 
-/// Result of resolving a local wall-clock `(year, month, day, hour, minute)` to Unix epoch secs.
+/// The result of resolving a local wall-clock time to a Unix timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveLocal {
     Exact(i64),
@@ -348,7 +348,7 @@ pub fn validate_rule(rule: &Rule) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validates the target of a schedule (refuses `Mode::Bypass` and non-worktree `Driver::Agy`).
+/// Validates the target of a schedule.
 pub fn validate_target(target: &Target) -> Result<(), &'static str> {
     match target {
         Target::ExistingThread { thread_id } => {
@@ -398,8 +398,7 @@ pub fn validate_ends(ends: Ends) -> Result<(), &'static str> {
     }
 }
 
-/// Computes the next Unix epoch timestamp strictly after `after` for `rule`, or `None` when none
-/// remains (e.g. a past `Once`, or an invalid rule).
+/// Returns the next Unix timestamp after `after` at which `rule` is due, if any.
 pub fn next_due(rule: &Rule, after: i64, clock: &dyn LocalClock) -> Option<i64> {
     validate_rule(rule).ok()?;
     match rule {
@@ -438,7 +437,7 @@ pub fn next_due(rule: &Rule, after: i64, clock: &dyn LocalClock) -> Option<i64> 
     }
 }
 
-/// Outcome of checking whether a scheduled run missed its window while the app was closed.
+/// The outcome of checking whether a scheduled run missed its window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissedResult {
     NotDue,
@@ -627,7 +626,7 @@ pub fn scheduled_input(schedule: &str, due: i64) -> Value {
     })
 }
 
-/// Reads [`ScheduledMarker`] from `ItemStarted.input` when present and valid.
+/// Reads a scheduled marker from an item's input, if valid.
 pub fn parse_scheduled_input(input: &Value) -> Option<ScheduledMarker> {
     let inner = input.get(SCHEDULED_MARKER_KEY)?;
     serde_json::from_value::<ScheduledMarker>(inner.clone())
@@ -660,7 +659,7 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
     (y as i32, m as u8, d as u8)
 }
 
-/// Weekday `0 = Mon .. 6 = Sun` from Unix days (1970-01-01 was Thursday = 3).
+/// Returns the weekday from Unix days, 0 for Monday.
 fn weekday_mon0_from_days(days: i64) -> u8 {
     ((days + 3).rem_euclid(7)) as u8
 }
@@ -710,9 +709,7 @@ mod tests {
         }
     }
 
-    /// Fake clock that models US-Eastern-like DST transitions on specific dates:
-    /// - Spring forward on 2026-03-08: 02:00..02:59 skipped, jumps to 03:00 EDT (-4h).
-    /// - Fall back on 2026-11-01: 01:00..01:59 happens twice (-4h first, -5h second).
+    /// A fake clock that models US-Eastern-like daylight saving transitions.
     struct DstClock;
 
     impl LocalClock for DstClock {

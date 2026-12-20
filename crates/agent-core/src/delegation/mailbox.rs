@@ -38,14 +38,7 @@ pub enum Direction {
     Peer,
 }
 
-/// Resolves the message direction between `sender` and `recipient` within the same root's tree.
-///
-/// - Direct parent → child, or the root (`sender_parent.is_none()`) → any non-root descendant:
-///   `ParentToChild` (sender's mode ceiling, `instruction`/`reply` only).
-/// - Direct child → parent: `ChildToParent`.
-/// - Any other pair of non-root workers under the same root (excluding self): `Peer` (any kind,
-///   sender's mode ceiling, capability ceiling for `instruction`).
-/// - Self, or a non-direct-child targeting the root: `None` (`not_found`).
+/// Resolves the message direction between a sender and a recipient.
 pub fn resolve_direction(
     sender: &str,
     sender_parent: Option<&str>,
@@ -66,8 +59,7 @@ pub fn resolve_direction(
     }
 }
 
-/// Parent→child: `instruction`, `reply`. Child→parent: `report`, `question`, `reply`.
-/// Peer (sibling/cousin/relative under the same root): any kind.
+/// Returns whether a message kind is allowed in a direction.
 pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
     match (dir, kind) {
         (Direction::ParentToChild, MessageKind::Instruction | MessageKind::Reply) => true,
@@ -163,7 +155,7 @@ pub fn delivery_step(
     }
 }
 
-/// What the supervisor knows about a send's recipient at acceptance (and again at dispatch).
+/// What the supervisor knows about a send's recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetRuntime {
     pub driver: Driver,
@@ -183,10 +175,7 @@ pub enum DeliveryPlan {
     QueueNextTurn,
 }
 
-/// Plans a send. `this_run` follows `DelegationCaps::of(t.driver).this_run`: strict steers,
-/// best effort writes live with the run as target, unsupported is `UnsupportedDelivery`. No
-/// live run, or one that does not match `expected`, is `StaleRun`. At dispatch the app
-/// rechecks liveness; a dead target run makes the message `failed` (`stale_run`).
+/// Plans how a message is delivered to a target run.
 pub fn plan_delivery(
     t: &TargetRuntime,
     d: Delivery,
@@ -238,8 +227,7 @@ fn idle_or_queue(t: &TargetRuntime, live: Option<&RunId>) -> DeliveryPlan {
     }
 }
 
-/// A refused steer: `auto` falls back to the next turn, `this_run` is `StaleRun` and nothing
-/// is delivered.
+/// Returns the delivery state after a refused steer.
 pub fn on_steer_refused(d: Delivery) -> Result<DeliveryState, ErrorCode> {
     match d {
         Delivery::Auto | Delivery::NextTurn => Ok(DeliveryState::QueuedNextTurn),
@@ -247,11 +235,7 @@ pub fn on_steer_refused(d: Delivery) -> Result<DeliveryState, ErrorCode> {
     }
 }
 
-/// The one step back a delivery may take: an `auto` message written to a run that refused it
-/// (`submitted`), or reserved for a run that ended before it was written
-/// (`dispatch_reserved`), goes back to wait for the next turn. It is not a [`delivery_step`]
-/// (an echo, a confirmation or an unknown outcome never takes it): only the refused steer's own
-/// path does, and only for `auto`, since a `this_run` message has no next turn to fall back to.
+/// Moves a refused steer's message back to wait for the next turn.
 pub fn requeue_refused_steer(
     from: DeliveryState,
     policy: Delivery,
@@ -268,8 +252,7 @@ pub fn requeue_refused_steer(
     }
 }
 
-/// A steer whose answer was overdue (`unknown`) and then came, accepted: delivered
-/// (`provider_confirmed`). Not a [`delivery_step`]: only that late answer's own path takes it.
+/// Marks a steer as delivered when its answer comes late.
 pub fn confirm_late_steer(from: DeliveryState) -> Result<DeliveryState, LifecycleError> {
     match from {
         DeliveryState::Unknown => Ok(DeliveryState::ProviderConfirmed),
@@ -282,31 +265,24 @@ pub fn confirm_late_steer(from: DeliveryState) -> Result<DeliveryState, Lifecycl
 
 pub const MAX_RESULT_PARTS: usize = 8;
 
-/// A run's result as its parent's mailbox carries it: at most [`MAX_RESULT_PARTS`] messages,
-/// each within the message cap it was split for.
+/// A run's result split into the messages of its parent's mailbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultParts {
     pub parts: Vec<String>,
     pub omitted: usize,
 }
 
-/// The header of part `i` of `n` (one-based), on its own line.
+/// Builds the header of part `i` of `n`.
 fn part_header(i: usize, n: usize) -> String {
     format!("[part {i}/{n}]\n")
 }
 
-/// The note the last part ends with when the result did not fit.
+/// Builds the note the last part ends with.
 fn omission_note(bytes: usize) -> String {
     format!("\n[… {bytes} more bytes of the result were cut; read the worker's transcript]")
 }
 
-/// Splits a run's result into its parent's mailbox messages. `text` must already be redacted
-/// whole (a cut made first could leave half a secret unmasked); `already_cut` is what was cut
-/// from it before it got here. A result that fits one message is that message, unchanged. A
-/// longer one becomes up to [`MAX_RESULT_PARTS`] parts, each headed "[part i/n]", every one
-/// within `cap` bytes with its header (and the last with its omission note) counted inside the
-/// cap, cut on character boundaries; the last says how much did not fit. There is always one
-/// part: an empty result is one empty message, so the parent still hears the run ended.
+/// Splits a run's result into mailbox messages.
 pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
     if text.len() <= cap && already_cut == 0 {
         return ResultParts {
@@ -360,7 +336,7 @@ pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
 
 pub const ECHO_QUEUE_CAP: usize = 256;
 
-/// 128-bit FNV-1a, for text comparison only (not a secret digest).
+/// Hashes bytes with 128-bit FNV-1a.
 pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
@@ -372,8 +348,7 @@ pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
     h
 }
 
-/// Claude echo correlation without uuids: a FIFO of written lines (scrubbed text) against
-/// `isReplay` echoes; a mismatch makes the delivery `unknown`.
+/// A queue of written Claude lines waiting for their echoes.
 #[derive(Debug, Clone, Default)]
 pub struct EchoQueue {
     pending: VecDeque<(MessageId, Option<RunId>, u128, usize)>,
@@ -435,9 +410,7 @@ impl EchoQueue {
     }
 }
 
-/// Whether `caller` may acknowledge a message for `recipient`. `Ok(false)` = already
-/// acknowledged (idempotent); `NotFound` if the caller is not the recipient;
-/// `InvalidArgument` (`details.reason: "not_presented"`) if no page returned it yet.
+/// Returns whether the caller may acknowledge a message for the recipient.
 pub fn ack_eligible(
     recipient: &WorkerId,
     caller: &WorkerId,
@@ -456,8 +429,7 @@ pub fn ack_eligible(
     Ok(true)
 }
 
-/// Automatic root continuations: one reserved at a time, at most [`ContinuationBudget::MAX`]
-/// per active root task.
+/// The budget of automatic root continuations for a task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContinuationBudget {
     pub used: u8,
@@ -734,8 +706,7 @@ mod tests {
         assert!(!b.reserve());
     }
 
-    /// `MessageKind::ALL` is hand-maintained: `next` has no wildcard, so a new kind does not
-    /// compile until it is chained in, and the walk must equal `ALL`.
+    /// Checks that `MessageKind::ALL` lists every kind once, in order.
     #[test]
     fn message_kind_all_lists_every_kind_once_in_order() {
         use MessageKind::*;

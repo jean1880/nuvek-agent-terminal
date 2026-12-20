@@ -4,7 +4,7 @@ use agent_core::adapter::{Driver, Mode};
 use agent_core::caps::Capabilities;
 use agent_core::commands::{resolve_alias, Builtin};
 
-/// Keys the typeahead cares about; anything else is `Other`.
+/// The keys the typeahead handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Up,
@@ -42,8 +42,7 @@ impl Popup {
         self.selected
     }
 
-    /// New candidate list for `token` (the trigger text, sigil included). Selection resets.
-    /// Returns whether the popup should be shown.
+    /// Sets the candidate list for a token and returns whether to show the popup.
     pub fn set_items(&mut self, len: usize, token: &str) -> bool {
         self.len = len;
         self.selected = 0;
@@ -89,8 +88,7 @@ impl Popup {
     }
 }
 
-/// Replaces `range` (byte offsets) of `text` with `insert`. Returns the new text and the cursor
-/// byte offset just after the insertion. An invalid range leaves the text alone.
+/// Replaces a range of `text` with `insert`.
 pub fn apply_completion(text: &str, range: Range<usize>, insert: &str) -> (String, usize) {
     if range.start > range.end
         || range.end > text.len()
@@ -107,15 +105,14 @@ pub fn apply_completion(text: &str, range: Range<usize>, insert: &str) -> (Strin
     (out, cursor)
 }
 
-/// A whole prompt that is a built-in command (`/model`, `/mode plan`), run locally on send.
+/// A prompt that is a built-in command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLine {
     pub builtin: &'static Builtin,
     pub args: String,
 }
 
-/// Recognises a prompt that is a built-in command line. Agent commands are not matched: those
-/// are sent as text.
+/// Recognises a prompt that is a built-in command line.
 pub fn parse_command_line(text: &str, caps: &Capabilities) -> Option<CommandLine> {
     let text = text.trim();
     let rest = text.strip_prefix('/')?;
@@ -133,8 +130,7 @@ pub fn parse_command_line(text: &str, caps: &Capabilities) -> Option<CommandLine
     })
 }
 
-/// `/mode` argument → mode. Accepts the Claude names too. Dangerous permissive mode still asks
-/// for confirmation, however it is picked.
+/// Reads a `/mode` argument as a mode.
 pub fn parse_mode(arg: &str) -> Option<Mode> {
     match arg.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
         "plan" => Some(Mode::Plan),
@@ -157,8 +153,7 @@ pub fn parse_driver(arg: &str) -> Option<Driver> {
     }
 }
 
-/// Whether a chosen built-in runs at once (`/model`) or first needs an argument typed after it
-/// (`/mode plan`, `/handoff agy`).
+/// Returns whether a built-in runs at once without an argument.
 pub fn runs_immediately(builtin: &Builtin) -> bool {
     builtin.hint.is_none()
 }
@@ -175,7 +170,7 @@ impl LatestRequest {
         self.pending = Some(id);
     }
 
-    /// Whether a reply with `id` is the one we are waiting for; consumes it if so.
+    /// Returns whether a reply with `id` is the one awaited.
     pub fn accept(&mut self, id: &str) -> bool {
         if self.pending.as_deref() == Some(id) {
             self.pending = None;

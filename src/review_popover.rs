@@ -12,8 +12,7 @@ pub fn is_comment_key(key: gtk4::gdk::Key, state: gtk4::gdk::ModifierType) -> bo
     mods == wanted && matches!(key, gtk4::gdk::Key::m | gtk4::gdk::Key::M)
 }
 
-/// The selected rows of `buffer` (or the caret's row), first and last, and the iterators at
-/// either end. A selection ending at the start of a row does not take that row.
+/// Returns the selected rows of a buffer and the iterators at either end.
 pub fn chosen_rows(
     buffer: &gtk4::TextBuffer,
 ) -> Option<(usize, usize, gtk4::TextIter, gtk4::TextIter)> {
@@ -35,8 +34,7 @@ pub fn chosen_rows(
     ))
 }
 
-/// Where the selection from `from` to `to` is in `view`, in `parent`'s coordinates (`parent`
-/// holds the view).
+/// Returns where a selection is in a view, in its parent's coordinates.
 pub fn selection_rect(
     view: &impl IsA<gtk4::TextView>,
     parent: &impl IsA<gtk4::Widget>,
@@ -55,8 +53,7 @@ pub fn selection_rect(
     gtk4::gdk::Rectangle::new((x + dx).max(0), y + dy, 1, (bottom - y).max(1))
 }
 
-/// A popover on `parent` that is let go of when it closes, or when `parent` is unmapped (redrawn
-/// under it).
+/// Builds a popover on `parent` that is released when it closes.
 pub fn transient_popover(
     parent: &impl IsA<gtk4::Widget>,
     rect: Option<gtk4::gdk::Rectangle>,
@@ -118,8 +115,7 @@ pub fn refusal(
     popover
 }
 
-/// The note editor: a multi-line entry in a popover on `parent`. Enter saves, Shift+Enter adds a
-/// line, Escape (or a press outside) cancels. Save is off while the note is empty.
+/// Builds the note editor popover on `parent`.
 pub fn note_editor(
     parent: &impl IsA<gtk4::Widget>,
     rect: Option<gtk4::gdk::Rectangle>,

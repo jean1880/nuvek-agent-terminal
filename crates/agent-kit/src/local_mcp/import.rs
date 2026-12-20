@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 pub type ImportError = &'static str;
 
-/// All fields are names or fixed explanations; never source values or parser diagnostics.
+/// A problem found while importing, described by names only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportIssue {
     pub server_id: Option<String>,
@@ -21,8 +21,7 @@ pub struct ImportPreview {
     pub issues: Vec<ImportIssue>,
 }
 
-/// A row contains a private launch candidate, but its public surface and Debug are names only.
-/// Sensitive environment literals have already been discarded, not merely masked.
+/// A previewed server row whose public surface holds names only.
 #[derive(Clone)]
 pub struct ServerPreview {
     pub id: String,
@@ -62,7 +61,7 @@ impl std::fmt::Debug for ImportPreview {
 }
 
 impl ImportPreview {
-    /// Ready means reviewed and convertible without additional credential mapping, not connected.
+    /// Returns the ids of the rows that are ready.
     pub fn ready_ids(&self) -> Vec<&str> {
         self.servers
             .iter()
@@ -115,9 +114,7 @@ impl ServerPreview {
         self.reviewed && self.required_env_refs.is_empty()
     }
 
-    /// Consume only a row the user selected. Each map key is this server's environment name;
-    /// its value is a variable NAME in the Local profile's effective environment, not a secret.
-    /// Existing references may be remapped too. Unreviewed rows always remain disabled.
+    /// Turns a selected row into a server configuration.
     pub fn into_config(
         mut self,
         mappings: &BTreeMap<String, String>,
@@ -150,7 +147,7 @@ impl ServerPreview {
     }
 }
 
-/// The caller supplies its environment paths; this function reads no process environment.
+/// Returns the default path of the Codex configuration.
 pub fn default_codex_path(
     codex_home: Option<&Path>,
     home: Option<&Path>,
@@ -164,9 +161,7 @@ pub fn default_codex_path(
     }
 }
 
-/// Blocking I/O: call off the UI thread. The selected path may be a projection symlink, but
-/// regular-file and length checks apply to the opened descriptor. Nonblocking open rejects
-/// FIFOs/devices without waiting, and a capped descriptor read catches subsequent file growth.
+/// Reads and parses a Codex configuration file.
 pub fn read_codex(path: &Path) -> Result<ImportPreview, ImportError> {
     let file = OpenOptions::new()
         .read(true)
@@ -193,9 +188,7 @@ fn read_selected(file: File) -> Result<String, ImportError> {
     String::from_utf8(bytes).map_err(|_| "The selected Codex configuration is not UTF-8.")
 }
 
-/// Pure parser. It never follows includes, expands variables, sources shells or reads secrets.
-/// Only the top-level mcp_servers table is considered; profiles and other harness sections
-/// are not merged. Malformed TOML errors deliberately discard the parser's source excerpts.
+/// Parses the MCP servers of a Codex configuration text.
 pub fn parse_codex(text: &str) -> Result<ImportPreview, ImportError> {
     if text.len() > MAX_IMPORT_BYTES {
         return Err("The selected Codex configuration exceeds 1 MiB.");
@@ -684,9 +677,7 @@ fn boolean(fields: &toml::Table, key: &str, default: bool) -> Result<bool, ()> {
         .map_or(Ok(default), |v| v.as_bool().ok_or(()))
 }
 
-/// A Codex timeout in whole seconds, rounded up. As Codex reads them: `<key>_sec` is an integer
-/// or a float of seconds, and `<key>_ms` (startup only) an integer of milliseconds that counts
-/// only when `<key>_sec` is absent.
+/// Reads a Codex timeout as whole seconds, rounded up.
 fn seconds(
     fields: &toml::Table,
     key: &str,
@@ -814,8 +805,7 @@ fn interpreter_code(command: &str, args: &[String]) -> bool {
     })
 }
 
-/// `npx -c`/`--call` (and the same flag on its bun and pnpm equivalents) hands the rest of the
-/// line to a shell: indirection, not a direct executable.
+/// Returns whether a package runner hands the command line to a shell.
 fn package_runner_shell(command: &str, args: &[String]) -> bool {
     matches!(command, "npx" | "bunx" | "pnpx")
         && args.iter().any(|arg| {

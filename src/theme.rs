@@ -9,7 +9,7 @@ use vte4::Terminal;
 #[cfg(not(feature = "terminal"))]
 use crate::terminal_stub::Terminal;
 
-/// Converts 8-bit sRGB components to a fully opaque [`RGBA`].
+/// Converts 8-bit sRGB components to an opaque colour.
 fn rgb(r: u8, g: u8, b: u8) -> RGBA {
     RGBA::new(
         f32::from(r) / 255.0,
@@ -19,7 +19,7 @@ fn rgb(r: u8, g: u8, b: u8) -> RGBA {
     )
 }
 
-/// Converts a `0xRRGGBB` hex color to a fully opaque [`RGBA`].
+/// Converts a hex colour to an opaque colour.
 fn hex(color: u32) -> RGBA {
     rgb(
         ((color >> 16) & 0xff) as u8,
@@ -28,8 +28,7 @@ fn hex(color: u32) -> RGBA {
     )
 }
 
-/// Colours for the diff panel: the terminal's own background and text, and a
-/// foreground for each kind of diff line.
+/// The colours of the diff panel.
 #[derive(Clone)]
 pub struct DiffColours {
     pub background: RGBA,
@@ -41,8 +40,7 @@ pub struct DiffColours {
     pub file: RGBA,
 }
 
-/// What the app's window takes from a terminal theme (`crate::palette` derives the rest): its
-/// background and text, its accent (the ANSI magenta), and its red, green, yellow and blue.
+/// What the app's window takes from a terminal theme.
 pub struct ChromeBase {
     pub background: RGBA,
     pub foreground: RGBA,
@@ -53,8 +51,7 @@ pub struct ChromeBase {
     pub blue: RGBA,
 }
 
-/// A resolved terminal color scheme: foreground/background, cursor, selection,
-/// and the 16-color ANSI palette.
+/// A resolved terminal colour scheme.
 pub struct Theme {
     foreground: RGBA,
     background: RGBA,
@@ -74,8 +71,7 @@ impl Theme {
         }
     }
 
-    /// The system theme sets no terminal colours of its own: the text and background are the
-    /// desktop's (as `crate::palette` resolved them), everything else is VTE's default.
+    /// Applies the system theme to a terminal.
     fn apply_system(terminal: &Terminal) {
         let chrome = crate::palette::current();
         terminal.set_colors(Some(&chrome.fg.to_rgba()), Some(&chrome.bg.to_rgba()), &[]);
@@ -85,7 +81,7 @@ impl Theme {
         terminal.set_color_highlight_foreground(None);
     }
 
-    /// The bundled palette for `choice`; `None` for the system theme, which has none.
+    /// Returns the bundled palette for `choice`, if any.
     fn for_choice(choice: ThemeChoice) -> Option<Self> {
         Some(match choice {
             ThemeChoice::System => return None,
@@ -211,8 +207,7 @@ impl Theme {
         })
     }
 
-    /// Builds a theme from hex colors. `bold` and the selection foreground both
-    /// use `fg`, which suits the standard schemes below.
+    /// Builds a theme from hex colours.
     fn scheme(bg: u32, fg: u32, cursor: u32, selection: u32, palette: [u32; 16]) -> Self {
         Self {
             foreground: hex(fg),
@@ -225,7 +220,7 @@ impl Theme {
         }
     }
 
-    /// The app's own hand-tuned palette, matching its window chrome (the default).
+    /// The app's own hand-tuned palette.
     fn agent_terminal() -> Self {
         let foreground = rgb(200, 200, 255);
         let bold = rgb(180, 155, 255);
@@ -260,8 +255,7 @@ impl Theme {
         }
     }
 
-    /// What the window's colours derive from (see [`ChromeBase`]); `None` for the system theme,
-    /// whose window colours are the desktop's.
+    /// Returns what the window's colours derive from for a theme choice.
     pub fn chrome_base(choice: ThemeChoice) -> Option<ChromeBase> {
         let t = Self::for_choice(choice)?;
         Some(ChromeBase {
@@ -275,8 +269,7 @@ impl Theme {
         })
     }
 
-    /// Colours for the diff panel, taken from the theme's own palette so it
-    /// matches the terminal beside it. The system theme's come from the desktop's colours.
+    /// Returns the diff panel's colours for a theme choice.
     pub fn diff_colours(choice: ThemeChoice) -> DiffColours {
         let choice = crate::palette::concrete(choice);
         let Some(theme) = Self::for_choice(choice) else {

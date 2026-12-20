@@ -17,9 +17,7 @@ pub(super) const SHARED_FOLDER: &str = "Both threads work in the same folder, so
      changes cannot be told apart: this is everything that changed there since the fork, by \
      either thread or by anyone else.";
 
-/// Takes a fork's baseline of `dir` (the source's folder) off the main thread: `None` when it
-/// is not in a repository, git is busy or the snapshot fails (said in the log), and the fork
-/// then compares by transcript only.
+/// Takes a fork's baseline of a folder off the main thread.
 pub(super) async fn fork_baseline(dir: String) -> Option<ForkBaseline> {
     if agent_core::remote::is_remote_cwd(&dir) {
         return None;
@@ -50,8 +48,7 @@ pub(super) async fn fork_baseline(dir: String) -> Option<ForkBaseline> {
     }
 }
 
-/// Points fork `thread`'s baseline ref at `commit` in the repository of `dir`, off the main
-/// thread, now that the thread is stored.
+/// Points a fork's baseline ref at a commit off the main thread.
 pub(super) fn keep_fork_baseline(dir: PathBuf, thread: String, commit: String) {
     glib::MainContext::default().spawn_local(async move {
         let kept = off_main("the fork baseline", move || {
@@ -64,10 +61,7 @@ pub(super) fn keep_fork_baseline(dir: PathBuf, thread: String, commit: String) {
     });
 }
 
-/// The folder whose repository holds fork `thread`'s baseline ref, and that baseline's commit,
-/// read before it is deleted. A fork in its own worktree names its main checkout, which stays
-/// when the worktree is removed (refs are the whole repository's); any other, its own folder.
-/// Read from the store only: nothing here asks the filesystem.
+/// Reads the folder and commit of a fork's baseline from the store.
 pub(super) fn stored_baseline(store: &Store, thread: &str) -> Option<(String, String)> {
     let commit = store.fork_link(thread).ok().flatten()?.base_commit?;
     let worktree = store.thread_attributes(thread).ok()?.worktree;
@@ -78,8 +72,7 @@ pub(super) fn stored_baseline(store: &Store, thread: &str) -> Option<(String, St
     Some((dir, commit))
 }
 
-/// Deletes deleted fork `thread`'s baseline ref in the repository of `dir`, off the main
-/// thread, while it still points at `commit`.
+/// Deletes a deleted fork's baseline ref off the main thread.
 pub(super) fn drop_fork_baseline(dir: String, thread: String, commit: String) {
     if agent_core::remote::is_remote_cwd(&dir) {
         return;
@@ -95,9 +88,7 @@ pub(super) fn drop_fork_baseline(dir: String, thread: String, commit: String) {
     });
 }
 
-/// Each side's changes since its baseline (blocking), leaving out each side's paths
-/// `not_compared`, and whether the two are in one folder. Two sides in one folder with one
-/// baseline are read once.
+/// Reads each side's changes since its baseline.
 fn read_changes(
     dirs: [Option<String>; 2],
     bases: [Option<String>; 2],
@@ -127,8 +118,7 @@ fn read_changes(
     (vec![first, second], shared)
 }
 
-/// What the Changes tab says of the files left out of the comparison: those a fork in its own
-/// worktree took from HEAD, `count` of them (the most either side leaves out).
+/// Describes the files left out of the comparison.
 pub(super) fn not_compared_note(count: usize) -> Option<String> {
     match count {
         0 => None,
@@ -144,9 +134,7 @@ pub(super) fn not_compared_note(count: usize) -> Option<String> {
     }
 }
 
-/// The Changes tab for sides headed `headings`, read as `sides`; `shared` when they are in one
-/// folder, which the note says: one column then stands for both when they share a baseline too.
-/// `not_compared` files left out are said in the note as well.
+/// Builds the content of the Changes tab.
 fn changes_content(
     headings: &[String],
     sides: Vec<ForkChanges>,
@@ -227,8 +215,7 @@ pub(super) fn column_view(column: CompareColumn) -> ColumnView {
     }
 }
 
-/// Each column's footer: what was kept and archived once the pair is settled (`kept`); Keep This
-/// One on both while both threads are there and in the list; else only which is archived.
+/// Returns each column's footer state.
 fn keep_states(columns: &[CompareColumn], kept: Option<&str>) -> Vec<KeepState> {
     let archived = |c: &CompareColumn| c.summary.as_ref().is_some_and(|s| s.archived);
     let offered = columns.len() == 2
@@ -249,8 +236,7 @@ fn keep_states(columns: &[CompareColumn], kept: Option<&str>) -> Vec<KeepState> 
         .collect()
 }
 
-/// The window's content for a fork pair read as `columns` (source first, then the fork; or two
-/// siblings), compared as `relation` says, `kept` naming the thread kept if the pair is settled.
+/// Builds the window's content for a fork pair.
 fn fork_content(
     relation: Relation,
     columns: Vec<CompareColumn>,
@@ -289,7 +275,7 @@ fn fork_content(
 }
 
 impl AgentTerminalWindow {
-    /// A transcript-only comparison, including older threads with no recorded fork link.
+    /// Opens a transcript-only comparison of a thread with another.
     pub(super) fn compare_with_thread(&self, thread: &str) {
         let obj = self.obj().downgrade();
         let thread = thread.to_owned();
@@ -364,9 +350,7 @@ impl AgentTerminalWindow {
         window.window().present();
     }
 
-    /// Compare with Fork… and `/compare` on `thread`: opens the comparison at once when there is
-    /// one thread to compare it with, asks which when there are several, and says so when there
-    /// is none.
+    /// Opens the comparison of a thread with a fork, asking which when there are several.
     pub(super) fn compare_with_fork(&self, thread: &str) {
         let obj = self.obj().downgrade();
         let thread = thread.to_owned();
@@ -406,8 +390,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Asks which of `pairings` (each with its thread's title) to compare `thread`, titled
-    /// `title`, with.
+    /// Asks which pairing to compare a thread with.
     fn pick_fork(&self, thread: &str, title: &str, pairings: Vec<(Pairing, String)>) {
         let dialog = confirm_dialog(
             "Compare with Fork",
@@ -446,8 +429,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Opens a compare window on `thread` and `pairing`'s other thread, and reads them. The
-    /// window keeps itself alive while it is open, so Refresh works with no one holding it.
+    /// Opens a compare window on a thread and its pairing and reads them.
     pub(super) fn open_fork_compare(&self, thread: &str, pairing: Pairing) {
         let window = CompareWindow::new(self.obj().upcast_ref(), "Compare Forks");
         let thread = thread.to_owned();
@@ -475,9 +457,7 @@ impl AgentTerminalWindow {
         window.window().present();
     }
 
-    /// Fork in Isolated Worktree and `/fork worktree` on `thread` (on `driver`, in `dir`): plans
-    /// the fork's worktree off the main thread (which says why there can be none: no git, no
-    /// repository, no free branch name), asks, then forks into it.
+    /// Plans a fork's worktree, asks, then forks into it.
     pub(super) fn fork_in_worktree(&self, thread: &str, driver: Driver, dir: String) {
         if !agent_kit::git::git_installed() {
             self.show_toast("Git is not installed on this system");
@@ -533,10 +513,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Keep This One in `over` (a compare window): asks first, over that window, naming what
-    /// changes (Cancel is the default), then keeps `kept` over `other`. `reread` reads the pair
-    /// into the window again, whatever the answer (its buttons were disabled at the click): it
-    /// runs when dropped, so no path that ends the Keep early can leave them disabled.
+    /// Asks before keeping one thread over the other.
     fn confirm_keep(&self, over: &CompareWindow, kept: String, other: String, reread: Reread) {
         let kept_title = self.thread_title_of(&kept);
         let other_title = self.thread_title_of(&other);
@@ -569,10 +546,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Keeps `kept` over `other`, in the window that has `other` open: archiving it ends a
-    /// running turn and drops an unsent message as closing does, so that is asked first. A
-    /// question declined (or never shown, one already being open) drops `reread`, which reads
-    /// the window again.
+    /// Keeps one thread over the other after any needed stop question.
     pub(super) fn keep_fork(&self, kept: String, other: String, reread: Reread) {
         if let Some(owner) = super::threads::thread_owner(&other).filter(|w| w != &*self.obj()) {
             owner.imp().keep_fork(kept, other, reread);
@@ -586,11 +560,7 @@ impl AgentTerminalWindow {
         self.keep_now(kept, other, reread);
     }
 
-    /// [`Self::keep_fork`] once nothing more is asked: archives `other`, records the choice and
-    /// posts the notice in one store write ([`Store::keep_fork`], which checks everything again
-    /// and may refuse), and only once that has landed closes `other`'s page, says so with Undo,
-    /// and offers to remove its worktree. A kept thread with a live session writes the notice
-    /// itself, right after the transaction (so its open view shows it), not inside it.
+    /// Archives the other thread and records the choice.
     fn keep_now(&self, kept: String, other: String, reread: Reread) {
         let owner = super::threads::thread_owner(&kept);
         let session = owner
@@ -658,9 +628,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Keep's Undo: takes back the offer to remove the archived thread's worktree (shown or
-    /// still being checked), then brings the thread back and clears the record
-    /// ([`Store::undo_keep_fork`]).
+    /// Undoes a Keep.
     pub(super) fn undo_keep(&self, keep: &KeepDone) {
         keep.undone.set(true);
         if let Some(offer) = keep.removal.borrow_mut().take() {
@@ -686,12 +654,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// After a Keep: offers to remove the archived thread's worktree `info` only when no open
-    /// tab is in it, no other thread works in it ([`Store::worktree_occupant`], asked here in a
-    /// `store_job`, never inside the Keep's own write), and git says it is registered and clean
-    /// ([`crate::worktree::removal_blocker`]); otherwise says why it is kept. Never once `keep`
-    /// is undone, and Undo dismisses an offer already shown. Its Remove checks everything again
-    /// ([`Self::remove_kept_worktree`]).
+    /// Offers to remove the archived thread's worktree when it is safe.
     fn offer_kept_worktree_removal(
         &self,
         keep: &std::rc::Rc<KeepDone>,
@@ -742,11 +705,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The Remove of [`Self::offer_kept_worktree_removal`], at the click, all in one step off the
-    /// main thread, so nothing can change between the checks and the removal: no open tab may be
-    /// in the worktree (folders resolved), `other` must still be archived, no other thread
-    /// (archived ones and delegated sub-agents included) may work in it, git must find it
-    /// registered and clean, and only then is it removed, never forced, its branch kept.
+    /// Removes the kept worktree after checking everything again.
     pub(super) fn remove_kept_worktree(&self, info: crate::worktree::WorktreeInfo, other: String) {
         let branch = info.branch.clone();
         let kept = move |why: &str| format!("Its worktree ⎇ {branch} is kept: {why}");
@@ -794,9 +753,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// What reads a compare window again after a Keep This One, whatever comes of it: run by
-/// [`Reread::now`], or when dropped (a stop question declined, one already open, the window
-/// gone), so the window never keeps its Keep buttons disabled.
+/// What reads a compare window again after a Keep This One.
 pub(super) struct Reread(Option<std::boxed::Box<dyn FnOnce()>>);
 
 impl Reread {
@@ -819,8 +776,7 @@ impl Drop for Reread {
     }
 }
 
-/// A Keep This One that landed, for its Undo and the offer to remove the archived thread's
-/// worktree: Undo takes the offer back, and none is shown once it is undone.
+/// A Keep This One that landed.
 pub(super) struct KeepDone {
     kept: String,
     other: String,
@@ -838,9 +794,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Reads `thread` and `pairing`'s other thread off the main thread and shows them in `window`:
-/// the transcripts from the store, then each side's file changes from git. Only the newest read
-/// of each draws; holds `window` weakly across awaits so closing it stops the work.
+/// Reads a fork pair off the main thread and shows it in a window.
 fn load_fork_compare(window: &CompareWindow, thread: String, pairing: Pairing) {
     let generation = window.begin();
     let changes = window.begin_changes();
@@ -901,7 +855,7 @@ fn load_fork_compare(window: &CompareWindow, thread: String, pairing: Pairing) {
     });
 }
 
-/// No baseline and no Keep action: unrelated conversations only share a display.
+/// Reads two threads and shows them side by side in a window.
 fn load_thread_compare(window: &CompareWindow, sides: [agent_core::compare::Side; 2]) {
     let generation = window.begin();
     let weak = window.downgrade();
@@ -931,7 +885,7 @@ pub(super) mod tests {
         static GENERIC_OFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// A worktree tab's close offered to remove its worktree (the generic offer).
+    /// Notes that a worktree tab's close offered to remove its worktree.
     pub(in crate::window) fn note_generic_offer() {
         GENERIC_OFFERS.with(|n| n.set(n.get() + 1));
     }
@@ -941,8 +895,7 @@ pub(super) mod tests {
         LAST_GENERIC_REMOVAL.with(|last| *last.borrow_mut() = Some(removed.clone()));
     }
 
-    /// Presents `host` if needed, waits until `dialog`'s sheet has opened on libadwaita 1.5,
-    /// closes it, and waits until it leaves `visible-dialog` so later tests never see it.
+    /// Closes a dialog and waits until it leaves `visible-dialog`.
     fn dismiss_dialog(ctx: &glib::MainContext, host: &gtk4::Window, dialog: &adw::Dialog) {
         host.present();
         assert!(crate::testutil::pump_until(ctx, 5, || host.is_mapped()));
@@ -1067,8 +1020,7 @@ pub(super) mod tests {
         assert_eq!(content.columns.len(), 2);
     }
 
-    /// Files a fork in its own worktree took from the commit are left out of the comparison,
-    /// and the tab says how many.
+    /// Checks that files kept from the commit are said to be not compared.
     #[test]
     fn files_kept_from_the_commit_are_said_not_compared() {
         let headings = ["A".to_owned(), "B".to_owned()];
@@ -1169,8 +1121,7 @@ pub(super) mod tests {
         assert_eq!(siblings.subtitle, "“A” and “B”, two forks of one thread");
     }
 
-    /// Keep This One is offered on both columns while both threads are there and in the list;
-    /// a settled pair says which was kept instead, and is not offered again.
+    /// Checks that Keep is offered until the pair is settled.
     #[test]
     fn keep_is_offered_until_the_pair_is_settled() {
         let column = |id: &str, archived: bool| CompareColumn {
@@ -1214,9 +1165,7 @@ pub(super) mod tests {
         );
     }
 
-    /// Fork thread records the link through the real fork path, and Compare opens a window on
-    /// the pair showing each side's own turns since the fork. Run from the window test, on its
-    /// store (no writer: every store job runs in place).
+    /// Checks that a fork is linked and compared side by side.
     pub(in crate::window) fn a_fork_is_linked_and_compared_side_by_side(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -1479,7 +1428,7 @@ pub(super) mod tests {
         imp.reload_summaries();
     }
 
-    /// Git in `dir` with no user or system configuration but an identity.
+    /// Runs git in `dir` and returns its output.
     fn git(dir: &Path, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -1501,10 +1450,7 @@ pub(super) mod tests {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
-    /// A fork made in a repository takes a baseline of its source's folder without touching the
-    /// user's index, HEAD or stash, keeps it under its own ref, compares the folder's changes
-    /// since then (one folder: one diff, saying it cannot tell the threads apart), and its ref
-    /// goes when the fork is deleted. Run from the window test (no store writer).
+    /// Checks that a fork's files are compared against its baseline.
     pub(in crate::window) fn a_forks_files_are_compared_against_its_baseline(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -1653,15 +1599,7 @@ pub(super) mod tests {
         imp.reload_summaries();
     }
 
-    /// Fork in Isolated Worktree, once confirmed, forks through the real path into a new
-    /// worktree on the source's commit with the source's work laid in uncommitted (the user's
-    /// index and HEAD untouched), stored as a worktree thread with a baseline. Keep This One,
-    /// through the compare window's button and confirmation, archives the fork, never deleting
-    /// it or its worktree, records the choice and posts the notice in the source; no removal is
-    /// offered for the dirty worktree; Undo brings the fork back. Once clean, a Keep offers the
-    /// removal and its Undo takes it back, a Remove after the Undo removes nothing, a thread in
-    /// the worktree (archived too) keeps it, and one beside it does not. Run from the window test
-    /// (no store writer).
+    /// Checks that a fork in a worktree is kept and its pair archived.
     pub(in crate::window) fn a_fork_in_a_worktree_is_kept_and_its_pair_archived(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -2052,9 +1990,7 @@ pub(super) mod tests {
         imp.reload_summaries();
     }
 
-    /// A fork's worktree made for a thread that never opens is named in the failure shown, on
-    /// the paths that end before the store is written too (here: its folder refused). Run from
-    /// the window test.
+    /// Checks that a worktree left behind is named when no thread opens.
     pub(in crate::window) fn a_worktree_left_behind_is_named_when_no_thread_opens(
         window: &crate::window::AgentTerminalWindow,
     ) {

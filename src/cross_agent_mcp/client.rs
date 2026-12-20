@@ -10,8 +10,7 @@ pub(super) use agent_kit::delegation_client::test_support;
 
 use super::unavailable;
 
-/// The client's configuration from this process's environment. Refused (degraded) when it was
-/// not launched by the app as a provider's bridge.
+/// Reads the client's configuration from the process environment.
 pub(super) fn from_environment() -> Result<Config, ToolError> {
     let read = |key: &str| {
         std::env::var(key)

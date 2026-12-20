@@ -96,10 +96,7 @@ pub(crate) struct Group {
     pub(crate) rows: Vec<Row>,
 }
 
-/// Groups by folder (by name, ignoring case), each thread followed by its workers depth first.
-/// Nothing is ordered by state, so a row does not move as its agent works. A thread is listed
-/// while it is live or has a listed worker; a worker whose starter is gone hangs from its thread,
-/// and one whose thread is not listed in `roots` is left out.
+/// Groups threads by folder, each followed by its workers.
 pub(crate) fn group(roots: Vec<Root>, workers: Vec<Worker>) -> Vec<Group> {
     let mut by_thread: HashMap<String, Vec<Worker>> = HashMap::new();
     for worker in workers {

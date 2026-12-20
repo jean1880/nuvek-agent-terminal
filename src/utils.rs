@@ -12,7 +12,7 @@ thread_local! {
     static COMMAND_CACHE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
-/// Whether `command` was previously found. `None` means "never looked".
+/// Returns whether `command` was previously found.
 pub fn cached_command_available(command: &str) -> Option<bool> {
     COMMAND_CACHE.with(|cache| cache.borrow().get(command).copied())
 }
@@ -24,8 +24,7 @@ pub fn cache_command_available(command: &str, available: bool) {
     });
 }
 
-/// This running binary, as the program of an agent the app runs itself (the Local agent's
-/// `--local-agent` runner). `None` when the system cannot say, which refuses the start.
+/// Returns the path of this running binary.
 pub fn own_program() -> Option<String> {
     std::env::current_exe()
         .ok()
@@ -40,23 +39,14 @@ pub fn clear_command_cache() {
 
 pub const SHELL_PROBE_TIMEOUT_SECS: u64 = 15;
 
-/// The real command probe: `which`, then common install directories, then
-/// `$SHELL -ic`.
-///
-/// Every filesystem and subprocess touch lives here so that [`resolve_profile`]
-/// — the part with the actual decision logic — can be tested without spawning
-/// anything or depending on what happens to be installed on the test machine.
+/// The real command probe.
 pub struct SystemProbe {
     path: Option<String>,
     home: Option<String>,
     shell: Option<String>,
 }
 
-/// The file path in the answer of `command -v NAME` run in an interactive shell, or `None`.
-///
-/// An rc may print a banner first, so the answer is the last line. It counts only when it is an
-/// absolute path: for an alias the shell answers `alias claude='…'` and for a function (or a
-/// builtin) just the bare name, and neither is something the app can exec.
+/// Reads the file path out of a `command -v` answer.
 fn shell_answer_path(stdout: &str) -> Option<String> {
     let last = stdout.lines().last()?.trim();
     std::path::Path::new(last)
@@ -97,14 +87,7 @@ impl SystemProbe {
         ]
     }
 
-    /// Does the user's interactive shell know `command`?
-    ///
-    /// The expensive check, and the last resort: it sources the user's rc file,
-    /// which is how nvm- and asdf-managed commands are found at all.
-    ///
-    /// Bounded by [`SHELL_PROBE_TIMEOUT_SECS`]: an rc that blocks — on the
-    /// network, a keychain prompt — would otherwise leave the window on its
-    /// "Starting up…" page forever.
+    /// Returns the path the user's interactive shell finds for `command`.
     fn known_to_interactive_shell(&self, command: &str) -> Option<String> {
         let shell = self.shell.as_deref().unwrap_or("/bin/sh");
         let mut cmd = std::process::Command::new(shell);
@@ -134,9 +117,7 @@ impl SystemProbe {
         self.locate(command).is_some()
     }
 
-    /// Where `command` runs from, by the same checks as [`Self::command_available`]. A
-    /// command found only by the interactive shell (an nvm install) is not on the app's own
-    /// PATH, so a process the app spawns directly needs this path rather than the name.
+    /// Returns where a command runs from.
     pub fn locate(&self, command: &str) -> Option<String> {
         debug!("Resolving command {command}");
 
@@ -164,8 +145,7 @@ impl SystemProbe {
     }
 }
 
-/// Whether `path` is a regular file (symlinks followed) with an execute bit set. A directory or
-/// a plain file at a candidate location is not a launchable command.
+/// Returns whether `path` is an executable regular file.
 fn is_executable_file(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     !path.is_empty()
@@ -173,14 +153,6 @@ fn is_executable_file(path: &str) -> bool {
 }
 
 /// Picks the profile to launch.
-///
-/// `preferred` names an explicit choice; when it is absent, or names a profile
-/// whose command is not installed, the first installed profile wins — the
-/// behaviour the old `CliClient::Auto` had. Returns `None` when nothing at all
-/// is available, which is what drives the welcome screen.
-///
-/// `available` is passed in rather than called directly so this can be tested
-/// against a fake without touching the filesystem or spawning a shell.
 pub fn resolve_profile<'a, F>(
     profiles: &'a [Profile],
     preferred: Option<&str>,
@@ -209,23 +181,12 @@ where
     })
 }
 
-/// Reads the exported environment produced by sourcing `path`.
-///
-/// The old "startup script" setting fed its output into the TTY, which is why it
-/// had to be removed: anything written before `exec` disrupts the CLI's terminal
-/// handshake. Sourcing in a detached subshell and harvesting only the resulting
-/// environment gets the useful half of that idea without the harmful half.
-///
-/// Failures are logged and returned, so a caller that must bind an exact profile can refuse a
-/// failed source instead of silently using the application's environment. Errors contain no
-/// values.
+/// Reads the environment exported by sourcing a file.
 pub fn load_env_file_checked(path: &str) -> Result<Vec<(String, String)>, String> {
     load_env_file_inner(path, &[])
 }
 
-/// Like [`load_env_file_checked`] for a profile with `clear_env` patterns. The session strips
-/// those variables from the inherited environment before applying the file, so an export equal
-/// to the inherited value is still needed there and is kept when its name matches a pattern.
+/// Reads the exported environment of a file for a profile with `clear_env` patterns.
 pub fn load_env_file_for_profile(
     path: &str,
     clear_env: &[String],
@@ -298,14 +259,7 @@ const SHELL_PATH_MARKER: &str = "agent-terminal-path=";
 
 static SHELL_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// The `PATH` the user's interactive shell builds, which is the one their agents and indicator
-/// commands expect. A desktop launch inherits the session's `PATH`, which lacks what the rc adds
-/// (`~/.local/bin`, nvm), so a tool an agent runs or an indicator's bare command was
-/// "not found" although the user's terminal finds it. `None` when the shell could not say;
-/// callers then keep the inherited `PATH`.
-///
-/// Blocking on the first call (it sources the rc, bounded by [`SHELL_PROBE_TIMEOUT_SECS`]): call
-/// it off the main thread, and use [`known_shell_path`] there.
+/// Returns the `PATH` the user's interactive shell builds.
 pub fn shell_path() -> Option<&'static str> {
     if let Some(path) = SHELL_PATH.get() {
         return Some(path);
@@ -332,8 +286,7 @@ pub fn shell_path() -> Option<&'static str> {
     Some(path)
 }
 
-/// [`shell_path`] if it has been read already; never blocks. The agent scan reads it before any
-/// agent is Ready, so every agent spawn sees it.
+/// Returns the shell's `PATH` if it has been read already.
 pub fn known_shell_path() -> Option<&'static str> {
     SHELL_PATH.get().map(String::as_str)
 }
@@ -348,11 +301,7 @@ fn parse_shell_path(stdout: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether `name` matches a `clear_env` pattern.
-///
-/// Exact match, or prefix match when the pattern ends in `*`. Nothing fancier:
-/// environment variable names are simple, and a real glob would invite patterns
-/// whose blast radius is hard to reason about in a config file.
+/// Returns whether a name matches a `clear_env` pattern.
 fn matches_clear_pattern(name: &str, pattern: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => name.starts_with(prefix),
@@ -360,11 +309,7 @@ fn matches_clear_pattern(name: &str, pattern: &str) -> bool {
     }
 }
 
-/// Removes the configured variables from a `KEY=VALUE` environment block.
-///
-/// Returns the names removed, so the caller can log what it did — silently
-/// dropping a variable someone deliberately exported would be its own kind of
-/// mystery.
+/// Removes the configured variables from an environment block.
 pub fn strip_env(env: &mut Vec<String>, patterns: &[String]) -> Vec<String> {
     if patterns.is_empty() {
         return Vec::new();
@@ -386,11 +331,6 @@ pub fn strip_env(env: &mut Vec<String>, patterns: &[String]) -> Vec<String> {
 }
 
 /// What an indicator found.
-///
-/// Three states, not two. The predecessor had only ok/warn, so a source it could
-/// not read fell into "ok" and the header reported a healthy system it had never
-/// actually checked. `Unknown` exists so that failure can never again be
-/// mistaken for health.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndicatorState {
     Ok { detail: String },
@@ -399,7 +339,7 @@ pub enum IndicatorState {
 }
 
 impl IndicatorState {
-    /// The detail text to show when the indicator is clicked.
+    /// Returns the detail text shown when the indicator is clicked.
     pub fn detail(&self) -> &str {
         match self {
             IndicatorState::Ok { detail } => detail,
@@ -409,8 +349,7 @@ impl IndicatorState {
     }
 }
 
-/// Reads an indicator's source. Blocking — callers must run it off the main
-/// thread, for the same reason CLI resolution does.
+/// Reads an indicator's source.
 pub fn read_indicator(source: &crate::config::IndicatorSource) -> IndicatorState {
     let search = shell_path()
         .map(str::to_owned)
@@ -419,7 +358,7 @@ pub fn read_indicator(source: &crate::config::IndicatorSource) -> IndicatorState
     read_indicator_with(source, &search)
 }
 
-/// [`read_indicator`], looking commands up in `search` (a `PATH` value).
+/// Reads an indicator, looking commands up in `search`.
 fn read_indicator_with(source: &crate::config::IndicatorSource, search: &str) -> IndicatorState {
     match source {
         crate::config::IndicatorSource::File { path } => {
@@ -450,10 +389,7 @@ fn read_indicator_with(source: &crate::config::IndicatorSource, search: &str) ->
     }
 }
 
-/// Runs a command, giving up after `timeout_secs`.
-///
-/// A configured command is arbitrary and may hang; without a bound it would tie
-/// up a worker thread for the life of the process.
+/// Runs a command and gives up after a timeout.
 fn run_with_timeout(
     command: &str,
     args: &[String],
@@ -491,8 +427,7 @@ fn run_with_timeout(
     }
 }
 
-/// Whether `command` names an executable file: as a path when it has a `/`, else in a directory
-/// of `search`.
+/// Returns whether `command` names an executable file.
 fn command_exists(command: &str, search: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &std::path::Path| {
@@ -504,8 +439,7 @@ fn command_exists(command: &str, search: &str) -> bool {
     std::env::split_paths(search).any(|dir| executable(&dir.join(command)))
 }
 
-/// What an indicator whose command is missing shows when clicked: how to set it up, not an
-/// `os error 2`.
+/// Builds the setup guide an indicator with a missing command shows.
 fn missing_command_guide(command: &str, config_path: &str) -> String {
     format!(
         "{command} is not installed, or it is not on your shell's PATH.\n\n\
@@ -517,10 +451,7 @@ fn missing_command_guide(command: &str, config_path: &str) -> String {
     )
 }
 
-/// Resolves the working directory to use, handling ~ expansion and fallback to home.
-///
-/// A path that exists but is not a directory falls back too: the spawn would
-/// otherwise fail on it.
+/// Resolves the working directory to use.
 pub fn resolve_working_directory(starting_dir: &str, home_dir: &str) -> String {
     let work_dir = expand_tilde_with(starting_dir, home_dir);
     if work_dir.is_empty() {
@@ -534,8 +465,7 @@ pub fn resolve_working_directory(starting_dir: &str, home_dir: &str) -> String {
     }
 }
 
-/// The folders a new chat thread could start in, from the most to the least specific (see
-/// [`resolve_new_thread_dir`]). Each is as configured or picked (`~` not yet expanded).
+/// The folders a new chat thread could start in.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NewThreadDirs<'a> {
     pub explicit: Option<&'a str>,
@@ -545,7 +475,7 @@ pub struct NewThreadDirs<'a> {
     pub starting: &'a str,
 }
 
-/// Which of [`NewThreadDirs`] a new thread starts in.
+/// Which folder a new thread starts in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewThreadDirSource {
     Explicit,
@@ -556,7 +486,7 @@ pub enum NewThreadDirSource {
     Home,
 }
 
-/// Where a new thread starts, from [`resolve_new_thread_dir`].
+/// Where a new thread starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewThreadDir {
     pub dir: String,
@@ -564,11 +494,7 @@ pub struct NewThreadDir {
     pub missing_start: Option<String>,
 }
 
-/// The one rule for a new chat thread's folder: the explicit folder, else the folder of a
-/// profile explicitly chosen, else the page in view's, else the agent's own profile's, else the
-/// starting directory, else home. A folder that is gone is passed over (a removed worktree, most
-/// often), except an explicit one: that is refused (`Err` with the expanded path) rather than
-/// silently replaced. Blocking (`is_dir` stats the disk): run it off the main thread.
+/// Resolves the folder a new chat thread starts in.
 pub fn resolve_new_thread_dir(
     dirs: &NewThreadDirs<'_>,
     home: &str,
@@ -616,22 +542,12 @@ pub fn resolve_new_thread_dir(
     }
 }
 
-/// Quotes an argument for safe inclusion in the single shell command string.
-///
-/// The command is handed to `$SHELL -ic`, so a profile carrying an argument with
-/// a space, a quote, or a `$` would otherwise be re-split or expanded by that
-/// shell. Single quotes suppress all expansion; an embedded single quote is
-/// closed, escaped and reopened.
+/// Quotes an argument for a single shell command string.
 pub fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-/// The argv that resumes `session_id` with `profile`, or `None` when the
-/// profile declares no way to resume.
-///
-/// The ID is substituted into the profile's `resume_args` rather than simply
-/// appended, because CLIs disagree on the shape (`--resume <id>`,
-/// `resume <id>`, `--session=<id>`).
+/// Builds the argv that resumes a session with a profile.
 pub fn resume_argv(profile: &Profile, session_id: &str) -> Option<Vec<String>> {
     if !profile.can_resume() {
         return None;
@@ -681,11 +597,7 @@ pub enum Launch<'a> {
     },
 }
 
-/// Substitutes `value` for `placeholder` in each template argument.
-///
-/// Whole-argument values only ever land inside one argv entry, and every entry
-/// is shell-quoted afterwards, so a value cannot become a second argument or a
-/// shell construct.
+/// Substitutes a value for a placeholder in each template argument.
 fn fill(template: &[String], placeholder: &str, value: &str) -> Vec<String> {
     template
         .iter()
@@ -725,24 +637,17 @@ fn launch_argv(profile: &Profile, launch: Launch<'_>) -> Vec<String> {
 }
 
 /// Determines the startup command for a profile.
-///
-/// A profile that cannot do what `launch` asks — resume, or take a prompt —
-/// starts a plain session with a warning. Callers are expected to pick a
-/// capable profile first; this is only the safety net.
 #[cfg(test)]
 pub fn get_startup_command(profile: Option<&Profile>, launch: Launch<'_>) -> Vec<String> {
     exec_command(startup_argv(profile, launch).as_deref())
 }
 
-/// The argv a terminal tab of `profile` runs for `launch`, before it is made a shell command
-/// ([`exec_command`]); `None` without a profile (the user's own shell). Kept apart so a tab can
-/// bind its key file into it first.
+/// Returns the argv a terminal tab of a profile runs.
 pub fn startup_argv(profile: Option<&Profile>, launch: Launch<'_>) -> Option<Vec<String>> {
     profile.map(|profile| launch_argv(profile, launch))
 }
 
-/// The `$SHELL` arguments that `exec` `argv` (from [`startup_argv`]), each element shell-quoted;
-/// with none, the user's own shell.
+/// Builds the `$SHELL` arguments that `exec` an argv.
 pub fn exec_command(argv: Option<&[String]>) -> Vec<String> {
     match argv {
         Some(argv) => {
@@ -753,8 +658,7 @@ pub fn exec_command(argv: Option<&[String]>) -> Vec<String> {
     }
 }
 
-/// The model server a terminal tab of `profile` must run on: its provider and agent, `None` for a
-/// profile with none (or with no chat agent, which a provider means nothing to).
+/// Returns the model server a terminal tab of a profile must run on.
 pub fn terminal_provider(
     profile: &Profile,
 ) -> Option<(
@@ -767,11 +671,7 @@ pub fn terminal_provider(
     ))
 }
 
-/// `profile` with its model provider's arguments after its own, for a terminal tab's command
-/// line. An `Err` refuses the tab: it never starts on the vendor's models.
-///
-/// With a key variable, Claude's key helper is left for the spawn to bind to the tab's key file
-/// (`agent_proc::write_key_file`): a command line still holding it never starts.
+/// Returns a profile with its model provider's arguments added.
 pub fn with_provider_args(profile: &Profile, model: Option<&str>) -> Result<Profile, String> {
     let mut profile = profile.clone();
     if crate::config::profile_driver(&profile).is_some_and(agent_core::adapter::Driver::is_built_in)
@@ -799,9 +699,7 @@ pub fn with_provider_args(profile: &Profile, model: Option<&str>) -> Result<Prof
     Ok(profile)
 }
 
-/// What a terminal tab takes from its profile's env file (`read`): its variables, or none when
-/// it cannot be read. A tab on a model server (`on_provider`) refuses to start instead: the file
-/// may hold the server's key or the settings the profile needs there.
+/// Reads what a terminal tab takes from its profile's env file.
 pub fn terminal_env_file(
     read: Result<Vec<(String, String)>, String>,
     on_provider: bool,
@@ -818,8 +716,7 @@ pub fn terminal_env_file(
 
 const PROVIDER_ENV_PREFIX: &str = "__AT_PROVIDER_";
 
-/// Whether `shell` (`$SHELL`, a path) runs `-c` text in POSIX syntax, where `unset` and
-/// `export` are builtins. fish, csh and the like do not.
+/// Returns whether a shell runs `-c` text in POSIX syntax.
 fn posix_shell(shell: &str) -> bool {
     let name = shell.rsplit('/').next().unwrap_or(shell);
     matches!(
@@ -828,21 +725,7 @@ fn posix_shell(shell: &str) -> bool {
     )
 }
 
-/// Applies a terminal tab's model provider to its environment block (`NAME=value` entries,
-/// later ones winning) and returns the shell text that finishes the job, to put before the
-/// startup command's `exec`. The key comes from the block and the vendor's own variables go;
-/// the provider's values, with Claude's own model names bound to `model` (the profile's default:
-/// the one the tab's CLI starts on), are added under private names ([`PROVIDER_ENV_PREFIX`]).
-///
-/// `$SHELL -ic` runs the user's rc after the block is in place, and an rc may export the
-/// vendor's variables again. So the returned text, run after the rc, unsets the vendor's
-/// variables, copies each private value into its real name and unsets the private names. It is
-/// builtins and variable names only, never a value (the key never reaches argv), and writes
-/// nothing to the terminal. Empty when the provider sets no variable (Codex takes its provider
-/// on the command line). An `Err` refuses the tab, also when `shell` is not a POSIX shell.
-///
-/// The key itself is not among them: it is returned beside the text, for the tab's key file,
-/// which Claude's key helper reads; neither the shell nor the CLI ever has it.
+/// Applies a terminal tab's model provider to its environment block.
 pub fn apply_provider_env(
     provider: &agent_core::provider::ModelProvider,
     driver: agent_core::adapter::Driver,
@@ -1071,8 +954,7 @@ mod tests {
         assert_eq!(terminal_env_file(failed(), false), Ok(Vec::new()));
     }
 
-    /// A terminal tab's shell runs the user's rc before the command, and an rc may export the
-    /// vendor's variables: the provider's are put back after it, right before the `exec`.
+    /// Checks that a terminal tab's rc cannot put the vendor's variables back.
     #[test]
     fn a_terminal_tabs_rc_cannot_put_the_vendors_variables_back() {
         use agent_core::adapter::Driver;
@@ -1152,8 +1034,7 @@ mod tests {
         assert_eq!(prelude, Ok((String::new(), None)));
     }
 
-    /// The new-thread folder table: the most specific folder that exists wins, and only an
-    /// explicit one is refused when it is gone.
+    /// Checks that a new thread's folder follows one order.
     #[test]
     fn a_new_threads_folder_follows_one_order() {
         use NewThreadDirSource as S;
@@ -1234,8 +1115,7 @@ mod tests {
         );
     }
 
-    /// [`super::read_indicator`] with the test process's own PATH: the real one would source
-    /// the developer's shell rc.
+    /// Reads an indicator with the test process's own PATH.
     fn read_indicator(source: &crate::config::IndicatorSource) -> IndicatorState {
         read_indicator_with(source, &std::env::var("PATH").unwrap_or_default())
     }
@@ -1400,9 +1280,7 @@ mod tests {
         assert_eq!(tildify("/srv/x", ""), "/srv/x");
     }
 
-    /// A stand-in for command lookup. The real probe spawns `which` and an
-    /// interactive shell, which made the old tests depend on what happened to be
-    /// installed on the machine running them.
+    /// Builds a stand-in for command lookup.
     fn only<'a>(installed: &'a [&'a str]) -> impl FnMut(&str) -> bool + 'a {
         move |command| installed.contains(&command)
     }
@@ -1495,8 +1373,7 @@ mod tests {
         assert_eq!(cmd[1], "exec \"$0\"");
     }
 
-    /// The shell execs itself, whatever `$SHELL` says: with it unset (a container, a service),
-    /// `exec $SHELL` was a bare `exec`, so the shell exited at once and a thread's drawer closed.
+    /// Checks that the startup command runs without `$SHELL` set.
     #[test]
     fn startup_command_without_a_profile_runs_without_shell_set() {
         use std::os::unix::process::CommandExt;

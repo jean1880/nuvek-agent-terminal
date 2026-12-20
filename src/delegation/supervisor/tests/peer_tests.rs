@@ -104,8 +104,7 @@ impl WorkerSubscriber for SpokeRecorder {
     }
 }
 
-/// Criterion 1 & 2: siblings and cousins under the same root can message each other; sending to
-/// self or to a worker under another root is refused `not_found`.
+/// Checks that siblings and cousins can message each other and self or another root is refused.
 #[test]
 fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
     in_context(async {
@@ -200,8 +199,7 @@ fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
     });
 }
 
-/// Criterion 3: a sibling send uses the sender's mode as its ceiling; a Plan worker cannot
-/// message a writing sibling, while Plan -> Plan and Ask -> Plan succeed.
+/// Checks that a peer send enforces the sender's mode ceiling.
 #[test]
 fn peer_send_enforces_sender_mode_ceiling() {
     in_context(async {
@@ -272,8 +270,7 @@ fn peer_send_enforces_sender_mode_ceiling() {
     });
 }
 
-/// A sibling message emits `WorkerSubscriber::spoke` and never prompts the recipient's parent
-/// (the root): the root sees it only by reading the recipient's page.
+/// Checks that a sibling message pulses the cards and never prompts the root.
 #[test]
 fn peer_send_notifies_spoke_and_never_prompts_the_root() {
     in_context(async {
@@ -326,8 +323,7 @@ fn peer_send_notifies_spoke_and_never_prompts_the_root() {
     });
 }
 
-/// Criterion 5 & 6 (late/missing/orphaned): if the recipient closes while a sibling message is
-/// queued, the operation fails and the message is cancelled.
+/// Checks that a queued peer send fails when its recipient closes.
 #[test]
 fn peer_send_fails_when_recipient_closes_while_queued() {
     in_context(async {
@@ -365,9 +361,7 @@ fn peer_send_fails_when_recipient_closes_while_queued() {
     });
 }
 
-/// Criterion 5 & 6 (late/missing/orphaned): if the sender is revoked/closed before delivery,
-/// its queued sibling message is cancelled and fails rather than being delivered when the
-/// recipient becomes idle, while a surviving sibling's queued message still delivers.
+/// Checks that a queued peer send fails when its sender is revoked.
 #[test]
 fn peer_send_fails_when_sender_revoked_before_delivery() {
     in_context(async {
@@ -436,8 +430,7 @@ fn peer_send_fails_when_sender_revoked_before_delivery() {
     });
 }
 
-/// Root -> grandchild is classified as `ParentToChild` (a root instruction): succeeds for
-/// `instruction`, refuses `report` and obeys the root's mode ceiling.
+/// Checks that the root can instruct a grandchild.
 #[test]
 fn root_can_instruct_grandchild() {
     in_context(async {
@@ -482,9 +475,7 @@ fn root_can_instruct_grandchild() {
     });
 }
 
-/// Declared capabilities cannot be laundered via a peer `instruction`: a sender that may not
-/// edit cannot instruct an edit-capable sibling, at acceptance or at dispatch, while `question`
-/// is judged by mode ceiling only and an `instruction` to a covered sibling succeeds.
+/// Checks that a peer instruction enforces declared capabilities.
 #[test]
 fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() {
     use agent_core::delegation::authority::Capability;
@@ -612,8 +603,7 @@ fn non_root_parent_sees_peer_message_to_its_child_on_read() {
     });
 }
 
-/// Sending to a closed recipient is refused `WorkerClosed`, and a message whose sender closes
-/// after it was confirmed stays delivered.
+/// Checks that a closed recipient is refused and a delivered message survives its sender closing.
 #[test]
 fn closed_recipient_is_refused_and_a_delivered_message_survives_sender_close() {
     in_context(async {

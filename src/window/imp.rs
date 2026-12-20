@@ -511,6 +511,7 @@ struct TabState {
     /// read yet, no repository or no checkpoint. Drives the Changes badge, the panel's session
     /// line, the sidebar marker and the panel opening on a first change.
     session_stat: Option<crate::git::SessionStat>,
+    session_uncounted: usize,
     /// The user's own last choice for this page's panel: `Some(false)` hid it (a first change
     /// does not open it again), `Some(true)` opened it (learning the folder is outside a
     /// repository does not hide it). `None`: no choice made here.
@@ -673,7 +674,20 @@ pub(super) fn sidebar_badge(
     }
 }
 
-fn changes_button_words(stat: Option<crate::git::SessionStat>) -> ChangesButtonWords {
+fn changes_button_words(
+    stat: Option<crate::git::SessionStat>,
+    uncounted: usize,
+) -> ChangesButtonWords {
+    let mut words = counted_button_words(stat);
+    if let Some(left) = super::diff_panel::uncounted_words(uncounted).filter(|_| stat.is_some()) {
+        words.name = format!("{}, {left}", words.name);
+        words.tooltip = format!("{}, {left}", words.tooltip);
+    }
+    words
+}
+
+/// The Changes button's words for a session total that leaves nothing out.
+fn counted_button_words(stat: Option<crate::git::SessionStat>) -> ChangesButtonWords {
     const SHORTCUT: &str = "(Ctrl+Shift+D)";
     match stat {
         Some(stat) if stat.files > 0 => {
@@ -4329,6 +4343,7 @@ impl AgentTerminalWindow {
             // Known outright: the Changes toggle stays hidden, and nothing asks git.
             in_repo: remote.as_ref().map(|_| false),
             session_stat: None,
+            session_uncounted: 0,
             panel_choice: None,
             session_gen: 0,
             remote: remote.clone(),
@@ -7747,14 +7762,19 @@ impl AgentTerminalWindow {
     /// the panel is hidden (shown, its own header says it), as the Threads toggle's badge is.
     fn sync_diff_badge(&self) {
         let Some((stat, shown)) = self.selected_page().and_then(|page| {
-            self.with_page_tab(&page, |t| (t.session_stat, t.diff_panel.is_shown()))
+            self.with_page_tab(&page, |t| {
+                (
+                    (t.session_stat, t.session_uncounted),
+                    t.diff_panel.is_shown(),
+                )
+            })
         }) else {
             if let Some(badge) = self.diff_badge.borrow().as_ref() {
                 badge.set_visible(false);
             }
             return;
         };
-        let words = changes_button_words(stat);
+        let words = changes_button_words(stat.0, stat.1);
         if let Some(badge) = self.diff_badge.borrow().as_ref() {
             match words.badge.as_deref().filter(|_| !shown) {
                 Some(text) => {
@@ -7773,7 +7793,7 @@ impl AgentTerminalWindow {
     /// Counts, off the main thread, what `page`'s session has changed, then shows it: the badge,
     /// the panel's session line, the sidebar marker, and the panel opening on a first change.
     pub(super) fn refresh_session_stat(&self, page: &adw::TabPage) {
-        let Some((dir, key, start, generation, others, pending)) = self
+        let Some((dir, key, start, generation, others, pending, uncounted)) = self
             .with_page_tab_mut(page, |t| {
                 t.remote.is_none().then(|| {
                     t.session_gen += 1;
@@ -7794,6 +7814,16 @@ impl AgentTerminalWindow {
                             .iter()
                             .any(|p| c.diffs.worktree_base_pending(p))
                     });
+                    let uncounted = t.chat.as_ref().map_or(0, |c| {
+                        c.diffs
+                            .known_worktrees()
+                            .iter()
+                            .filter(|p| {
+                                !c.diffs.worktree_base_pending(p)
+                                    && c.diffs.worktree_start(p).is_none()
+                            })
+                            .count()
+                    });
                     (
                         t.repo_dir(),
                         t.key,
@@ -7801,6 +7831,7 @@ impl AgentTerminalWindow {
                         t.session_gen,
                         others,
                         pending,
+                        uncounted,
                     )
                 })
             })
@@ -7852,7 +7883,8 @@ impl AgentTerminalWindow {
                 .find(|t| t.page.child() == child)
                 .map(|t| t.page.clone());
             if let Some(page) = page {
-                obj.imp().apply_session_stat(&page, generation, stat);
+                obj.imp()
+                    .apply_session_stat(&page, generation, stat, uncounted);
             }
         });
     }
@@ -7862,24 +7894,28 @@ impl AgentTerminalWindow {
         page: &adw::TabPage,
         generation: u64,
         stat: Option<crate::git::SessionStat>,
+        uncounted: usize,
     ) {
         // No answer (git busy, no baseline yet): the last count stands.
         let Some(stat) = stat else {
             return;
         };
         // A newer count was started meanwhile: it, not this older one, is shown.
-        let Some(Some((before, panel, choice))) = self.with_page_tab_mut(page, |t| {
-            (t.session_gen == generation).then(|| {
-                (
-                    t.session_stat.replace(stat),
-                    t.diff_panel.clone(),
-                    t.panel_choice,
-                )
+        let Some(Some((before, uncounted_before, panel, choice))) =
+            self.with_page_tab_mut(page, |t| {
+                (t.session_gen == generation).then(|| {
+                    (
+                        t.session_stat.replace(stat),
+                        std::mem::replace(&mut t.session_uncounted, uncounted),
+                        t.diff_panel.clone(),
+                        t.panel_choice,
+                    )
+                })
             })
-        }) else {
+        else {
             return;
         };
-        panel.set_session_stat(Some(stat));
+        panel.set_session_stat(Some(stat), uncounted);
         // Never laid over the page unasked: in a narrow window the badge says it instead.
         if opens_on_first_change(before, stat, panel.is_shown(), choice == Some(false))
             && !self.changes_overlaid_now().unwrap_or(false)
@@ -7887,7 +7923,7 @@ impl AgentTerminalWindow {
             panel.set_shown(true);
             self.refresh_diff(page);
         }
-        if before != Some(stat) {
+        if before != Some(stat) || uncounted_before != uncounted {
             self.sync_diff_badge();
             self.refresh_sidebar();
         }
@@ -9580,7 +9616,7 @@ mod tests {
 
     #[test]
     fn the_changes_button_counts_what_the_session_changed_and_names_it() {
-        let words = changes_button_words(Some(stat(3)));
+        let words = changes_button_words(Some(stat(3)), 0);
         assert_eq!(words.badge.as_deref(), Some("3"));
         assert_eq!(
             words.name,
@@ -9588,20 +9624,36 @@ mod tests {
         );
         assert!(words.tooltip.contains("+10 −2"), "{}", words.tooltip);
         assert_eq!(
-            changes_button_words(Some(stat(1))).name,
+            changes_button_words(Some(stat(1)), 0).name,
             "Show or hide changes, 1 file changed this session"
         );
         assert_eq!(
-            changes_button_words(Some(stat(250))).badge.as_deref(),
+            changes_button_words(Some(stat(250)), 0).badge.as_deref(),
             Some("99+")
         );
         // Nothing changed, or nothing known: no badge, and the name says which.
-        let none = changes_button_words(Some(stat(0)));
+        let none = changes_button_words(Some(stat(0)), 0);
         assert_eq!(none.badge, None);
         assert!(none.name.ends_with("no files changed this session"));
-        let unknown = changes_button_words(None);
+        let unknown = changes_button_words(None, 0);
         assert_eq!(unknown.badge, None);
         assert_eq!(unknown.name, "Show or hide changes");
+    }
+
+    #[test]
+    fn a_total_that_leaves_worktrees_out_says_how_many() {
+        let partial = changes_button_words(Some(stat(0)), 2);
+        assert_eq!(
+            partial.name,
+            "Show or hide changes, no files changed this session, 2 other worktrees not counted"
+        );
+        assert!(partial.tooltip.ends_with("2 other worktrees not counted"));
+        assert_eq!(changes_button_words(None, 2).name, "Show or hide changes");
+        assert_eq!(
+            super::super::diff_panel::uncounted_words(1).as_deref(),
+            Some("1 other worktree not counted")
+        );
+        assert_eq!(super::super::diff_panel::uncounted_words(0), None);
     }
 
     #[test]

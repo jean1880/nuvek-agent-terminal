@@ -616,6 +616,15 @@ pub fn session_words(stat: crate::git::SessionStat) -> String {
     )
 }
 
+/// How many of the session's other worktrees the total leaves out, `None` when none.
+pub fn uncounted_words(uncounted: usize) -> Option<String> {
+    match uncounted {
+        0 => None,
+        1 => Some("1 other worktree not counted".to_owned()),
+        n => Some(format!("{n} other worktrees not counted")),
+    }
+}
+
 pub fn chosen_words(chosen: usize, listed: usize) -> String {
     match (chosen, listed) {
         (1, 1) => "1 file to commit".to_owned(),
@@ -1095,6 +1104,7 @@ pub struct DiffPanel {
     own_message: Rc<RefCell<Option<String>>>,
     others: gtk4::Box,
     other_count: Rc<Cell<usize>>,
+    others_noted: Rc<Cell<bool>>,
     others_open: Rc<RefCell<BTreeSet<PathBuf>>>,
     section_merge_handler: Rc<RefCell<Option<SectionMergeHandler>>>,
     sections_busy: Rc<RefCell<BTreeSet<PathBuf>>>,
@@ -1645,6 +1655,7 @@ impl DiffPanel {
             own_message: Rc::new(RefCell::new(None)),
             others,
             other_count: Rc::new(Cell::new(0)),
+            others_noted: Rc::new(Cell::new(false)),
             others_open: Rc::new(RefCell::new(BTreeSet::new())),
             section_merge_handler: Rc::new(RefCell::new(None)),
             sections_busy: Rc::new(RefCell::new(BTreeSet::new())),
@@ -2300,11 +2311,15 @@ impl DiffPanel {
         }
     }
 
-    /// Shows what this session changed (`None`: not known, the line is hidden).
-    pub fn set_session_stat(&self, stat: Option<crate::git::SessionStat>) {
+    /// Shows what this session changed, saying how many other worktrees it leaves out (`None`: not known, the line is hidden).
+    pub fn set_session_stat(&self, stat: Option<crate::git::SessionStat>, uncounted: usize) {
         match stat {
             Some(stat) => {
-                self.session_total.set_text(&session_words(stat));
+                let words = match uncounted_words(uncounted) {
+                    Some(left) => format!("{} · {left}", session_words(stat)),
+                    None => session_words(stat),
+                };
+                self.session_total.set_text(&words);
                 self.session_total.set_visible(true);
             }
             None => self.session_total.set_visible(false),
@@ -2466,7 +2481,7 @@ impl DiffPanel {
     fn sync_sections(&self) {
         let others = self.other_count.get() > 0;
         self.own_heading.set_visible(others);
-        self.others.set_visible(others);
+        self.others.set_visible(others || self.others_noted.get());
         let message = self.own_message.borrow().clone();
         match message {
             Some(message) if others => {
@@ -2540,7 +2555,7 @@ impl DiffPanel {
                     .build(),
             );
         }
-        if let Some(words) = incomplete.filter(|_| !shown.is_empty()) {
+        if let Some(words) = incomplete {
             self.others.append(
                 &gtk4::Label::builder()
                     .label(words)
@@ -2552,6 +2567,7 @@ impl DiffPanel {
             );
         }
         self.other_count.set(shown.len());
+        self.others_noted.set(incomplete.is_some());
         self.sync_sections();
     }
 
@@ -3804,7 +3820,35 @@ pub(crate) mod tests {
         panel.show_others(generation, others.clone(), None);
         assert!(panel.other_captions().is_empty());
         panel.show_others(generation, Vec::new(), Some(INCOMPLETE_WORDS));
-        assert!(panel.other_captions().is_empty());
+        assert_eq!(panel.other_captions(), [INCOMPLETE_WORDS]);
+        assert!(panel.others.is_visible());
+        panel.show_others(
+            generation,
+            vec![section("/w/clean", ready(&[]))],
+            Some(INCOMPLETE_WORDS),
+        );
+        assert_eq!(panel.other_captions(), [INCOMPLETE_WORDS]);
+        assert!(panel.others.is_visible());
+        panel.show_others(generation, Vec::new(), None);
+        assert!(!panel.others.is_visible());
+    }
+
+    #[test]
+    fn a_session_line_says_how_many_worktrees_it_leaves_out() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let stat = crate::git::SessionStat {
+            files: 0,
+            added: 0,
+            deleted: 0,
+        };
+        panel.set_session_stat(Some(stat), 0);
+        assert_eq!(panel.session_total.text(), "This session: no files changed");
+        panel.set_session_stat(Some(stat), 2);
+        assert_eq!(
+            panel.session_total.text(),
+            "This session: no files changed · 2 other worktrees not counted"
+        );
     }
 
     #[test]

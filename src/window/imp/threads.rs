@@ -6736,6 +6736,7 @@ impl AgentTerminalWindow {
             // A remote thread's Changes toggle is shown insensitive (`sync_diff_toggle`).
             in_repo: None,
             session_stat: None,
+            session_uncounted: 0,
             panel_choice: None,
             session_gen: 0,
             remote,

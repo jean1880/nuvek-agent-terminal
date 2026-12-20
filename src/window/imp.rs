@@ -856,20 +856,29 @@ fn diff_others(
                     last_turn.as_deref(),
                 ),
                 merge: section_merge(&worktree.path),
+                git_dir: section_git_dir(&worktree.path),
                 path: worktree.path,
             }
         })
         .collect()
 }
 
+/// The git directory of the checkout whose toplevel is `path`; `None` when `path` is not one's toplevel. Blocking.
+fn section_git_dir(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let repo = agent_kit::git::discover(path).ok().flatten()?;
+    same_path(&repo.toplevel, path).then_some(repo.git_dir)
+}
+
+/// Whether two paths name the same place, links followed where they resolve.
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Where the linked worktree at `path` merges back: its branch into the branch its main checkout has out. `None` for a main checkout, a detached HEAD on either side, or the same branch; blocking.
 fn section_merge(path: &std::path::Path) -> Option<super::diff_panel::SectionMerge> {
     let top = agent_kit::git::discover(path).ok().flatten()?.toplevel;
     let main = crate::worktree::main_toplevel(&top).ok()?;
-    let same = |a: &std::path::Path, b: &std::path::Path| {
-        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    };
-    if same(&main, &top) {
+    if same_path(&main, &top) {
         return None;
     }
     let branch = crate::worktree::current_branch(&top)?;

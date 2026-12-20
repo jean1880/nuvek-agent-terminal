@@ -695,12 +695,16 @@ impl MergeTarget {
     fn spec(&self) -> PreflightSpec {
         match self {
             Self::WorktreeTab { info, .. } => PreflightSpec::Worktree(info.clone()),
-            Self::ThreadMenu { info, .. } | Self::Section { info, .. } => {
-                PreflightSpec::Branch(info.clone())
-            }
+            Self::ThreadMenu { info, .. } => PreflightSpec::Branch(info.clone()),
+            Self::Section { info, .. } => section_spec(info),
             Self::WorkerBranch { lease, .. } => PreflightSpec::Lease(lease.clone()),
         }
     }
+}
+
+/// A section's preflight: the worktree must still be registered on the branch its section showed, and its state is read whole.
+fn section_spec(info: &agent_kit::worktree::WorktreeInfo) -> PreflightSpec {
+    PreflightSpec::Worktree(info.clone())
 }
 
 impl PreflightSpec {
@@ -1453,6 +1457,52 @@ pub(super) mod tests {
     use agent_kit::merge::Refusal;
     use agent_kit::worktree::WorktreeInfo;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_sections_merge_reads_the_worktree_and_refuses_a_branch_it_no_longer_has() {
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        init_repo_at(&main, &[("a.rs", b"a\n")]);
+        let wt = root.path().join("wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/x",
+                wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt.join("b.rs"), "b\n").unwrap();
+        git(&wt, &["add", "b.rs"]);
+        git(&wt, &["commit", "-q", "-m", "b"]);
+        let info = WorktreeInfo {
+            path: wt.clone(),
+            branch: "feat/x".into(),
+            main_toplevel: main.clone(),
+            base: Some("main".into()),
+        };
+
+        let plan = section_spec(&info).preflight().unwrap();
+        assert!(plan.has_worktree);
+        assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+
+        std::fs::write(wt.join("b.rs"), "dirty\n").unwrap();
+        let plan = section_spec(&info).preflight().unwrap();
+        assert!(plan.refusals.contains(&Refusal::WorktreeChanges));
+        git(&wt, &["checkout", "-q", "--", "b.rs"]);
+
+        git(&wt, &["checkout", "-q", "-b", "feat/y"]);
+        let why = section_spec(&info).preflight().unwrap_err();
+        assert!(why.contains("feat/x"), "{why}");
+    }
 
     pub(crate) fn plan() -> MergePlan {
         MergePlan {

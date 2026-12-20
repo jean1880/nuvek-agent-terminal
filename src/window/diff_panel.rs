@@ -499,7 +499,14 @@ pub struct CommitAsk {
     pub files: Vec<CommitFile>,
     pub patches: Vec<agent_kit::commit::HunkPatch>,
     pub listed: usize,
-    pub worktree: Option<String>,
+    pub worktree: Option<SectionCheckout>,
+}
+
+/// The other worktree a commit acts on: its title and the git directory it had when its section was drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionCheckout {
+    pub title: String,
+    pub git_dir: PathBuf,
 }
 
 /// Why the panel offers no commit right now.
@@ -1092,6 +1099,7 @@ pub struct DiffPanel {
     section_merge_handler: Rc<RefCell<Option<SectionMergeHandler>>>,
     sections_busy: Rc<RefCell<BTreeSet<PathBuf>>>,
     section_buttons: Rc<RefCell<Vec<SectionButton>>>,
+    section_ids: Rc<RefCell<Vec<SectionId>>>,
 }
 
 /// Another worktree of the session, as one section of the panel.
@@ -1102,6 +1110,7 @@ pub struct WorktreeSection {
     pub detail: String,
     pub outcome: Result<DiffOutcome, String>,
     pub merge: Option<SectionMerge>,
+    pub git_dir: Option<PathBuf>,
 }
 
 /// Where a section's branch merges back: its branch, the base the main checkout has out, and that checkout.
@@ -1119,6 +1128,9 @@ pub struct SectionMergeAsk {
     pub title: String,
     pub merge: SectionMerge,
 }
+
+/// A section on show: its worktree and the git directory it had when drawn.
+type SectionId = (PathBuf, Option<PathBuf>);
 
 /// A section's action button, held weakly, with its worktree and whether it is the commit one.
 type SectionButton = (glib::WeakRef<gtk4::Button>, PathBuf, bool);
@@ -1144,12 +1156,9 @@ fn mark_section(
     }
 }
 
-/// What a section's "Commit…" commits: every committable file of its diff, whole. `None`: nothing to commit.
-pub fn section_commit_ask(
-    path: &std::path::Path,
-    title: &str,
-    diff: &TabDiff,
-) -> Option<CommitAsk> {
+/// What a section's "Commit…" commits: every committable file of its diff, whole. `None`: nothing to commit, or no checkout read.
+pub fn section_commit_ask(section: &WorktreeSection, diff: &TabDiff) -> Option<CommitAsk> {
+    let git_dir = section.git_dir.clone()?;
     let files: Vec<CommitFile> = diff
         .stats
         .iter()
@@ -1160,11 +1169,14 @@ pub fn section_commit_ask(
         })
         .collect();
     (!files.is_empty()).then(|| CommitAsk {
-        repo: path.to_path_buf(),
+        repo: section.path.clone(),
         listed: diff.stats.len(),
         files,
         patches: Vec::new(),
-        worktree: Some(title.to_owned()),
+        worktree: Some(SectionCheckout {
+            title: section.title.clone(),
+            git_dir,
+        }),
     })
 }
 
@@ -1637,6 +1649,7 @@ impl DiffPanel {
             section_merge_handler: Rc::new(RefCell::new(None)),
             sections_busy: Rc::new(RefCell::new(BTreeSet::new())),
             section_buttons: Rc::new(RefCell::new(Vec::new())),
+            section_ids: Rc::new(RefCell::new(Vec::new())),
         };
         panel.set_colours(colours);
         panel.show_pop_state();
@@ -2507,7 +2520,11 @@ impl DiffPanel {
         let total = sections.len();
         let shown: Vec<WorktreeSection> = sections
             .into_iter()
-            .filter(|s| !section_is_quiet(&s.outcome))
+            .filter(|s| !section_is_quiet(&s.outcome) || s.merge.is_some())
+            .collect();
+        *self.section_ids.borrow_mut() = shown
+            .iter()
+            .map(|s| (s.path.clone(), s.git_dir.clone()))
             .collect();
         for section in &shown {
             self.others.append(&self.section_widget(section));
@@ -2625,7 +2642,7 @@ impl DiffPanel {
             .css_classes(["diff-section-actions"])
             .build();
         let commit = (self.begun_base.get() == DiffBase::Uncommitted)
-            .then(|| section_commit_ask(&section.path, &section.title, diff))
+            .then(|| section_commit_ask(section, diff))
             .flatten();
         if let Some(ask) = commit {
             let button = self.section_button(&section.path, true, "Commit…");
@@ -2713,6 +2730,20 @@ impl DiffPanel {
     /// Marks an action on the section of `path` as under way (its buttons off) or done.
     pub fn set_section_busy(&self, path: &std::path::Path, busy: bool) {
         mark_section(&self.sections_busy, &self.section_buttons, path, busy);
+    }
+
+    /// Whether an action on the section of `path` is under way (tests).
+    #[cfg(test)]
+    pub fn sections_busy_for_test(&self, path: &std::path::Path) -> bool {
+        self.sections_busy.borrow().contains(path)
+    }
+
+    /// Whether a section of the worktree at `path`, with the git directory `git_dir`, is on show.
+    pub fn shows_section(&self, path: &std::path::Path, git_dir: &std::path::Path) -> bool {
+        self.section_ids
+            .borrow()
+            .iter()
+            .any(|(at, dir)| at == path && dir.as_deref() == Some(git_dir))
     }
 
     /// Calls `merge` when a section's "Merge into …" is clicked.
@@ -3573,6 +3604,7 @@ pub(crate) mod tests {
             detail: "linked worktree".to_owned(),
             outcome,
             merge: None,
+            git_dir: Some(PathBuf::from(path).join(".git")),
         }
     }
 
@@ -3619,7 +3651,21 @@ pub(crate) mod tests {
         assert_eq!(asked.borrow().len(), 1);
         let ask = asked.borrow()[0].clone();
         assert_eq!(ask.repo, PathBuf::from("/w/branch"));
-        assert_eq!(ask.worktree.as_deref(), Some("/w/branch"));
+        assert_eq!(
+            ask.worktree,
+            Some(SectionCheckout {
+                title: "/w/branch".into(),
+                git_dir: PathBuf::from("/w/branch/.git"),
+            })
+        );
+        assert!(panel.shows_section(
+            std::path::Path::new("/w/branch"),
+            std::path::Path::new("/w/branch/.git")
+        ));
+        assert!(!panel.shows_section(
+            std::path::Path::new("/w/branch"),
+            std::path::Path::new("/r/.git")
+        ));
         assert_eq!(
             ask.files
                 .iter()
@@ -3656,6 +3702,57 @@ pub(crate) mod tests {
         );
         assert!(merge_button.is_some());
         assert_eq!(panel.section_actions("/w/detached"), (None, None));
+
+        let mut unread = section("/w/unread", ready(&["e.rs"]));
+        unread.git_dir = None;
+        panel.select_base(DiffBase::Uncommitted);
+        let generation = panel.begin();
+        panel.show(generation, ready(&["a.rs"]));
+        panel.show_others(generation, vec![unread], None);
+        assert_eq!(
+            panel.section_actions("/w/unread"),
+            (None, None),
+            "no checkout read, no commit"
+        );
+    }
+
+    #[test]
+    fn a_clean_worktree_that_can_merge_keeps_its_section() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let mut clean_branch = section("/w/merge-me", ready(&[]));
+        clean_branch.merge = Some(SectionMerge {
+            branch: "feat/x".into(),
+            base: "main".into(),
+            main_toplevel: PathBuf::from("/repo"),
+        });
+        let generation = panel.begin();
+        panel.show(generation, ready(&["a.rs"]));
+        panel.show_others(
+            generation,
+            vec![
+                clean_branch,
+                section("/w/quiet", ready(&[])),
+                section("/w/busy", ready(&["b.rs"])),
+            ],
+            None,
+        );
+        assert_eq!(panel.other_sections(), 2);
+        let (commit, merge) = panel.section_actions("/w/merge-me");
+        assert!(commit.is_none(), "nothing to commit");
+        assert_eq!(
+            merge.and_then(|m| m.label()).as_deref(),
+            Some("Merge into main…")
+        );
+        let mut quiet_lines = Vec::new();
+        let mut child = panel.others.first_child();
+        while let Some(widget) = child {
+            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+                quiet_lines.push(label.text().to_string());
+            }
+            child = widget.next_sibling();
+        }
+        assert_eq!(quiet_lines, [quiet_words(1)]);
     }
 
     #[test]

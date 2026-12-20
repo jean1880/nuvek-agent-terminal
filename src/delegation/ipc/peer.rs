@@ -10,7 +10,7 @@ const MAX_CMDLINE: usize = 64 * 1024;
 const MAX_STAT: usize = 16 * 1024;
 const MAX_CHILDREN: usize = 256 * 1024;
 
-/// Reads `/proc`. A pid that vanished between scan and read is `None` (skipped).
+/// Reads process facts from `/proc`.
 pub(crate) struct RealProc;
 
 impl ProcFacts for RealProc {
@@ -31,7 +31,7 @@ impl ProcFacts for RealProc {
     }
 }
 
-/// [`RealProc`] over any directory laid out like `/proc` (tests point it at a fixture tree).
+/// Reads process facts from any directory laid out like `/proc`.
 pub(super) struct ProcRoot {
     root: PathBuf,
 }
@@ -46,7 +46,7 @@ impl ProcRoot {
     }
 }
 
-/// At most `max` bytes of `path`, and whether the file held more.
+/// Reads at most `max` bytes of `path` and whether the file held more.
 fn read_bounded(path: &Path, max: usize) -> Option<(Vec<u8>, bool)> {
     let file = std::fs::File::open(path).ok()?;
     let mut out = Vec::new();
@@ -57,7 +57,7 @@ fn read_bounded(path: &Path, max: usize) -> Option<(Vec<u8>, bool)> {
     Some((out, over))
 }
 
-/// The pids in a `task/<tid>/children` file: space-separated decimals.
+/// Parses the pids in a `task/<tid>/children` file.
 fn parse_children(text: &str) -> impl Iterator<Item = u32> + '_ {
     text.split_ascii_whitespace().filter_map(|p| p.parse().ok())
 }
@@ -122,11 +122,7 @@ impl ProcRoot {
     }
 }
 
-/// The pids that are direct children of `agy_pid`, run the bridge executable `bridge_exe`
-/// (`(dev, ino)`) and have a bridge argv: exactly `--cross-agent-mcp` after argv[0], so the
-/// app's own `--approval-hook` child (same executable, same parent) is never counted. Each
-/// child's ppid is re-read from its `stat`, since the children list and the reads are not
-/// atomic; a process that vanished between them is skipped.
+/// Returns the pids of direct children of `agy_pid` that run the bridge.
 pub(crate) fn census(p: &dyn ProcFacts, agy_pid: u32, bridge_exe: (u64, u64)) -> Vec<u32> {
     let mut out: Vec<u32> = p
         .children_of(agy_pid)

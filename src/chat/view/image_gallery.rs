@@ -35,7 +35,7 @@ pub struct ImageGallery {
     ask: OnAsk,
 }
 
-/// The item an image was opened from, in its own conversation.
+/// The item an image was opened from.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenedFrom<'a> {
     pub worker: Option<&'a str>,
@@ -43,8 +43,7 @@ pub struct OpenedFrom<'a> {
     pub item: &'a str,
 }
 
-/// Where an image is in `all`: that item's copy in that run, else (the item was replaced, or its
-/// run was not recorded) the item's copy in any run, else the same conversation's first copy.
+/// Returns where an image is in `all`.
 pub fn index_of(all: &[ThreadImage], from: OpenedFrom<'_>, image: &str) -> Option<usize> {
     let same = |t: &ThreadImage| t.worker.as_deref() == from.worker && t.image.id == image;
     let in_item = |t: &ThreadImage| same(t) && t.item.as_deref() == Some(from.item);
@@ -54,7 +53,7 @@ pub fn index_of(all: &[ThreadImage], from: OpenedFrom<'_>, image: &str) -> Optio
         .or_else(|| all.iter().position(same))
 }
 
-/// "1 image", "12 images".
+/// Returns the count text, such as "12 images".
 pub fn count_text(n: usize) -> String {
     if n == 1 {
         "1 image".to_owned()
@@ -63,7 +62,7 @@ pub fn count_text(n: usize) -> String {
     }
 }
 
-/// The line under a tile: the sub-agent it came from, else who put it in the thread.
+/// Returns the line under a tile.
 fn caption(t: &ThreadImage) -> String {
     match (&t.within, t.image.origin) {
         (Some(name), _) => name.clone(),
@@ -73,8 +72,7 @@ fn caption(t: &ThreadImage) -> String {
 }
 
 impl ImageGallery {
-    /// `retry` reads the images again after a failure; `restore_all` puts every dismissed image
-    /// back.
+    /// Builds the gallery page.
     pub fn new(
         ask: OnAsk,
         retry: impl Fn() + 'static,
@@ -218,8 +216,7 @@ impl ImageGallery {
         this
     }
 
-    /// Draws `all` (in the thread's order) with `dismissed` more put away, newest first. Only
-    /// what changed is edited, so the place the user scrolled to and their focus stay.
+    /// Draws the images and the count of dismissed ones, editing only what changed.
     pub fn refresh(self: &Rc<Self>, all: &[ThreadImage], dismissed: usize) {
         let newest_first =
             |list: &[ThreadImage]| -> Vec<ThreadImage> { list.iter().rev().cloned().collect() };
@@ -249,7 +246,7 @@ impl ImageGallery {
             });
     }
 
-    /// Says the images could not be read: in place of them, or above the ones already drawn.
+    /// Shows that the images could not be read.
     pub fn fail(&self, why: &str) {
         if self.all.borrow().is_empty() {
             self.failed
@@ -261,7 +258,7 @@ impl ImageGallery {
         }
     }
 
-    /// One image's tile, who it came from, and its buttons.
+    /// Builds one image's tile with its source and buttons.
     fn column(self: &Rc<Self>, t: &ThreadImage) -> gtk4::Box {
         let refs: Rc<[AttachmentRef]> = vec![t.image.clone()].into();
         let weak: Weak<Self> = Rc::downgrade(self);
@@ -337,7 +334,7 @@ impl ImageGallery {
         column
     }
 
-    /// Says an image was dismissed, with a way back.
+    /// Offers to undo an image's dismissal.
     fn offer_undo(self: &Rc<Self>, t: &ThreadImage) {
         let toast = adw::Toast::new("Image dismissed");
         toast.set_button_label(Some("Undo"));
@@ -350,7 +347,7 @@ impl ImageGallery {
         self.toasts.add_toast(toast);
     }
 
-    /// The page on show: loading, empty, failed or images (tests).
+    /// Returns the page on show, for tests.
     #[cfg(test)]
     pub fn page(&self) -> String {
         self.pages
@@ -433,9 +430,7 @@ pub(crate) mod tests {
         assert_eq!(caption(&all[1]), "w");
     }
 
-    /// New images go in front of the drawn ones, and dismissed ones out of them, without
-    /// rebuilding the rest; only the tiles on show are drawn; a failed read is said. Called on the
-    /// display tests' private display.
+    /// Runs the gallery's checks on the display tests' private display.
     pub(crate) fn gallery_ui_checks() {
         let ctx = glib::MainContext::ref_thread_default();
         let asked: Rc<RefCell<Vec<(&'static str, String)>>> = Rc::default();

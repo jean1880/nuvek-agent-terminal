@@ -151,8 +151,7 @@ impl ClaudeAdapter {
         json!({"type": "control_request", "request_id": id, "request": request}).to_string()
     }
 
-    /// [`Event::SubagentModel`] for sub-agent `id`, the first time `model` is reported for it and
-    /// on a change. Claude's `<synthetic>` placeholder and a blank are no model.
+    /// Returns the sub-agent model event when a model is first reported or changes.
     fn subagent_model(&mut self, id: &str, model: Option<&str>) -> Option<Envelope> {
         let model = model
             .map(str::trim)
@@ -172,7 +171,7 @@ impl ClaudeAdapter {
         )
     }
 
-    /// First sighting of `key` returns true; a replay returns false.
+    /// Returns whether `key` is seen for the first time.
     fn first_time(&mut self, key: String) -> bool {
         if self.seen.len() >= SEEN_CAP {
             self.seen.clear();
@@ -185,9 +184,7 @@ impl ClaudeAdapter {
         self.open_items.push(id.to_owned());
     }
 
-    /// [`open_item`](Self::open_item) for an item nested under `parent`: an item inside a
-    /// backgrounded sub-agent (at any depth) is remembered as that sub-agent's, so the parent
-    /// turn's end does not settle it.
+    /// Opens an item nested under `parent`, remembering backgrounded sub-agent children.
     fn open_child(&mut self, id: &str, parent: Option<&str>) {
         self.open_item(id);
         let Some(parent) = parent else {
@@ -207,21 +204,12 @@ impl ClaudeAdapter {
         self.open_items.retain(|i| i != id);
     }
 
-    /// Whether `id` belongs to a backgrounded sub-agent (the `Agent` call itself or anything
-    /// inside it).
+    /// Returns whether `id` belongs to a backgrounded sub-agent.
     fn in_background(&self, id: &str) -> bool {
         self.background.contains(id) || self.background_children.contains_key(id)
     }
 
-    /// `task_started`: a backgrounded `Agent` call stays open past its immediate "launched"
-    /// tool result. A foreground one keeps the usual tool-result completion, and so does a
-    /// backgrounded shell command (its "running in background" result is its answer; the
-    /// task list says it is still running). The tool-use id also fills in the task list,
-    /// which may have shown the task first.
-    ///
-    /// A sub-agent task this process already ran (continued with `SendMessage`, or started
-    /// again after its notification) belongs to its first `Agent` call: that card runs again,
-    /// and the `SendMessage` call completes on its own result like any tool.
+    /// Handles `task_started`, keeping a backgrounded `Agent` call open.
     fn task_started(&mut self, v: &Value) -> Vec<Envelope> {
         let mut out = self.task_started_cards(v);
         out.extend(self.tasks_changed_event());
@@ -299,7 +287,7 @@ impl ClaudeAdapter {
         out
     }
 
-    /// Remember `item` as the card of sub-agent task `task`, unless one already is.
+    /// Remembers `item` as the card of sub-agent task `task`.
     fn remember_agent(&mut self, task: &str, item: &str) {
         if self.agent_items.contains_key(task) {
             return;
@@ -332,14 +320,7 @@ impl ClaudeAdapter {
         self.shell_agents.insert(id.to_owned(), launch);
     }
 
-    /// The task list as shown: a shell task whose call launched an agent is that sub-agent,
-    /// named as its card is (Claude's description of it is whatever the call said, even a log
-    /// line).
-    ///
-    /// A backgrounded sub-agent the task list does not carry (Claude's list is the usual
-    /// source, but a sub-agent known only from `task_started` or its launch result is still
-    /// running) is listed under an id of its own, so whatever counts running tasks, such as the
-    /// idle pause of a delegated worker, counts it too.
+    /// Returns the task list as shown, naming shell-launched sub-agents by their card.
     fn shown_tasks(&self) -> Vec<BackgroundTask> {
         let listed = |item: &str| {
             self.tasks.iter().any(|t| {
@@ -407,9 +388,7 @@ impl ClaudeAdapter {
         self.tasks_changed_event().into_iter().collect()
     }
 
-    /// `task_notification`: a backgrounded sub-agent finished. Its item completes with the
-    /// notification's summary; anything still open inside it never got a result. A continued
-    /// sub-agent's notification names the `SendMessage` call; its card is the first `Agent` call.
+    /// Handles `task_notification`, completing a backgrounded sub-agent's item.
     fn task_notification(&mut self, v: &Value) -> Vec<Envelope> {
         let task = str_of(v, "task_id");
         if let Some(task) = task {
@@ -490,7 +469,7 @@ impl ClaudeAdapter {
         Event::CommandsChanged { commands }
     }
 
-    /// Adopt the rich `{name, description, argumentHint}` list (replace, never merge).
+    /// Adopts the rich command list sent by the CLI.
     fn adopt_commands(&mut self, list: &[Value]) -> Event {
         self.commands = list
             .iter()
@@ -511,9 +490,7 @@ impl ClaudeAdapter {
         self.commands_event()
     }
 
-    /// [`Event::ExtraUsageUpdated`] when `v` (an assistant frame's `usage_report`, or a
-    /// `get_usage` reply) says what the plan's extra usage stands at, and it changed since the
-    /// last one: the assistant frames repeat it.
+    /// Returns the extra-usage event when `v` reports a changed figure.
     fn extra_usage(&mut self, v: &Value) -> Option<Envelope> {
         let extra = crate::quota::claude_extra_usage(v)?;
         if self.extra_usage.as_ref() == Some(&extra) {
@@ -1143,8 +1120,7 @@ impl ClaudeAdapter {
         out
     }
 
-    /// The CLI sends `rate_limit_event` every turn, mostly with `status: "allowed"`. Only a refusal
-    /// is a rate limit (it drives "Continue in …"); a warning is a notice; anything else is quiet.
+    /// Maps a `rate_limit_event` frame to rate-limit or notice events.
     fn rate_limit(&mut self, v: &Value) -> Vec<Envelope> {
         let info = v.get("rate_limit_info").cloned();
         let status = info
@@ -1273,7 +1249,7 @@ impl ClaudeAdapter {
         out
     }
 
-    /// How the running process is paid for, as far as it said ([`crate::spend::claude_billing`]).
+    /// Returns how the running process is paid for, if it said.
     fn billing(&self) -> Option<crate::spend::Billing> {
         crate::spend::claude_billing(
             self.api_key_source.as_deref(),
@@ -1580,7 +1556,7 @@ impl Adapter for ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
-    /// Build the `control_response` for a pending `can_use_tool` request.
+    /// Builds the `control_response` for a pending `can_use_tool` request.
     fn answer_line(
         &mut self,
         request: &str,
@@ -1640,7 +1616,7 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
-/// [`mode_name`] backwards; `None` for Claude's modes the picker has no entry for (`dontAsk`).
+/// Maps a Claude mode name to a picker mode.
 fn mode_from_name(name: &str) -> Option<Mode> {
     match name {
         "default" => Some(Mode::Ask),
@@ -1677,8 +1653,7 @@ pub const THINKING_DISPLAY_ARGS: [&str; 2] = ["--thinking-display", "summarized"
 
 pub const THINKING_DISPLAY_MIN_VERSION: (u32, u32, u32) = (2, 1, 293);
 
-/// The first `major.minor.patch` in `text` (`claude --version` prints "2.1.293 (Claude Code)";
-/// `init` carries `claude_code_version: "2.1.293"`). A pre-release suffix is ignored.
+/// Parses the first `major.minor.patch` in `text`.
 pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     text.split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .find_map(|word| {
@@ -1691,14 +1666,12 @@ pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
         })
 }
 
-/// Whether a Claude of `version` is known to accept [`THINKING_DISPLAY_ARGS`]. An unreadable
-/// version is not.
+/// Returns whether a Claude version accepts the thinking-display arguments.
 pub fn accepts_thinking_display(version: &str) -> bool {
     parse_version(version).is_some_and(|v| v >= THINKING_DISPLAY_MIN_VERSION)
 }
 
-/// Whether a stderr line is the CLI refusing [`THINKING_DISPLAY_ARGS`] (commander's
-/// "error: unknown option '--thinking-display'", or a value it does not take).
+/// Returns whether a stderr line is the CLI refusing the thinking-display arguments.
 pub fn refuses_thinking_display(stderr_line: &str) -> bool {
     let lower = stderr_line.to_ascii_lowercase();
     lower.contains("thinking-display")
@@ -1707,14 +1680,14 @@ pub fn refuses_thinking_display(stderr_line: &str) -> bool {
             .any(|w| lower.contains(w))
 }
 
-/// The Claude Code version an `init` frame reports (`claude_code_version`).
+/// Returns the Claude Code version an `init` frame reports.
 pub fn session_version(frame: &Value) -> Option<&str> {
     (str_of(frame, "type") == Some("system") && str_of(frame, "subtype") == Some("init"))
         .then(|| str_of(frame, "claude_code_version"))
         .flatten()
 }
 
-/// A Claude thinking block's state (Claude shares its thinking, never a summary of it).
+/// Builds the reasoning event for a thinking block's state.
 fn reasoning(state: ReasoningState) -> Envelope {
     Envelope::new(Event::Reasoning {
         state,
@@ -1734,9 +1707,7 @@ fn tool_kind(name: &str) -> ItemKind {
     }
 }
 
-/// Whether a `user` record holding a tool result is a backgrounded sub-agent's immediate
-/// "launched" answer. Stream-json names the metadata `tool_use_result`, the transcript
-/// `toolUseResult`; both carry `{"isAsync": true, "status": "async_launched", …}`.
+/// Returns whether a `user` record is a backgrounded sub-agent's immediate launch result.
 pub(crate) fn is_async_launch(record: &Value) -> bool {
     ["tool_use_result", "toolUseResult"]
         .iter()
@@ -1747,8 +1718,7 @@ pub(crate) fn is_async_launch(record: &Value) -> bool {
         })
 }
 
-/// The sub-agent id an async launch result names (`toolUseResult.agentId`): the task id its
-/// `task_started` carries and a `SendMessage` continuation addresses.
+/// Returns the sub-agent id an async launch result names.
 fn launched_agent_id(record: &Value) -> Option<&str> {
     ["tool_use_result", "toolUseResult"]
         .iter()
@@ -1757,7 +1727,7 @@ fn launched_agent_id(record: &Value) -> Option<&str> {
         .filter(|a| !a.is_empty())
 }
 
-/// The model a sub-agent's result says it ran on (`toolUseResult.resolvedModel`).
+/// Returns the model a sub-agent's result says it ran on.
 fn resolved_model(record: &Value) -> Option<&str> {
     ["tool_use_result", "toolUseResult"]
         .iter()
@@ -1765,7 +1735,7 @@ fn resolved_model(record: &Value) -> Option<&str> {
         .find_map(|r| str_of(r, "resolvedModel"))
 }
 
-/// A background task's `task_type`. Seen: `local_agent`, `local_bash`, `bash`.
+/// Maps a background task's `task_type` to its kind.
 fn task_kind(task_type: &str) -> BackgroundTaskKind {
     match task_type {
         t if t.ends_with("agent") => BackgroundTaskKind::Agent,
@@ -1774,8 +1744,7 @@ fn task_kind(task_type: &str) -> BackgroundTaskKind {
     }
 }
 
-/// A background task's final status (`task_notification.status`) as an item status. Claude
-/// reports `completed`, `failed`, `killed` and `stopped`; an unknown one counts as a failure.
+/// Maps a background task's final status to an item status.
 pub(crate) fn task_status(status: &str) -> ItemStatus {
     match status {
         "completed" => ItemStatus::Completed,
@@ -1818,7 +1787,7 @@ fn non_empty_object(v: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// Text of a message `content`: a plain string, or the `text` of each block.
+/// Returns the text of a message's `content`.
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -1831,8 +1800,7 @@ fn content_text(content: &Value) -> String {
     }
 }
 
-/// A user message's `content`: the bare text, or, with images, their base64 blocks followed by
-/// the text block (left out when empty: an image alone is a valid message).
+/// Builds a user message's `content`, with images before the text.
 fn user_content(text: String, attachments: &[PromptAttachment]) -> Value {
     if attachments.is_empty() {
         return Value::String(text);
@@ -1851,9 +1819,7 @@ fn user_content(text: String, attachments: &[PromptAttachment]) -> Value {
     Value::Array(blocks)
 }
 
-/// The images of a `tool_result`'s `content` (`{type: image, source: {type: base64, …}}`, what
-/// Read of an image file returns, live 2026-11-02): `(media_type, base64)` each, at most
-/// [`attachment::MAX_PER_ITEM`].
+/// Returns the base64 images in a `tool_result`'s `content`.
 fn tool_result_images(content: &Value) -> Vec<(String, String)> {
     let Value::Array(blocks) = content else {
         return Vec::new();
@@ -1873,9 +1839,7 @@ fn tool_result_images(content: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Text of a `tool_result`'s `content`: like [`content_text`], but a block with
-/// no text (an image, a `tool_reference`) shows as a `[type]` placeholder, so a
-/// result made only of those is not an empty output.
+/// Returns the text of a `tool_result`'s `content`, with placeholders for non-text blocks.
 fn tool_result_text(content: &Value) -> String {
     let Value::Array(blocks) = content else {
         return content_text(content);
@@ -1912,7 +1876,7 @@ fn notice(text: String) -> Vec<Envelope> {
     }
 }
 
-/// Input includes cache reads and writes; output already includes thinking tokens.
+/// Converts a usage object into normalised usage.
 fn usage_of(u: &Value) -> Usage {
     let n = |k: &str| u64_of(u, k);
     let cached = n("cache_read_input_tokens");
@@ -1927,8 +1891,7 @@ fn usage_of(u: &Value) -> Usage {
     }
 }
 
-/// Whether a failed `result` is the account's limit: HTTP 429, or the CLI's `api_error`
-/// `usage_limit_reached` / `rate_limit` (as recorded 2026-10-11).
+/// Returns whether a failed `result` is the account's usage limit.
 fn limit_refusal(v: &Value) -> bool {
     v.get("api_error_status").and_then(Value::as_u64) == Some(429)
         || matches!(
@@ -1937,7 +1900,7 @@ fn limit_refusal(v: &Value) -> bool {
         )
 }
 
-/// Why a turn failed. `subtype: "success"` with `is_error` is a real failure (401, 429, 529).
+/// Returns the text explaining why a turn failed.
 fn failure_text(v: &Value) -> String {
     if let Some(r) = str_of(v, "result").filter(|r| !r.is_empty()) {
         return r.to_owned();
@@ -2021,7 +1984,7 @@ mod tests {
     const CONTROLS: &str = include_str!("../tests/fixtures/claude-controls-slash.ndjson");
     const INTERRUPT: &str = include_str!("../tests/fixtures/claude-interrupt.ndjson");
 
-    /// Feed every stdout frame of a recording.
+    /// Feeds every stdout frame of a recording to a new adapter.
     fn replay(fixture: &str) -> (ClaudeAdapter, Vec<Envelope>) {
         let mut a = ClaudeAdapter::new();
         let mut out = Vec::new();
@@ -2292,7 +2255,7 @@ mod tests {
         );
     }
 
-    /// The `cost_usd` of every `TurnCompleted`, in order.
+    /// Returns the `cost_usd` of every `TurnCompleted`, in order.
     fn turn_costs(out: &[Envelope]) -> Vec<Option<f64>> {
         out.iter()
             .filter_map(|e| match &e.event {
@@ -2319,7 +2282,7 @@ mod tests {
         assert!((costs.iter().sum::<f64>() - 0.05526575).abs() < 1e-9);
     }
 
-    /// One `result` frame, with a total when `total` is given.
+    /// Builds one `result` frame, with a total when given.
     fn result_frame(total: Option<f64>) -> String {
         let mut v = json!({"type": "result", "subtype": "success", "is_error": false});
         if let Some(t) = total {
@@ -2328,7 +2291,7 @@ mod tests {
         v.to_string()
     }
 
-    /// The costs a launch reports for results carrying these totals.
+    /// Returns the costs a launch reports for results with these totals.
     fn costs_for(a: &mut ClaudeAdapter, totals: &[Option<f64>]) -> Vec<Option<f64>> {
         let mut out = Vec::new();
         for t in totals {
@@ -2414,8 +2377,7 @@ mod tests {
             .collect()
     }
 
-    /// The assistant frames' usage report names the plan's extra usage: said once, and again
-    /// only when it changes; a `get_usage` reply says it too.
+    /// Checks that extra usage is reported once and again on change.
     #[test]
     fn extra_usage_is_reported_once_and_on_change() {
         let (mut a, out) = replay(CONTROLS);
@@ -2460,8 +2422,7 @@ mod tests {
         assert_eq!(used, [2.5]);
     }
 
-    /// The recording is a plan account signed in with no key: its turns are at list price. A
-    /// key in `init` makes them metered, and an exit forgets both.
+    /// Checks that each turn says how the process is paid for.
     #[test]
     fn each_turn_says_how_the_process_is_paid_for() {
         use crate::spend::Billing;
@@ -2723,8 +2684,7 @@ mod tests {
             && matches!(e.event, Event::ControlResult { error: None, .. })));
     }
 
-    /// Claude's card offers Stop turn; answering it denies with `interrupt` and the error
-    /// result that follows ends the turn Interrupted, not Failed. Deny alone does not.
+    /// Checks that stopping a turn on an approval ends the turn Interrupted.
     #[test]
     fn stop_turn_on_an_approval_ends_the_turn_interrupted() {
         for (decision, expected) in [
@@ -2758,9 +2718,7 @@ mod tests {
         }
     }
 
-    /// 2026-10-11: a retry refused for the account's limit ends with a 429 `result` and no
-    /// `rate_limit_event`; the result itself raises the rate limit, with the reset when it has one.
-    /// Any other failure (a 529 overload) does not.
+    /// Checks that a turn refused for the account's limit raises a rate limit.
     #[test]
     fn a_turn_refused_for_the_limit_raises_a_rate_limit() {
         let limited = |frame: Value| {
@@ -2885,8 +2843,7 @@ mod tests {
         }
     }
 
-    /// Read of an image file answers with a base64 image block (live, 2026-11-02): it becomes a
-    /// transient `ToolImage` for that item, ahead of its completion, which keeps the `[image]` text.
+    /// Checks that a tool-result image becomes a transient `ToolImage`.
     #[test]
     fn a_tool_result_image_becomes_a_transient_tool_image() {
         let mut a = ClaudeAdapter::new();
@@ -3499,10 +3456,7 @@ mod tests {
             .collect()
     }
 
-    /// A backgrounded sub-agent known only from `task_started` or its launch result (Claude sent
-    /// no `background_tasks_changed` for it) still counts as a running task until its
-    /// notification, so a delegated worker with one is never paused as idle; one the task list
-    /// does carry is counted once.
+    /// Checks that a sub-agent missing from the task list still counts as a running task.
     #[test]
     fn a_backgrounded_sub_agent_the_task_list_lacks_is_still_a_running_task() {
         let ids = |out: &[Envelope]| task_lists(out).last().map(|l| l.len());
@@ -3541,11 +3495,7 @@ mod tests {
         assert_eq!(ids(&a.on_exit(Some(1))), Some(0));
     }
 
-    /// Claude Code 2.1.346 in a trusted folder, headless: an `Agent` call with `isolation:
-    /// "remote"` is accepted and runs as a local sub-agent (`task_type: local_agent`, spawned
-    /// and completed once in the stats), so its tool calls reach `can_use_tool`. The adapter reads
-    /// that start as an ordinary local sub-agent. The delegated-worker gate's safety rests on this
-    /// (and on the input check in `authority::decide` for a CLI that behaves otherwise).
+    /// Checks that a remote-isolation call is read as a local sub-agent.
     #[test]
     fn a_remote_isolation_call_is_read_as_a_local_sub_agent() {
         let rec: Value = serde_json::from_str(include_str!(
@@ -3583,7 +3533,7 @@ mod tests {
         );
     }
 
-    /// The command list a frame announced, as (name, kind), if it announced one.
+    /// Returns the command list a frame announced, if any.
     fn announced(out: &[Envelope]) -> Option<Vec<(String, AgentCommandKind)>> {
         out.iter().find_map(|e| match &e.event {
             Event::CommandsChanged { commands } => {
@@ -3644,7 +3594,7 @@ mod tests {
         );
     }
 
-    /// The tool id each task in the newest task list carries.
+    /// Returns the tool id each task in the newest task list carries.
     fn listed_tools(out: &[Envelope]) -> Vec<(String, Option<String>)> {
         task_lists(out)
             .last()
@@ -3990,7 +3940,7 @@ mod tests {
         .to_string()
     }
 
-    /// The `ItemStarted` envelopes for `id`, as their kinds.
+    /// Returns the kinds of the `ItemStarted` envelopes for `id`.
     fn starts(out: &[Envelope], id: &str) -> Vec<ItemKind> {
         out.iter()
             .filter(|e| e.item.as_deref() == Some(id))
@@ -4306,8 +4256,7 @@ mod tests {
         assert!(!argv.iter().any(|x| x.contains("dangerously")));
     }
 
-    /// A live `setMode` to bypass is a no-op on a process not launched with it: entering it is
-    /// a resumed restart in that mode. Leaving it is a plain live request.
+    /// Checks that entering bypass restarts the process and leaving it does not.
     #[test]
     fn entering_bypass_restarts_the_process_and_leaving_it_does_not() {
         let mut a = ClaudeAdapter::new();
@@ -4432,7 +4381,7 @@ mod tests {
     const W0_TOUCH: &str =
         include_str!("../../../tests/fixtures/real/claude/thinking-and-touch.jsonl");
 
-    /// Every frame the CLI sent in a recording, fed in order.
+    /// Feeds every frame of a recording to a new adapter and returns the events.
     fn replay_w0(fixture: &str) -> Vec<Envelope> {
         let mut a = ClaudeAdapter::new();
         stdout_frames(fixture, Malformed::Skip)
@@ -4441,8 +4390,7 @@ mod tests {
             .collect()
     }
 
-    /// Recorded frames of `--thinking-display summarized` on 2.1.293: each
-    /// thinking block is one reasoning item that goes Streaming → Complete with non-empty text.
+    /// Checks that thinking blocks stream then complete with their text.
     #[test]
     fn w0_thinking_blocks_stream_then_complete_with_their_text() {
         let out = replay_w0(W0_TOUCH);
@@ -4492,7 +4440,7 @@ mod tests {
         }
     }
 
-    /// A signature-only thinking block (Claude withholding its thinking) closes Unavailable.
+    /// Checks that a thinking block with no text is unavailable.
     #[test]
     fn a_thinking_block_with_no_text_is_unavailable() {
         let mut a = ClaudeAdapter::new();
@@ -4523,7 +4471,7 @@ mod tests {
         assert!(matches!(stop[1].event, Event::ItemCompleted { .. }));
     }
 
-    /// The version gate and the refusal check behind `--thinking-display summarized`.
+    /// Checks that the thinking-display gate follows known versions.
     #[test]
     fn thinking_display_is_gated_on_known_versions() {
         assert_eq!(parse_version("2.1.293 (Claude Code)"), Some((2, 1, 293)));
@@ -4554,9 +4502,7 @@ mod tests {
         assert_eq!(THINKING_DISPLAY_ARGS, ["--thinking-display", "summarized"]);
     }
 
-    /// Session and always scope are the app's. Whatever Claude suggests (the frame offers
-    /// `addRules`, `addDirectories` and `setMode acceptEdits`), every allow is a plain allow with
-    /// no `updatedPermissions`, so Claude's mode and settings files are never changed.
+    /// Checks that allowing for a session or always sends no updated permissions.
     #[test]
     fn allow_for_session_and_always_send_no_updated_permissions() {
         let frame = W0_TOUCH

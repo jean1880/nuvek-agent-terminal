@@ -1,6 +1,6 @@
 pub const MAX_AGENT_LINE_BYTES: usize = 128 << 20;
 
-/// One thing [`LineSplitter::next_line`] found.
+/// One thing the line splitter found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Line {
     Text(Vec<u8>),
@@ -24,8 +24,7 @@ impl LineSplitter {
         }
     }
 
-    /// Takes bytes off the front of `chunk` up to the next thing to report; `None` once the
-    /// chunk is used up.
+    /// Takes bytes from `chunk` up to the next thing to report.
     pub fn next_line(&mut self, chunk: &mut &[u8]) -> Option<Line> {
         while !chunk.is_empty() {
             let newline = chunk.iter().position(|b| *b == b'\n');

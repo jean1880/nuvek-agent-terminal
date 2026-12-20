@@ -39,13 +39,12 @@ fn untrusted(message: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::WorkspaceUntrusted, message)
 }
 
-/// The branch a worker's lease is on.
+/// Returns the branch a worker's lease is on.
 fn lease_branch(worker: &WorkerId) -> String {
     format!("agent-terminal/{worker}")
 }
 
-/// Whether `path` (absolute, no `..`) reaches no symlink: the canonical form of its longest
-/// existing ancestor is that ancestor itself.
+/// Returns whether `path` reaches no symlink.
 fn no_symlink_component(path: &Path) -> bool {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return false;
@@ -59,14 +58,12 @@ fn no_symlink_component(path: &Path) -> bool {
     }
 }
 
-/// A worktree path that would put the child where the sensitive-file list applies (inside a
-/// `.git`, an agent config directory, …).
+/// Returns whether a worktree path falls where the sensitive-file list applies.
 fn sensitive_location(path: &Path) -> bool {
     crate::tool_policy::sensitive_anywhere(path, None)
 }
 
-/// Physical containment: the worktree is neither inside the source tree nor holds it, has no
-/// symlink on its path, and is in no sensitive location.
+/// Checks the worktree's physical location against the source tree.
 fn check_location(source: &Path, path: &Path) -> Result<(), ToolError> {
     if !no_symlink_component(path) {
         return Err(untrusted("the worktree path goes through a symlink"));
@@ -82,8 +79,7 @@ fn check_location(source: &Path, path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Whether `tree` has uncommitted or untracked changes (ignored files do not count: they never
-/// reach the child either way). A tree git cannot read is reported as changed.
+/// Returns whether `tree` has uncommitted or untracked changes.
 fn has_changes(tree: &Path) -> bool {
     git_raw(
         tree,
@@ -104,8 +100,7 @@ fn head_of(tree: &Path) -> Result<String, String> {
     .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
 }
 
-/// At acceptance: the source repository (the caller's main working tree), the explicit committed
-/// base, the branch `agent-terminal/<worker>` (unused and valid) and the default worktree path.
+/// Plans a lease from the source repository, base commit, branch and path.
 pub(crate) fn plan_lease(
     caller_tree: &Path,
     base: &str,
@@ -132,10 +127,7 @@ pub(crate) fn plan_lease(
     })
 }
 
-/// Creates the planned worktree on its new branch at the base commit, then proves it: canonical,
-/// no symlink on the way, outside the source tree, `HEAD == base_commit`, on its branch. A
-/// worktree that fails the proof after creation is never removed: the error carries its path
-/// (`retained_worktree`) and branch so the UI can show it as retained work.
+/// Creates the planned worktree and proves it.
 pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError> {
     check_location(&plan.source_repo, &plan.path)?;
     worktree::add(
@@ -172,8 +164,7 @@ pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError>
     Ok(lease)
 }
 
-/// Before every relaunch: the worktree is still a real directory at its canonical path, still a
-/// linked worktree of the source repository, still on its branch, and still where it may be.
+/// Verifies a lease's worktree before a relaunch.
 pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
     let meta = std::fs::symlink_metadata(&lease.worktree)
         .map_err(|e| untrusted(format!("the worktree is gone: {e}")))?;
@@ -202,8 +193,7 @@ pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// After close: removes the worktree only when it is clean (nothing uncommitted, untracked or
-/// ignored) and no tab is open in it. Never forced; the branch is kept.
+/// Removes the worktree after close only when it is clean and no tab is in it.
 pub(crate) fn cleanup_if_clean(
     lease: &WorktreeLease,
     tab_open_in: bool,
@@ -230,7 +220,7 @@ pub(crate) fn cleanup_if_clean(
     Ok(Cleanup::Removed)
 }
 
-/// The lease as the authority scope it grants.
+/// Returns the authority scope a lease grants.
 pub(crate) fn scope(lease: &WorktreeLease) -> WorkspaceScope {
     WorkspaceScope::Lease {
         source_repo: lease.source_repo.to_string_lossy().into_owned(),
@@ -246,7 +236,7 @@ mod tests {
     use agent_kit::test_support::git;
     use std::fs;
 
-    /// `<tmp>/work/main` with two commits; `None` without git.
+    /// Makes a temporary repository with two commits, or `None` without git.
     fn new_repo() -> Option<(tempfile::TempDir, PathBuf)> {
         if !agent_kit::git::git_installed() {
             return None;

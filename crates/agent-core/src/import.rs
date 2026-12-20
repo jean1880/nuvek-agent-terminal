@@ -14,8 +14,7 @@ pub const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
 
 pub const AGY_REPLIES_NOTICE: &str = "Antigravity keeps its replies in its own format; only your prompts are shown here. agy still has the full conversation when you continue.";
 
-/// Imports a Claude Code transcript held in memory. See the module notes; for a large file feed
-/// lines to a [`ClaudeImporter`] instead.
+/// Imports a Claude Code transcript held in memory.
 pub fn claude_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Envelope> {
     let mut importer = ClaudeImporter::new();
     for line in lines {
@@ -24,8 +23,7 @@ pub fn claude_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<En
     importer.finish()
 }
 
-/// Renders agy's prompt history (oldest first) as one turn per prompt, then one `Notice` that the
-/// replies are not shown. Empty rows are skipped; no prompts at all gives no envelopes.
+/// Renders agy's prompt history as one turn per prompt.
 pub fn agy_prompts(rows: &[(String, Option<i64>)]) -> Vec<Envelope> {
     let mut out = Vec::new();
     for (i, (text, at)) in rows.iter().enumerate() {
@@ -62,7 +60,7 @@ pub fn codex_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Env
     importer.finish()
 }
 
-/// Streaming form of [`codex_transcript`]: push lines one at a time, then [`finish`](Self::finish).
+/// Streaming importer for an OpenAI Codex transcript.
 pub struct CodexImporter {
     adapter: CodexAdapter,
     sink: ImportSink,
@@ -336,9 +334,7 @@ impl CodexImporter {
     }
 }
 
-/// What both transcript importers keep: the envelopes so far, the item ids seen (a repeated
-/// start is dropped, and so is content or a completion for an item never started), the tool
-/// items still waiting for a result, and the item cap. Turn handling stays with each importer.
+/// The envelopes and item state both transcript importers keep.
 #[derive(Default)]
 struct ImportSink {
     out: Vec<Envelope>,
@@ -358,7 +354,7 @@ impl ImportSink {
         }
     }
 
-    /// The end of a turn no record closed itself.
+    /// Ends a turn no record closed itself.
     fn end_turn(&mut self, state: TurnState) {
         let mut end = turn_completed(state);
         end.at = self.last_at;
@@ -377,9 +373,7 @@ impl ImportSink {
             .is_some_and(|e| matches!(e.event, Event::TurnCompleted { .. }))
     }
 
-    /// Records an item start, content or completion and says whether to keep it: a repeated
-    /// start (a resumed transcript replays frames) and content or a completion for an item never
-    /// started are not kept, and a completion's output is cut. Any other event is not kept.
+    /// Records an item event and returns whether to keep it.
     fn absorb_item(&mut self, env: &mut Envelope) -> bool {
         match &mut env.event {
             Event::ItemStarted { kind, .. } => {
@@ -446,8 +440,7 @@ impl ImportSink {
         }
     }
 
-    /// Trims to [`MAX_IMPORTED_ITEMS`] once twice that many items are held, so memory stays
-    /// bounded for a huge transcript.
+    /// Trims the held envelopes once they pass the item cap.
     fn cap_if_needed(&mut self) {
         if self.items > 2 * MAX_IMPORTED_ITEMS {
             self.dropped += cap(&mut self.out, MAX_IMPORTED_ITEMS);
@@ -463,7 +456,7 @@ impl ImportSink {
     }
 }
 
-/// Streaming form of [`claude_transcript`]: push lines one at a time, then [`finish`](Self::finish).
+/// Streaming importer for a Claude Code transcript.
 pub struct ClaudeImporter {
     adapter: ClaudeAdapter,
     sink: ImportSink,
@@ -624,8 +617,7 @@ impl ClaudeImporter {
             .push(Envelope::new(Event::TurnStarted { model: None }));
     }
 
-    /// Settles tool calls that never got a result, then ends the turn. Background sub-agents
-    /// outlive their turn.
+    /// Settles unanswered tool calls and ends the turn.
     fn close_turn(&mut self) {
         let (keep, settle): (Vec<String>, Vec<String>) = std::mem::take(&mut self.sink.open_tools)
             .into_iter()
@@ -652,9 +644,7 @@ impl ClaudeImporter {
         self.sink.settle(open);
     }
 
-    /// `<task-notification>…<tool-use-id>T</tool-use-id>…<status>S</status>…</task-notification>`:
-    /// completes item `T` with the task's `<result>` (its final report), else its `<summary>`.
-    /// A notification for an item this import never saw is dropped.
+    /// Handles a `<task-notification>` record, completing its item.
     fn task_notification(&mut self, text: &str) {
         let Some(id) = between(text, "<tool-use-id>", "</tool-use-id>").map(str::trim) else {
             return;
@@ -738,7 +728,7 @@ fn turn_completed(state: TurnState) -> Envelope {
     })
 }
 
-/// A prompt as the live session stores it: `ItemStarted{UserMessage}` then a snapshot.
+/// Pushes a prompt as the live session stores it.
 fn push_user_message(out: &mut Vec<Envelope>, id: String, text: &str) {
     out.push(
         Envelope::new(Event::ItemStarted {
@@ -766,8 +756,7 @@ fn count_items(out: &[Envelope]) -> usize {
     out.iter().filter(|e| is_item_start(e)).count()
 }
 
-/// Drops the oldest envelopes so at most `keep` item starts remain, preferring to cut between
-/// turns. Returns how many items were dropped. Later events of a dropped item are removed too.
+/// Drops the oldest envelopes so at most `keep` item starts remain.
 fn cap(out: &mut Vec<Envelope>, keep: usize) -> usize {
     let total = count_items(out);
     if total <= keep {
@@ -803,8 +792,7 @@ fn cap(out: &mut Vec<Envelope>, keep: usize) -> usize {
     dropped
 }
 
-/// After capping: a leading notice for what was left out, and a turn start if the cut landed
-/// inside a turn (the turn's own `TurnCompleted` is still there).
+/// Adds the leading notice and turn start after capping.
 fn finish_cap(out: &mut Vec<Envelope>, dropped: usize) {
     if dropped == 0 {
         return;
@@ -832,7 +820,7 @@ fn truncate_chars(s: &mut String, max: usize) {
     }
 }
 
-/// Text of a user message `content`: a string, or the text of each block (an image is marked).
+/// Returns the text of a user message's `content`.
 fn user_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -875,7 +863,7 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
     Some(&text[start..end])
 }
 
-/// `<command-name>/x</command-name>…<command-args>y</command-args>` as the typed `/x y`.
+/// Reads a slash-command record as the typed command.
 fn slash_command(text: &str) -> Option<String> {
     let name = between(text, "<command-name>", "</command-name>")?.trim();
     if name.is_empty() {
@@ -1121,8 +1109,7 @@ mod tests {
         assert!(o.chars().count() < MAX_TOOL_OUTPUT_CHARS + 40);
     }
 
-    /// A background `Agent` call as Claude 2.1.29x records it (ids shortened): the call, the
-    /// immediate "launched" result, a reply, a later prompt, then the task-notification record.
+    /// Builds a transcript holding a background `Agent` call.
     fn background_agent_transcript(notify: bool) -> Vec<String> {
         let mut lines = vec![
             r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"review it"}}"#.to_owned(),

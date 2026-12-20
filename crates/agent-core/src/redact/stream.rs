@@ -20,7 +20,7 @@ pub const KEEP_CAPACITY: usize = 4096;
 
 const JUDGE_EVERY_PUSH_UP_TO: usize = 4096;
 
-/// What the sanitiser may hold.
+/// Limits on what the sanitiser may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub per_stream_bytes: usize,
@@ -38,8 +38,7 @@ impl Default for Limits {
     }
 }
 
-/// A stream's identity: worker, process generation, item and stream. Fields of any length
-/// are accepted; the sanitiser stores a bounded encoding of each ([`MAX_KEY_FIELD_BYTES`]).
+/// A stream's identity: worker, generation, item and stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct StreamKey {
     pub worker: String,
@@ -57,7 +56,7 @@ pub struct Published {
     pub overflowed: bool,
 }
 
-/// Marks a withholding for want of room, once per spot.
+/// Marks a withholding for want of room.
 fn notice(p: &mut Published) {
     if !p.text.ends_with(WITHHELD_NOTICE) {
         p.text.push_str(WITHHELD_NOTICE);
@@ -65,7 +64,7 @@ fn notice(p: &mut Published) {
     p.overflowed = true;
 }
 
-/// Where the PEM stage is.
+/// The state of the PEM stage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Pem {
     #[default]
@@ -88,8 +87,7 @@ struct Stream {
     carry: Vec<u8>,
 }
 
-/// The length of the longest proper prefix of `marker` that `text` ends with. `marker` is
-/// ASCII, so the split is a char boundary.
+/// Returns the length of the longest prefix of `marker` that `text` ends with.
 fn partial_marker(text: &str, marker: &str) -> usize {
     (1..marker.len())
         .rev()
@@ -97,7 +95,7 @@ fn partial_marker(text: &str, marker: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// `text` in pieces of at most [`PIECE_BYTES`], split on char boundaries.
+/// Splits `text` into pieces on character boundaries.
 fn pieces(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
@@ -115,7 +113,7 @@ fn pieces(text: &str) -> impl Iterator<Item = &str> {
 }
 
 impl Stream {
-    /// What this stream holds, by capacity.
+    /// Returns the bytes this stream holds, by capacity.
     fn retained(&self) -> usize {
         self.pem_tail.capacity() + self.line.capacity() + self.carry.capacity()
     }
@@ -125,7 +123,7 @@ impl Stream {
         self.pem_tail.len() + self.line.len() - self.cut + self.carry.len()
     }
 
-    /// Nothing pending: a fresh stream would behave the same, so the entry can go.
+    /// Returns whether nothing is pending.
     fn is_idle(&self) -> bool {
         self.pem == Pem::Outside
             && !self.discarding
@@ -187,7 +185,7 @@ impl Stream {
         self.discarding = true;
     }
 
-    /// The PEM stage: `chunk`'s contribution to `redact_pem_blocks` of the whole stream.
+    /// Runs the PEM stage over `chunk`.
     fn pem_pass(&mut self, chunk: &str) -> String {
         let mut buf = std::mem::take(&mut self.pem_tail);
         buf.push_str(chunk);
@@ -224,7 +222,7 @@ impl Stream {
         }
     }
 
-    /// The line stage: takes PEM output, publishes what is safe.
+    /// Runs the line stage, publishing what is safe.
     fn lines(&mut self, text: &str, budget: usize, p: &mut Published) {
         for (i, segment) in text.split('\n').enumerate() {
             if i > 0 {
@@ -319,9 +317,7 @@ impl Stream {
         self.cut = cut;
     }
 
-    /// Ends the stream: a partial character becomes U+FFFD, a partial PEM marker outside a
-    /// block is plain text, and the last line is published whole. A sealed stream publishes
-    /// nothing more.
+    /// Ends the stream, publishing its last line.
     fn finish(mut self, p: &mut Published) {
         if self.sealed {
             return;
@@ -339,8 +335,7 @@ impl Stream {
     }
 }
 
-/// Decodes `bytes` after `carry` like `String::from_utf8_lossy` would decode the whole byte
-/// stream, returning the text and the incomplete character left at the end.
+/// Decodes `bytes` after `carry` as lossy UTF-8.
 fn decode(mut carry: Vec<u8>, bytes: &[u8]) -> (String, Vec<u8>) {
     carry.extend_from_slice(bytes);
     let mut out = String::new();
@@ -366,12 +361,7 @@ fn decode(mut carry: Vec<u8>, bytes: &[u8]) -> (String, Vec<u8>) {
     }
 }
 
-/// Publishes streamed text per stream, never ahead of what [`redact`] would mask. See the
-/// module documentation for the invariant and its conservative divergences.
-///
-/// Stream identity is the sanitiser's own bounded copy of the [`StreamKey`], compared by equality in both
-/// tables (see [`MAX_KEY_FIELD_BYTES`]); a caller's `Hash` is never trusted to tell streams
-/// apart.
+/// Publishes streamed text per stream.
 #[derive(Debug)]
 pub struct StreamSanitiser {
     streams: HashMap<BoundedKey, Stream>,
@@ -450,24 +440,22 @@ impl StreamSanitiser {
         }
     }
 
-    /// Bytes all streams retain now, by buffer capacity.
+    /// Returns the bytes all streams retain now.
     pub fn retained_bytes(&self) -> usize {
         self.retained
     }
 
-    /// Streams holding state (something pending, overflowed or sealed).
+    /// Returns the number of streams holding state.
     pub fn open_streams(&self) -> usize {
         self.streams.len()
     }
 
-    /// More streams were refused than could be remembered: from now on every stream without
-    /// state is withheld. Surface it as an error and start a new sanitiser for new work.
+    /// Returns whether too many streams were refused to remember.
     pub fn saturated(&self) -> bool {
         self.saturated
     }
 
-    /// Runs `f` on `key`'s stream with its byte budget; keeps the entry only if it holds
-    /// something, and refuses a new stream that needs an entry when none is free.
+    /// Runs `f` on a key's stream within its byte budget.
     fn feed(
         &mut self,
         key: &StreamKey,
@@ -526,8 +514,7 @@ impl StreamSanitiser {
         p
     }
 
-    /// [`StreamSanitiser::push`] for raw bytes, which may split a character anywhere or not
-    /// be UTF-8 at all (decoded as `String::from_utf8_lossy` would decode the whole stream).
+    /// Adds raw bytes to `key`'s stream.
     pub fn push_bytes(&mut self, key: &StreamKey, chunk: &[u8]) -> Published {
         let mut p = Published::default();
         self.feed(key, chunk.len(), &mut p, |s, budget, p| {
@@ -548,8 +535,7 @@ impl StreamSanitiser {
         p
     }
 
-    /// Abandons `key`'s stream: nothing not yet published ever is. `withheld_bytes` counts
-    /// what was dropped.
+    /// Abandons `key`'s stream.
     pub fn cancel(&mut self, key: &StreamKey) -> Published {
         let mut p = Published::default();
         self.refused.remove(&self.id(key));
@@ -559,9 +545,7 @@ impl StreamSanitiser {
         p
     }
 
-    /// Replaces `key`'s stream with a provider's snapshot of the whole item so far: the state
-    /// built from earlier deltas is dropped and `full_text` is pushed into a fresh stream. The
-    /// result has `replace` set; its text is everything now published for the stream.
+    /// Replaces `key`'s stream with a provider's snapshot.
     pub fn replace_snapshot(&mut self, key: &StreamKey, full_text: &str) -> Published {
         self.refused.remove(&self.id(key));
         self.take(key);
@@ -580,8 +564,7 @@ mod tests {
     const PEM: &str =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----";
 
-    /// Representative text for every rule family, and a fragment each must not leak. Fake
-    /// values in real shapes; none is a live credential.
+    /// Returns representative text for every rule family.
     fn fixtures() -> Vec<(String, &'static str)> {
         let aws = "AKIAIOSFODNN7EXAMPLE";
         vec![
@@ -734,8 +717,7 @@ mod tests {
             .collect()
     }
 
-    /// Pushes `chunks` into one stream, checking after every call that what is published is
-    /// a prefix of `redact` of the whole, and returns everything published.
+    /// Pushes chunks into one stream and returns everything published.
     fn run(chunks: &[&str]) -> String {
         let whole: String = chunks.concat();
         let expected = redact(&whole);
@@ -756,7 +738,7 @@ mod tests {
         published
     }
 
-    /// A distinct stream key per number.
+    /// Builds a distinct stream key per number.
     fn sk(n: u32) -> StreamKey {
         StreamKey {
             item: n.to_string(),
@@ -829,9 +811,7 @@ mod tests {
         }
     }
 
-    /// Blanks or a two-byte separator between a secret's name and its value: cut anywhere,
-    /// the stream still publishes exactly `redact`, and never the value. (Not in `fixtures()`,
-    /// whose outputs `BASELINE` freezes from before these shapes were masked.)
+    /// Checks that spaced and two-byte assignments stream like `redact`.
     #[test]
     fn spaced_and_two_byte_assignments_stream_like_redact() {
         for (text, leaked) in [
@@ -852,9 +832,7 @@ mod tests {
         }
     }
 
-    /// Unquoted `name: value` runs to the line end or a comment, quoted values honour escapes,
-    /// blanks after `Bearer` and a separator attached to a program: cut at any byte offset, once
-    /// or twice, the stream publishes exactly `redact`, and never the value.
+    /// Checks that long, escaped and attached values stream like `redact`.
     #[test]
     fn line_long_escaped_and_attached_values_stream_like_redact() {
         for (text, leaked) in [
@@ -952,7 +930,7 @@ mod tests {
         }
     }
 
-    /// A tiny deterministic generator (no new dependency for property tests).
+    /// A tiny deterministic random number generator.
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self, n: usize) -> usize {
@@ -976,9 +954,7 @@ mod tests {
         at.windows(2).map(|w| &text[w[0]..w[1]]).collect()
     }
 
-    /// Random text from the pieces every rule reacts to, under random chunkings: the published
-    /// text is a prefix of `redact` at every step and equal to it at the end. This is the check
-    /// on the claim that a closed prefix cannot change.
+    /// Checks that random rule text never publishes ahead of `redact`.
     #[test]
     fn random_rule_soup_never_publishes_ahead_of_redact() {
         const PIECES: &[&str] = &[
@@ -1238,7 +1214,7 @@ mod tests {
         assert_eq!(s.finish(&sk(0)).text, held);
     }
 
-    /// Regression: a partial PEM marker or UTF-8 character counted against no limit.
+    /// Checks that partial markers and characters count against the limits.
     #[test]
     fn partial_markers_and_characters_count_against_the_limits() {
         let mut s: StreamSanitiser = StreamSanitiser::new(limits(0, 0));
@@ -1263,7 +1239,7 @@ mod tests {
         assert!(s.retained_bytes() > 0);
     }
 
-    /// Regression: 64 full streams plus a partial marker on another key went past 4 MiB.
+    /// Checks that the aggregate bound holds across every buffer.
     #[test]
     fn the_aggregate_bound_holds_across_every_buffer() {
         let mut s: StreamSanitiser = StreamSanitiser::default();
@@ -1280,7 +1256,7 @@ mod tests {
         assert_eq!(s.finish(&sk(3)).text, full);
     }
 
-    /// Regression: finished lines kept their buffers and every key kept an entry.
+    /// Checks that idle streams release their entry and buffer.
     #[test]
     fn idle_streams_release_their_entry_and_buffer() {
         let mut s: StreamSanitiser = StreamSanitiser::new(Limits {
@@ -1332,7 +1308,7 @@ mod tests {
         assert_eq!(out, "****0123\n");
     }
 
-    /// Regression: refused and open-stream tables cloned keys of any size.
+    /// Checks that a huge key is stored bounded.
     #[test]
     fn a_huge_key_is_stored_bounded() {
         let mut s: StreamSanitiser = StreamSanitiser::new(Limits {
@@ -1370,9 +1346,7 @@ mod tests {
         field(&key.worker) + field(&key.item) + field(&key.stream) + 8
     }
 
-    /// Regression: identity came from the caller's `Hash`, so keys could alias. Keys that
-    /// share everything a weak identity might look at (a long common prefix and the same
-    /// length) stay separate streams: one's cancel or seal never touches the other.
+    /// Checks that keys differing only late never share state.
     #[test]
     fn keys_that_differ_only_late_never_share_state() {
         let long = |last: char| StreamKey {
@@ -1420,7 +1394,7 @@ mod tests {
         }
     }
 
-    /// Regression: saturation republished the notice on every later call.
+    /// Checks that saturation is noticed once, then silent.
     #[test]
     fn saturation_is_noticed_once_then_silent() {
         let mut s: StreamSanitiser = StreamSanitiser::new(Limits {
@@ -1438,7 +1412,7 @@ mod tests {
         }
     }
 
-    /// Regression: one huge chunk was copied whole before the limits applied.
+    /// Checks that one huge chunk is consumed in bounded pieces.
     #[test]
     fn one_huge_chunk_is_consumed_in_bounded_pieces() {
         let mut s: StreamSanitiser = StreamSanitiser::default();

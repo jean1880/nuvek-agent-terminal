@@ -1,9 +1,6 @@
 use tracing::debug;
 
-/// `run_capture` (in the app's `utils.rs`) for a command already built — for callers that also set
-/// its environment. `name` is how errors refer to it.
-///
-/// Blocking: call it off the main thread.
+/// Runs a built command with a timeout and captures its output.
 pub fn run_command(
     cmd: std::process::Command,
     name: &str,
@@ -12,8 +9,7 @@ pub fn run_command(
     run(cmd, name, timeout_secs, false, None)
 }
 
-/// [`run_command`] with `input` written to the command's stdin (from a thread of its own, so a
-/// command that writes before it reads never deadlocks), then closed.
+/// Runs a command with `input` written to its stdin.
 pub fn run_command_with_input(
     cmd: std::process::Command,
     name: &str,
@@ -23,10 +19,7 @@ pub fn run_command_with_input(
     run(cmd, name, timeout_secs, false, Some(input))
 }
 
-/// [`run_command`] for a command whose own children must not outlive a timeout (the hooks and
-/// signing helpers `git commit` starts): it runs in a process group of its own, and on timeout
-/// the whole group is killed before the command is reaped, so the group id cannot yet belong to
-/// anything else.
+/// Runs a command in its own process group, killing the whole group on timeout.
 pub fn run_command_in_group(
     cmd: std::process::Command,
     name: &str,
@@ -35,9 +28,7 @@ pub fn run_command_in_group(
     run(cmd, name, timeout_secs, true, None)
 }
 
-/// [`run_command_in_group`] keeping at most `cap` bytes of each of stdout and stderr: what comes
-/// after is read and dropped, so a command that prints without end costs its timeout, never
-/// memory. For output another machine controls.
+/// Runs a command in its own process group, keeping at most `cap` bytes of each output.
 pub fn run_command_in_group_capped(
     cmd: std::process::Command,
     name: &str,
@@ -47,8 +38,7 @@ pub fn run_command_in_group_capped(
     run_capped(cmd, name, timeout_secs, true, cap, None).map(|(output, _)| output)
 }
 
-/// [`run_command`] keeping at most `cap` bytes of each of stdout and stderr, as
-/// [`run_command_in_group_capped`] does, also saying how many of stdout's newlines were dropped.
+/// Runs a command keeping at most `cap` bytes of each output and counting dropped newlines.
 pub fn run_command_capped(
     cmd: std::process::Command,
     name: &str,
@@ -241,8 +231,7 @@ mod tests {
         }
     }
 
-    /// Output past the cap is read and dropped: the command is not blocked, and the bytes kept
-    /// are the first ones.
+    /// Checks that a capped run keeps only the first bytes.
     #[test]
     fn a_capped_run_keeps_only_the_first_bytes() {
         let mut cmd = std::process::Command::new("sh");
@@ -256,7 +245,7 @@ mod tests {
         assert_eq!(out.stderr, b"done\n");
     }
 
-    /// Kills the holder when the test ends, however it ends.
+    /// Kills the holder process when dropped.
     struct Holder(i32);
     impl Drop for Holder {
         fn drop(&mut self) {
@@ -264,10 +253,7 @@ mod tests {
         }
     }
 
-    /// A background job holds the command's stdout and stderr open and never
-    /// writes. Once `run_command` has returned, both drain threads must exit
-    /// on their own (they cannot be woken by output), while the holder is
-    /// still alive.
+    /// Checks that a silent background holder does not keep the drains alive.
     #[test]
     fn a_silent_background_holder_does_not_keep_the_drains_alive() {
         let mut cmd = std::process::Command::new("sh");

@@ -9,7 +9,7 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    /// `input` split into plain words and `#tag` terms.
+    /// Splits `input` into plain words and `#tag` terms.
     pub fn parse(input: &str) -> Self {
         let mut query = Self::default();
         for word in input
@@ -28,20 +28,18 @@ impl SearchQuery {
         query
     }
 
-    /// The plain words, joined by single spaces: what is matched as text, and what message
-    /// search looks for.
+    /// Returns the plain words joined by single spaces.
     pub fn text(&self) -> String {
         self.words.join(" ")
     }
 
-    /// Nothing to filter by: no word and no tag.
+    /// Returns whether there is no word and no tag.
     pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.tags.is_empty()
     }
 }
 
-/// `input`'s plain words ([`SearchQuery::parse`]; tag terms are left out) as an FTS5 `MATCH`
-/// expression; `None` when they hold nothing to look for.
+/// Compiles the plain words of `input` into an FTS5 `MATCH` expression.
 pub fn compile(input: &str) -> Option<String> {
     let terms: Vec<String> = SearchQuery::parse(input)
         .words

@@ -13,7 +13,7 @@ pub const APPROVAL_OPTIONS: [crate::event::Decision; 4] = [
     crate::event::Decision::Deny,
 ];
 
-/// Content fingerprints, never a digest of argument values or resolved credentials.
+/// Returns a content fingerprint of a value.
 pub fn revision(value: &impl Serialize) -> Result<String, &'static str> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(value).map_err(|_| "Could not fingerprint MCP metadata.")?;
@@ -37,7 +37,7 @@ impl jsonschema::Retrieve for NoRetrieval {
     }
 }
 
-/// Compiled once at discovery. Errors deliberately contain no schema or instance text.
+/// A schema compiled once at discovery.
 #[derive(Clone)]
 pub struct CompiledSchema(Arc<jsonschema::Validator>);
 impl CompiledSchema {
@@ -80,10 +80,7 @@ impl CompiledSchema {
     }
 }
 
-/// Cached reference nodes can still expand exponentially during validation. Bound the expanded
-/// graph to 8,192 values and 64 levels, counting repeated edges; reject recursive schemas,
-/// scopes we cannot resolve locally and annotation keywords that revalidate child graphs.
-/// Literal data counts toward size/depth without acquiring schema keyword semantics.
+/// Checks that a schema's expanded reference graph stays within bounds.
 fn bounded_schema_graph(root: &Value) -> Result<(), &'static str> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Context {
@@ -261,7 +258,7 @@ pub struct RegistryTool {
     pub validator: CompiledSchema,
 }
 
-/// Rememberable authority contains identities and revisions, never arguments.
+/// Rememberable authority for a tool, holding identities and revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
@@ -283,7 +280,7 @@ impl Grant {
     }
 }
 
-/// An opaque token binds the displayed call to immutable raw arguments in runner memory.
+/// An opaque token binding a displayed call to its raw arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalStamp {
@@ -313,7 +310,7 @@ pub struct ApprovalCard {
     pub arguments: Value,
 }
 
-/// Carried in Local's Approve.updated_input. Other adapters keep their native semantics.
+/// An approval answer carried in Local's `Approve.updated_input`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalAnswer {
@@ -325,7 +322,7 @@ pub const MAX_TOOL_IMAGE_BASE64: usize = 1024 * 1024;
 
 pub const SHOWN_IMAGE: &str = "[image]";
 
-/// The images [`take_images`] took out of a tool result.
+/// The images taken out of a tool result.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ResultImages {
     pub images: Vec<crate::attachment::ToolImageSource>,
@@ -334,11 +331,7 @@ pub struct ResultImages {
     pub unreadable: usize,
 }
 
-/// Runs `scrub` over `result` with every image block's `data` held aside, then puts it back.
-/// Credential masking replaces text inside strings; run over base64 it would corrupt the image
-/// (and match nothing a credential looks like as text). The data is binary content the server
-/// produced, which only the user is shown ([`take_images`]): it never reaches the model, the
-/// transcript or any redaction, so leaving it unmasked discloses nothing to either.
+/// Runs `scrub` over `result` with image data held aside.
 pub fn scrub_outside_image_data(result: &mut Value, scrub: impl FnOnce(&mut Value)) {
     let mut held = Vec::new();
     if let Some(blocks) = result.get_mut("content").and_then(Value::as_array_mut) {
@@ -360,11 +353,7 @@ pub fn scrub_outside_image_data(result: &mut Value, scrub: impl FnOnce(&mut Valu
     }
 }
 
-/// Takes the image blocks (`{"type":"image","data":<base64>,"mimeType":<mime>}`) out of an MCP
-/// result, before any masking ([`scrub_outside_image_data`]). The first `max` well-formed ones
-/// are returned to be shown to the user and leave [`SHOWN_IMAGE`] for the model; the rest leave
-/// nothing, and a note leading the content says how many were not shown and why, so none is
-/// dropped silently. No base64 is left in `result`.
+/// Takes the image blocks out of an MCP result.
 pub fn take_images(result: &mut Value, max: usize) -> ResultImages {
     use crate::attachment::ToolImageSource;
     let mut out = ResultImages::default();
@@ -427,8 +416,7 @@ pub fn take_images(result: &mut Value, max: usize) -> ResultImages {
     out
 }
 
-/// The caller scrubs first. Whole structured JSON is kept or explicitly omitted; serialized
-/// JSON is never sliced. Resource links are data and are never followed.
+/// Renders an MCP result as text within a reservation.
 pub fn result_text(result: &Value, reservation: usize) -> String {
     let max = reservation.min(crate::local_context::MAX_RESULT_BYTES);
     let mut content = Vec::new();
@@ -677,7 +665,7 @@ impl ResolvedTool {
         }
     }
 
-    /// A delegation tool, under its own fixed name.
+    /// Builds a delegation tool under its fixed name.
     pub fn delegation(tool: crate::delegation::ToolName) -> Self {
         Self {
             identity: ToolIdentity::Delegation {
@@ -691,13 +679,13 @@ impl ResolvedTool {
     }
 }
 
-/// A grant is valid for exactly the call that was shown, including its generation and schema.
+/// A grant bound to the exact call that was shown.
 pub struct ApprovalBinding {
     pub stamp: ApprovalStamp,
     pub arguments: Value,
 }
 
-/// A changed executable/environment or a narrower policy ends the current authority.
+/// Returns whether a config change narrows the current authority.
 pub fn narrows(old: &[McpServerConfig], new: &[McpServerConfig]) -> bool {
     fn restrictive(old: ApprovalPolicy, new: ApprovalPolicy) -> bool {
         old != new && (new == ApprovalPolicy::Deny || old == ApprovalPolicy::Allow)
@@ -737,7 +725,7 @@ fn effective_policy(server: &McpServerConfig, tool: &McpToolPolicy) -> ApprovalP
     }
 }
 
-/// Eligibility has already established selection, advertisement and valid arguments.
+/// Decides whether a tool call may run in a mode.
 pub fn gate(server: &McpServerConfig, tool: &McpToolPolicy, mode: Mode, eligible: bool) -> Gate {
     if !eligible
         || !server.enabled

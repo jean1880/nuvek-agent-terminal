@@ -15,8 +15,7 @@ use crate::usage_file::{headroom_of, load_of};
 pub(super) const MAX_MODELS: usize = 64;
 const MAX_EFFORTS: usize = 8;
 
-/// One catalogue model as listed, with its tags when the tag file has an entry for it. A model
-/// whose id is too long to spawn is not listed; an effort too long to pass is left out.
+/// Builds the listing of one catalogue model with its tags.
 pub(super) fn model_info(
     model: &CatalogModel,
     tags: Option<&ModelTags>,
@@ -49,7 +48,7 @@ pub(super) fn model_info(
     })
 }
 
-/// What a profile costs to run, for `capabilities.profiles[].cost`.
+/// Returns what a profile costs to run.
 pub(super) fn profile_cost(profile: &crate::config::Profile, driver: Driver) -> Cost {
     if crate::config::profile_is_free(profile, driver) {
         Cost::Free
@@ -58,10 +57,7 @@ pub(super) fn profile_cost(profile: &crate::config::Profile, driver: Driver) -> 
     }
 }
 
-/// A profile's usage as listed: a Local server with a headroom probe is what the probe read
-/// (`probed`: `low` while its server is busy, `unknown` without a fresh reading), whatever its
-/// cost; otherwise a free one has no quota to burn (`ok`, load 0, no window, whatever its
-/// agent's vendor reads) and a metered one is its agent's `reading`.
+/// Returns a profile's usage as listed.
 pub(super) fn profile_usage(
     cost: Cost,
     reading: Option<Snapshot>,
@@ -77,11 +73,7 @@ pub(super) fn profile_usage(
     }
 }
 
-/// The model id an agy child is launched with: a catalogue model listed with efforts gets its
-/// effort composed into the id ([`CatalogModel::model_id_for`]: `gemini-4-argon` at `high` is
-/// `gemini-4-argon-high`; an effort it does not offer falls back to its default), since agy
-/// refuses a separate `--effort` for such a model. Any other id (already composed, or not in the
-/// catalogue) is passed as given.
+/// Returns the model id an agy child is launched with.
 pub(super) fn agy_launch_model(
     models: &[CatalogModel],
     model: Option<String>,
@@ -96,8 +88,7 @@ pub(super) fn agy_launch_model(
     )
 }
 
-/// `capabilities.limits`: the limits, with the agent processes delegated workers hold now
-/// (`live`) beside the app's cap on them.
+/// Builds the listed limits with the live agent process count.
 pub(super) fn capability_limits(limits: &Limits, live: u32) -> CapabilityLimits {
     CapabilityLimits {
         live_processes: live,
@@ -105,7 +96,7 @@ pub(super) fn capability_limits(limits: &Limits, live: u32) -> CapabilityLimits 
     }
 }
 
-/// An agent's usage as listed at `now`: windows, headroom, load and age. Never the account.
+/// Returns an agent's usage as listed at `now`.
 pub(super) fn usage_info(snap: &Snapshot, now: i64) -> UsageInfo {
     UsageInfo {
         headroom: headroom_of(snap, now),
@@ -198,7 +189,7 @@ mod tests {
         assert!(model_info(&model(Driver::Claude, &"m".repeat(129)), None, None).is_none());
     }
 
-    /// The same Local model id is tagged per server; the source is reported, null without tags.
+    /// Checks that a model's tags follow its profile and report their source.
     #[test]
     fn a_models_tags_follow_its_profile_and_report_their_source() {
         use agent_core::model_tags::TagSource;
@@ -223,8 +214,7 @@ mod tests {
         assert_eq!(v["tags_source"], "user");
     }
 
-    /// A free profile has no quota to burn whatever its vendor's reading says; a metered one
-    /// reports the reading, or nothing without one.
+    /// Checks that a free profile reports ok and no load and a metered one its reading.
     #[test]
     fn a_free_profile_reports_ok_and_no_load_and_a_metered_one_its_reading() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -298,7 +288,7 @@ mod tests {
         assert_eq!(v, "free");
     }
 
-    /// agy refuses `--effort` for its catalogue models: the effort goes into the id.
+    /// Checks that an agy spawn composes its effort into the model id.
     #[test]
     fn an_agy_spawn_composes_its_effort_into_the_model_id() {
         let argon = CatalogModel {
@@ -346,7 +336,7 @@ mod tests {
         assert_eq!(launch(None, Some("high")), None);
     }
 
-    /// The limits list the processes in use and no cap on workers or depth.
+    /// Checks that the limits list the processes in use and no cap.
     #[test]
     fn the_limits_list_the_processes_in_use_and_no_cap() {
         let limits = Limits::default();

@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use gtk4::glib;
 
-/// Capture only a synthetic test window when the QA runner requests artefacts.
+/// Captures a synthetic test window when the QA runner requests artefacts.
 pub fn capture_window(window: &gtk4::Window, name: &str) {
     use gtk4::prelude::*;
     let Some(directory) = std::env::var_os("AGENT_TERMINAL_QA_ARTIFACTS") else {
@@ -29,8 +29,7 @@ pub fn capture_window(window: &gtk4::Window, name: &str) {
     }
 }
 
-/// A session that runs `program` with `extra_args` in `cwd`, in Ask mode, with no model, effort,
-/// resume, hook or delegation: the base every session test changes what it needs on.
+/// Opens a base session that runs `program` with `extra_args` in `cwd`.
 pub fn open_session(
     program: impl Into<String>,
     extra_args: Vec<String>,
@@ -50,15 +49,14 @@ pub fn open_session(
     }
 }
 
-/// Runs `body` with a private main context as the thread default, so every test drives its own
-/// loop and tests running in parallel threads never share a context.
+/// Runs `body` with a private main context as the thread default.
 pub fn in_loop<R>(body: impl FnOnce(&glib::MainContext) -> R) -> R {
     let ctx = glib::MainContext::new();
     ctx.with_thread_default(|| body(&ctx))
         .expect("acquire the test main context")
 }
 
-/// Iterates `ctx` until `cond` holds. Returns false on timeout (`secs`).
+/// Iterates `ctx` until `cond` holds and returns false on timeout.
 pub fn pump_until(ctx: &glib::MainContext, secs: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while !cond() {
@@ -72,11 +70,7 @@ pub fn pump_until(ctx: &glib::MainContext, secs: u64, mut cond: impl FnMut() -> 
     true
 }
 
-/// Iterates `ctx` until `dialog` is open as the user sees it, so a `close()` then does what
-/// Escape or a press outside would: mapped, then two of its frames drawn. libadwaita 1.5 opens a
-/// dialog's sheet on the second frame after it is mapped, and a `close()` before that does
-/// nothing at all (no `closed`, no response, and the sheet still opens); later versions open it
-/// at once. Bounded by the dialog's own frame clock, with `secs` as the timeout (false).
+/// Iterates `ctx` until `dialog` is open as the user sees it.
 pub fn pump_until_dialog_open(ctx: &glib::MainContext, dialog: &adw::Dialog, secs: u64) -> bool {
     use gtk4::prelude::*;
     use std::{cell::Cell, rc::Rc};
@@ -96,12 +90,7 @@ pub fn pump_until_dialog_open(ctx: &glib::MainContext, dialog: &adw::Dialog, sec
 
 static GTK_WARNINGS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
-/// Keeps GTK, Adwaita and GDK warnings and criticals (the layout ones: "Trying to measure ...
-/// for width of 0", "... exceeds ... width", "attempt to allocate ... width -N") while it lives.
-/// Only the domain and message text are kept. GLib lets a log writer be installed once, so the
-/// first guard installs a permanent one that forwards every record to the default writer
-/// unchanged and collects only while a guard is alive. Exclusive: the collection is
-/// process-wide, so starting a guard while another is alive panics (a test bug).
+/// Keeps GTK, Adwaita and GDK warnings and criticals while it lives.
 pub struct GtkWarningCapture {
     _private: (),
 }
@@ -144,7 +133,7 @@ impl GtkWarningCapture {
         Self { _private: () }
     }
 
-    /// The warnings kept since the guard started or this was last called.
+    /// Returns the warnings kept since the guard started or this was last called.
     pub fn take(&self) -> Vec<String> {
         let mut kept = GTK_WARNINGS
             .lock()
@@ -161,16 +150,13 @@ impl Drop for GtkWarningCapture {
     }
 }
 
-/// A widget's minimum size along `orientation` (unconstrained in the other).
+/// Returns a widget's minimum size along `orientation`.
 pub fn min_size(widget: &gtk4::Widget, orientation: gtk4::Orientation) -> i32 {
     use gtk4::prelude::*;
     widget.measure(orientation, -1).0
 }
 
-/// Every mapped `AdwBreakpointBin` under `root` whose child needs more room than the bin was
-/// given. A bin with breakpoints reports only its size request as its minimum, so its overflow
-/// never shows in `root`'s: each must be checked at its own allocation. Also check clamp widths,
-/// since scroll containers can conceal an unbounded row's horizontal minimum.
+/// Returns every mapped breakpoint bin whose child needs more room than it was given.
 pub fn overflowing_bins(root: &gtk4::Widget) -> Vec<String> {
     use gtk4::prelude::*;
     let mut out = Vec::new();
@@ -236,9 +222,7 @@ pub fn overflowing_bins(root: &gtk4::Widget) -> Vec<String> {
     out
 }
 
-/// Why `root` needs at least `limit` px along `orientation`: every laid-out descendant that
-/// alone needs `threshold` px or more, indented by depth, with its type, CSS classes and any
-/// label text. A widget whose minimum is too big shows up with the children that make it so.
+/// Reports why `root` needs at least `limit` px along `orientation`.
 pub fn min_size_report(
     root: &gtk4::Widget,
     orientation: gtk4::Orientation,
@@ -291,7 +275,7 @@ pub fn min_size_report(
     out
 }
 
-/// `root` and every widget below it.
+/// Returns `root` and every widget below it.
 pub fn descendants(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
     use gtk4::prelude::*;
     let mut out = Vec::new();
@@ -307,13 +291,12 @@ pub fn descendants(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
     out
 }
 
-/// The first widget of type `T` at or below `root`, in document order (a widget before its
-/// children, children in order).
+/// Returns the first widget of type `T` at or below `root`.
 pub fn find_first<T: gtk4::prelude::IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Option<T> {
     find_where(root, &|_| true)
 }
 
-/// The first widget of type `T` with CSS class `class` at or below `root`, in document order.
+/// Returns the first widget of type `T` with CSS class `class` at or below `root`.
 pub fn find_by_class<T: gtk4::prelude::IsA<gtk4::Widget>>(
     root: &gtk4::Widget,
     class: &str,
@@ -322,14 +305,14 @@ pub fn find_by_class<T: gtk4::prelude::IsA<gtk4::Widget>>(
     find_where(root, &|w: &gtk4::Widget| w.has_css_class(class))
 }
 
-/// Every widget of type `T` at or below `root`, in document order.
+/// Returns every widget of type `T` at or below `root`.
 pub fn find_all<T: gtk4::prelude::IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Vec<T> {
     let mut out = Vec::new();
     collect_where(root, &|_| true, &mut out);
     out
 }
 
-/// Every widget of type `T` with CSS class `class` at or below `root`, in document order.
+/// Returns every widget of type `T` with CSS class `class` at or below `root`.
 pub fn find_all_by_class<T: gtk4::prelude::IsA<gtk4::Widget>>(
     root: &gtk4::Widget,
     class: &str,
@@ -378,7 +361,7 @@ fn find_where<T: gtk4::prelude::IsA<gtk4::Widget>>(
     None
 }
 
-/// The text of every label at or below `root`.
+/// Returns the text of every label at or below `root`.
 pub fn label_texts(root: &gtk4::Widget) -> Vec<String> {
     use gtk4::prelude::*;
     descendants(root)
@@ -388,7 +371,7 @@ pub fn label_texts(root: &gtk4::Widget) -> Vec<String> {
         .collect()
 }
 
-/// Whether `widget`'s accessible label is exactly `label`, as GTK's own test check reads it.
+/// Returns whether `widget`'s accessible label is exactly `label`.
 pub fn has_accessible_label(widget: &gtk4::Widget, label: &str) -> bool {
     use gtk4::glib::translate::ToGlibPtr;
     use gtk4::prelude::*;
@@ -411,7 +394,7 @@ pub fn has_accessible_label(widget: &gtk4::Widget, label: &str) -> bool {
     }
 }
 
-/// Whether `widget`'s accessible orientation is `orientation`, as GTK's own test check reads it.
+/// Returns whether `widget`'s accessible orientation is `orientation`.
 pub fn has_accessible_orientation(widget: &gtk4::Widget, orientation: gtk4::Orientation) -> bool {
     use gtk4::glib::translate::{IntoGlib, ToGlibPtr};
     use gtk4::prelude::*;
@@ -431,7 +414,7 @@ pub fn has_accessible_orientation(widget: &gtk4::Widget, orientation: gtk4::Orie
     }
 }
 
-/// Whether `widget`'s accessible current value is `value`, as GTK's own test check reads it.
+/// Returns whether `widget`'s accessible current value is `value`.
 pub fn has_accessible_value_now(widget: &gtk4::Widget, value: f64) -> bool {
     use gtk4::glib::translate::ToGlibPtr;
     use gtk4::prelude::*;
@@ -451,7 +434,7 @@ pub fn has_accessible_value_now(widget: &gtk4::Widget, value: f64) -> bool {
     }
 }
 
-/// Whether `widget`'s accessible busy state is `busy`, as GTK's own test check reads it.
+/// Returns whether `widget`'s accessible busy state is `busy`.
 pub fn has_accessible_busy(widget: &gtk4::Widget, busy: bool) -> bool {
     use gtk4::glib::translate::ToGlibPtr;
     use gtk4::prelude::*;
@@ -473,8 +456,7 @@ pub fn has_accessible_busy(widget: &gtk4::Widget, busy: bool) -> bool {
 
 pub const VIRTUAL_DISPLAY_MARKER: &str = "AGENT_TERMINAL_TEST_DISPLAY";
 
-/// Panics unless the test runs on the private display the make targets provide. A GTK test opens
-/// real windows, and a bare `cargo test` would put them on the developer's own desktop.
+/// Panics if the test is not on the private display.
 pub fn require_virtual_display() {
     assert!(
         std::env::var(VIRTUAL_DISPLAY_MARKER).as_deref() == Ok("xvfb"),
@@ -483,10 +465,7 @@ pub fn require_virtual_display() {
     );
 }
 
-/// Whether a display test that cannot press real keys must fail rather than skip: on CI (the
-/// `CI` variable set and not `false`/`0`/empty) a missing libXtst is a broken runner, and a
-/// skip would let the keyboard path go untested unnoticed. A developer machine without
-/// libXtst keeps the skip.
+/// Returns whether a display test that cannot press real keys must fail.
 pub fn real_keys_required() -> bool {
     real_keys_required_for(std::env::var("CI").ok().as_deref())
 }
@@ -495,21 +474,19 @@ fn real_keys_required_for(ci: Option<&str>) -> bool {
     ci.is_some_and(|v| !matches!(v.trim(), "" | "0") && !v.trim().eq_ignore_ascii_case("false"))
 }
 
-/// `gtk4::init()` for tests: the one way a test initialises GTK, behind
-/// [`require_virtual_display`].
+/// Initialises GTK for tests behind the virtual-display guard.
 pub fn gtk_init() -> Result<(), glib::BoolError> {
     require_virtual_display();
     gtk4::init()
 }
 
-/// `adw::init()` for tests, behind [`require_virtual_display`] like [`gtk_init`].
+/// Initialises libadwaita for tests behind the virtual-display guard.
 pub fn adw_init() -> Result<(), glib::BoolError> {
     require_virtual_display();
     adw::init()
 }
 
-/// GTK, libadwaita, the bundled icons and the stylesheet, as the app sets them up: for the
-/// native tests that present windows. Returns the default main context they run on.
+/// Sets up GTK, libadwaita, icons and the stylesheet for native tests.
 pub fn native_init() -> glib::MainContext {
     gtk_init().expect("GTK must be available for the native gate");
     adw_init().expect("libadwaita init");
@@ -518,8 +495,7 @@ pub fn native_init() -> glib::MainContext {
     glib::MainContext::default()
 }
 
-/// Whether pressing `widget` does something by itself: a button, a list row or anything with a
-/// click gesture of its own.
+/// Returns whether pressing `widget` does something by itself.
 fn is_click_target(widget: &gtk4::Widget) -> bool {
     use gtk4::prelude::*;
     widget.is::<gtk4::Button>()
@@ -534,8 +510,7 @@ fn is_click_target(widget: &gtk4::Widget) -> bool {
             .any(|c| c.is::<gtk4::GestureClick>())
 }
 
-/// Describes every selectable label under `root` that sits inside a button or click target. A
-/// selectable label claims the press (it places a caret), so the target never fires.
+/// Describes every selectable label inside a button or click target.
 pub fn selectable_labels_in_click_targets(root: &gtk4::Widget) -> Vec<String> {
     use gtk4::prelude::*;
     let mut out = Vec::new();
@@ -564,10 +539,7 @@ pub fn selectable_labels_in_click_targets(root: &gtk4::Widget) -> Vec<String> {
     out
 }
 
-/// The buttons the audits look at under `root`: every `Button`, `MenuButton` and `ToggleButton`
-/// that is shown (popover contents count), leaving out a `MenuButton`'s or `SplitButton`'s own
-/// inner buttons (the parent's business), hidden buttons (not targets) and the apply button of
-/// an entry row that never shows one.
+/// Returns the buttons the audits look at under `root`.
 pub fn audited_buttons(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
     use gtk4::prelude::*;
     descendants(root)
@@ -584,7 +556,7 @@ pub fn audited_buttons(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
         .collect()
 }
 
-/// An entry row's apply button on a row that does not show one: it exists but never appears.
+/// Returns whether an entry row has a hidden apply button.
 fn unused_apply_button(widget: &gtk4::Widget) -> bool {
     use gtk4::prelude::*;
     if !crate::a11y::is_apply_button(widget) {
@@ -600,9 +572,7 @@ fn unused_apply_button(widget: &gtk4::Widget) -> bool {
     false
 }
 
-/// Accessibility and hit-target problems of every button under `root`, popover contents
-/// included (a popover is audited while closed, as long as its button is shown): no accessible
-/// name, or smaller than `min` px in either direction (natural size, so it works unmapped).
+/// Returns the accessibility and hit-target problems of every button under `root`.
 pub fn button_problems(root: &gtk4::Widget, min: i32) -> Vec<String> {
     use gtk4::prelude::*;
     let mut out = Vec::new();
@@ -638,7 +608,7 @@ pub fn button_problems(root: &gtk4::Widget, min: i32) -> Vec<String> {
     out
 }
 
-/// Describes every `.card-section` and `.code-block` under `root` that has no Copy button.
+/// Describes every code block under `root` that has no Copy button.
 pub fn blocks_without_copy(root: &gtk4::Widget) -> Vec<String> {
     use gtk4::prelude::*;
     descendants(root)
@@ -661,7 +631,7 @@ pub fn blocks_without_copy(root: &gtk4::Widget) -> Vec<String> {
         .collect()
 }
 
-/// A button for a failure message: its type, CSS classes and the ancestors above it, with a row's title.
+/// Describes a button for a failure message.
 fn describe_button(widget: &gtk4::Widget) -> String {
     use gtk4::prelude::*;
     let mut place = Vec::new();
@@ -689,9 +659,7 @@ fn describe_button(widget: &gtk4::Widget) -> String {
     )
 }
 
-/// Whether `widget` and every ancestor is visible (a hidden widget measures 0x0), except that a
-/// popover counts as visible whenever its own parent is: its contents are built and measured
-/// while it is closed, and are what opens on a click.
+/// Returns whether `widget` and every ancestor is visible.
 pub fn shown_or_in_popover(widget: &gtk4::Widget) -> bool {
     use gtk4::prelude::*;
     let mut at = Some(widget.clone());
@@ -704,9 +672,7 @@ pub fn shown_or_in_popover(widget: &gtk4::Widget) -> bool {
     true
 }
 
-/// Every `Button`, `MenuButton` and `ToggleButton` under `root` (popover contents included) that
-/// shows an icon and no text, yet has no explicit accessible label. A tooltip alone does not
-/// count: it is not reliably exposed as a name.
+/// Returns every icon-only button under `root` with no explicit accessible label.
 pub fn icon_only_without_label(root: &gtk4::Widget) -> Vec<String> {
     use gtk4::prelude::*;
     let mut out = Vec::new();
@@ -745,11 +711,7 @@ pub mod keysym {
     pub const SHIFT_L: u64 = 0xffe1;
 }
 
-/// A keyboard on a window's X display, for display tests that need a real key press: the key
-/// goes through the X server's XTest extension and comes back the whole way a real one does
-/// (the window's capture phase, the focused widget, then each ancestor's bubble phase and key
-/// bindings). libXtst and the GDK/Xlib calls are looked up at run time with `dlopen`/`dlsym`,
-/// only by the test that asks, so nothing here is linked into any binary.
+/// A keyboard on a window's X display for display tests.
 #[cfg(target_os = "linux")]
 pub struct XKeyboard {
     xdisplay: *mut std::ffi::c_void,
@@ -773,17 +735,13 @@ pub struct XKeyboard {
 
 #[cfg(target_os = "linux")]
 impl XKeyboard {
-    /// The keyboard for `window` (realized, on the X11 test display), or why there is none: not
-    /// X11, libXtst not installed (`libXtst.so.6`), or no XTest on the display. A test given
-    /// `Err` says so and skips what needs the keyboard.
+    /// Opens the keyboard for `window`, or says why there is none.
     pub fn open(window: &impl gtk4::prelude::IsA<gtk4::Window>) -> Result<Self, String> {
         use gtk4::glib::translate::ToGlibPtr;
         use gtk4::prelude::*;
         use std::ffi::{c_int, c_ulong, c_void, CStr};
 
-        /// `name` from the library `lib` (already loaded, or loaded now), as a `T`.
-        ///
-        /// SAFETY: `T` must be the function pointer type the library declares for `name`.
+        /// Loads symbol `name` from library `lib` as a `T`.
         unsafe fn symbol<T: Copy>(lib: &CStr, name: &CStr) -> Result<T, String> {
             let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if handle.is_null() {
@@ -844,9 +802,7 @@ impl XKeyboard {
         }
     }
 
-    /// Presses and releases `keysym`, with Shift held when `shift`, after giving the window the
-    /// X input focus (no window manager runs on the test display to give it). Only sends the
-    /// events: pump the main loop until what the key does is seen.
+    /// Presses and releases `keysym`, with Shift held when `shift`.
     pub fn tap(&self, keysym: u64, shift: bool) {
         use std::ffi::{c_uint, c_ulong};
         unsafe {
@@ -870,8 +826,7 @@ impl XKeyboard {
     }
 }
 
-/// Runs the loop until nothing has happened for 100 ms (layout, scrolling and idle work have
-/// finished), giving up after 1 s (a spinner never goes quiet). A bounded poll on quiescence, not a fixed sleep.
+/// Runs the loop until nothing has happened for 100 ms.
 pub fn settle(ctx: &glib::MainContext) {
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut quiet_since = Instant::now();
@@ -902,8 +857,7 @@ mod guard_tests {
         }
     }
 
-    /// No test can start GTK or libadwaita without the virtual-display guard: the raw calls
-    /// live only in this file (and the integration test's own copy of the check).
+    /// Checks that GTK is initialised only through the guard.
     #[test]
     fn gtk_is_initialised_only_through_the_guard() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));

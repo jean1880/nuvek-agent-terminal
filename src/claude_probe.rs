@@ -30,7 +30,7 @@ thread_local! {
     static THINKING_REFUSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-/// Remembers the version `program` reported. Text with no version in it is ignored.
+/// Remembers the version `program` reported.
 pub fn note_version(program: &str, version: &str) {
     if agent_core::claude::parse_version(version).is_none() {
         return;
@@ -41,18 +41,17 @@ pub fn note_version(program: &str, version: &str) {
     });
 }
 
-/// The version `program` last reported, if any.
+/// Returns the version `program` last reported, if any.
 pub fn known_version(program: &str) -> Option<String> {
     VERSIONS.with(|v| v.borrow().get(program).cloned())
 }
 
-/// `program` exited at start refusing `--thinking-display`: never offer it again this run.
+/// Records that `program` refused `--thinking-display`.
 pub fn note_thinking_refused(program: &str) {
     THINKING_REFUSED.with(|r| r.borrow_mut().insert(program.to_owned()));
 }
 
-/// Whether a session of `program` passes `--thinking-display summarized`: its version is known
-/// and accepts it, and it has not refused it. An unknown version does not.
+/// Returns whether a session of `program` may pass `--thinking-display summarized`.
 pub fn thinking_display_allowed(program: &str) -> bool {
     !THINKING_REFUSED.with(|r| r.borrow().contains(program))
         && known_version(program).is_some_and(|v| agent_core::claude::accepts_thinking_display(&v))
@@ -82,7 +81,7 @@ fn argv(program: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// The `request_id` of a `control_response` frame.
+/// Returns the `request_id` of a `control_response` frame.
 fn response_id(frame: &Value) -> Option<&str> {
     if frame.get("type").and_then(Value::as_str) != Some("control_response") {
         return None;
@@ -92,7 +91,7 @@ fn response_id(frame: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Spawns Claude and runs the two requests. See the module docs.
+/// Spawns Claude and runs the two probe requests.
 pub async fn probe_claude(program: &str, env: &AgentEnv) -> ProbeResult {
     let init: Rc<RefCell<Option<Value>>> = Rc::default();
     let usage: Rc<RefCell<Option<Value>>> = Rc::default();
@@ -205,9 +204,7 @@ thread_local! {
     static IN_FLIGHT: InFlight<ProbeResult> = const { InFlight::new() };
 }
 
-/// Runs [`probe_claude`], or joins the one already running; `done` gets the result on the main
-/// loop. The model catalog and the usage indicator both call this, so one refresh costs one
-/// Claude process.
+/// Runs the probe or joins the one already running.
 pub fn probe_shared(program: &str, env: &AgentEnv, done: impl FnOnce(&ProbeResult) + 'static) {
     let target = ProbeTarget {
         program: program.to_owned(),
@@ -234,7 +231,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::probe::fixtures::{fake_script, run_to_end, serve_concurrently};
 
-    /// A stand-in for `claude` (never the real one).
+    /// Writes a stand-in for `claude` and returns its path.
     pub(crate) fn fake_claude(dir: &Path, body: &str) -> String {
         fake_script(dir, "fake-claude", body)
     }
@@ -330,8 +327,7 @@ pub(crate) mod tests {
         assert_eq!(launches.lines().count(), 1, "one process for three callers");
     }
 
-    /// The probe learns the binary's version from `claude --version`, which gates
-    /// `--thinking-display`; an old, unknown or refusing binary is not offered it.
+    /// Checks that the probe learns the version that gates thinking display.
     #[test]
     fn the_probe_learns_the_version_that_gates_thinking_display() {
         let dir = tempfile::tempdir().unwrap();

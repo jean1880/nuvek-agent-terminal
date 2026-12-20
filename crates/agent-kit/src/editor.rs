@@ -51,19 +51,18 @@ impl Preset {
         }
     }
 
-    /// The program that must be installed for this preset to work.
+    /// Returns the program that must be installed for this preset.
     pub fn program(&self) -> &'static str {
         self.argv[0]
     }
 
-    /// Whether the program is installed. `locate` is the app's `SystemProbe::locate`; only an
-    /// absolute answer counts.
+    /// Returns whether the program is installed.
     pub fn is_installed(&self, locate: impl Fn(&str) -> Option<String>) -> bool {
         locate(self.program()).is_some_and(|p| Path::new(&p).is_absolute())
     }
 }
 
-/// The index of the preset whose argv is exactly `tool`'s, if any (the dropdown's selection).
+/// Returns the index of the preset whose argv is exactly `tool`'s.
 pub fn preset_index(tool: &EditorTool) -> Option<usize> {
     PRESETS.iter().position(|p| {
         p.argv
@@ -73,8 +72,7 @@ pub fn preset_index(tool: &EditorTool) -> Option<usize> {
     })
 }
 
-/// Checks a tool as it is typed: a name, a program that is not a placeholder and does not start
-/// with `-`, only known placeholders, and `{file}` somewhere after the program.
+/// Checks a tool as it is typed.
 pub fn validate(tool: &EditorTool) -> Result<(), String> {
     if tool.name.trim().is_empty() {
         return Err("Give the editor a name".to_owned());
@@ -103,7 +101,7 @@ pub fn validate(tool: &EditorTool) -> Result<(), String> {
     Ok(())
 }
 
-/// What the placeholders become.
+/// The values the placeholders become.
 #[derive(Debug, Clone)]
 pub struct Values {
     pub file: OsString,
@@ -112,8 +110,7 @@ pub struct Values {
     pub dir: OsString,
 }
 
-/// The argv for `tool` with its placeholders filled, element by element. The program is
-/// returned as given. Refuses a `{file}` or `{dir}` that is not absolute.
+/// Builds the argv for `tool` with its placeholders filled.
 pub fn substitute(tool: &EditorTool, values: &Values) -> Result<Vec<OsString>, String> {
     validate(tool)?;
     for (name, v) in [("file", &values.file), ("dir", &values.dir)] {
@@ -158,7 +155,7 @@ pub struct Location {
     pub column: Option<u32>,
 }
 
-/// Reads an all-digit number: 0 becomes 1, and a huge one is clamped to `max`.
+/// Reads an all-digit number, clamped to `max`.
 fn number(text: &str, max: u32) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -167,8 +164,7 @@ fn number(text: &str, max: u32) -> Option<u32> {
     Some(value.clamp(1, u64::from(max)) as u32)
 }
 
-/// Splits a trailing `:digits` off `text`. Not when what is left is empty or one letter, which
-/// is a Windows drive (`C:12`), not a path with a line.
+/// Splits a trailing `:digits` off `text`.
 fn split_number(text: &str) -> Option<(&str, &str)> {
     let (head, tail) = text.rsplit_once(':')?;
     let drive = head.len() == 1 && head.bytes().all(|b| b.is_ascii_alphabetic());
@@ -176,9 +172,7 @@ fn split_number(text: &str) -> Option<(&str, &str)> {
         .then_some((head, tail))
 }
 
-/// Reads `path`, `path:12`, `path:12:3` or `path#L12`. Bounded: text over
-/// [`MAX_LOCATION_BYTES`], an empty path, or a control character is `None`. A zero line or
-/// column is 1, and a huge one is clamped. Anything else after the path stays in the path.
+/// Parses `path`, `path:12`, `path:12:3` or `path#L12`.
 pub fn parse_location(text: &str) -> Option<Location> {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_LOCATION_BYTES || text.chars().any(char::is_control) {
@@ -205,9 +199,7 @@ pub fn parse_location(text: &str) -> Option<Location> {
     location(text, None, None)
 }
 
-/// Whether `text` starts with a URI scheme (`https:`, `mailto:`) rather than a path with a line
-/// (`a.rs:12`, `a.rs:12:3`): a scheme is a letter then letters, digits, `+`, `.` or `-`, and
-/// what follows its colon is not all line and column numbers. One letter is a Windows drive.
+/// Returns whether `text` starts with a URI scheme.
 fn has_scheme(text: &str) -> bool {
     let Some((scheme, rest)) = text.split_once(':') else {
         return false;
@@ -223,7 +215,7 @@ fn has_scheme(text: &str) -> bool {
     is_scheme && !numbers
 }
 
-/// Decodes `%XX` escapes. `None` for a bad escape or text that is not UTF-8 once decoded.
+/// Decodes `%XX` escapes.
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -241,14 +233,7 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The file a link names, when it names one: a path (`src/a.rs`, `/abs/a.rs`), with an optional
-/// line and column (`src/a.rs:12`, `src/a.rs:12:3`, `src/a.rs#L12`), or a `file:` URL on this
-/// machine (`file:///p`, `file://localhost/p` or `file:/p`, scheme and host in any case, percent
-/// escapes decoded). A link with any other scheme, a `file:` URL of another host, an in-page
-/// anchor (`#top`), a protocol-relative `//host` link, or text [`parse_location`] refuses is
-/// `None`; [`link_action`] decides what such a link does. The text is untrusted: it is only ever
-/// parsed into a [`Location`], which [`resolve_target`] then confines; it never reaches a command
-/// line whole.
+/// Returns the file location a link names, if it names one.
 pub fn file_link(href: &str) -> Option<Location> {
     let href = href.trim();
     if href.is_empty() || href.len() > MAX_LOCATION_BYTES || href.chars().any(char::is_control) {
@@ -276,7 +261,7 @@ pub fn file_link(href: &str) -> Option<Location> {
     parse_location(href)
 }
 
-/// What follows `scheme:` at the start of `text`, the scheme matched in any case.
+/// Returns what follows `scheme:` at the start of `text`.
 fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
     let head = text.get(..scheme.len())?;
     let rest = text.get(scheme.len()..)?.strip_prefix(':')?;
@@ -291,8 +276,7 @@ pub enum LinkAction {
     Refuse,
 }
 
-/// Decides a link's [`LinkAction`]: only `http:`, `https:` and `mailto:` (any case) reach the
-/// system's handler.
+/// Decides a link's action.
 pub fn link_action(href: &str) -> LinkAction {
     if let Some(location) = file_link(href) {
         return LinkAction::Open(location);
@@ -309,10 +293,7 @@ pub fn link_action(href: &str) -> LinkAction {
     }
 }
 
-/// Whether inline code text (`` `src/a.rs:12` ``) is a file location worth making a link of. It
-/// is stricter than [`file_link`], since code spans hold every kind of text: no spaces, and
-/// either a line number or a `/` in the path, and a last component with an extension that has a
-/// letter in it (so `a.rs:12` and `src/lib.rs` are files, `localhost:8080` and `and/or` are not).
+/// Returns the file location inline code names, if it is worth linking.
 pub fn code_location(text: &str) -> Option<Location> {
     if text.chars().any(char::is_whitespace) || text.contains("://") {
         return None;
@@ -325,10 +306,7 @@ pub fn code_location(text: &str) -> Option<Location> {
     (has_extension && (location.line.is_some() || location.path.contains('/'))).then_some(location)
 }
 
-/// The file and line a read's tool input names, for the card's "Open" button: the path from
-/// `file_path`, `AbsolutePath` or `Path`, and the line from `line`, `offset`, `StartLine` or
-/// `start_line`. A line of 0 is 1; a huge one is clamped. `None` when no file is named: a bare
-/// `path` is where a search or a listing looked, a folder more often than a file.
+/// Returns the file and line a read's tool input names.
 pub fn read_location(input: &serde_json::Value) -> Option<Location> {
     let text = |key: &str| {
         input
@@ -361,9 +339,7 @@ pub struct Target {
     pub sensitive: bool,
 }
 
-/// Resolves `raw` (absolute, or relative to `folder`) to the file it leads to. Follows every
-/// symlink, so a link that leads out of the folder is outside. The file must exist and be a
-/// regular file. Needs no git. Blocking.
+/// Resolves `raw` to the regular file it leads to.
 pub fn resolve_target(folder: &Path, raw: &str) -> Result<Target, String> {
     if raw.is_empty() || raw.len() > MAX_LOCATION_BYTES || raw.contains('\0') {
         return Err("That is not a file path".to_owned());

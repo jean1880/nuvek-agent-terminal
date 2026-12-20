@@ -55,7 +55,7 @@ pub struct RemoteHost {
 }
 
 impl RemoteHost {
-    /// A host whose alias and label are both valid.
+    /// Builds a host from a valid alias and label.
     pub fn new(alias: &str, label: &str) -> Result<Self, String> {
         let alias = alias.trim();
         validate_alias(alias)?;
@@ -82,11 +82,7 @@ impl RemoteHost {
     }
 }
 
-/// Whether `alias` may be handed to `ssh`: 1 to [`MAX_ALIAS_LEN`] characters of
-/// `[A-Za-z0-9._@:-]`, not starting with `-` (which ssh would read as an option, `-oProxyCommand=`
-/// above all), with at most one `@`, and then a user and a host that are both non-empty and
-/// neither starting with `-` (`me@-v` would hand ssh `-v` as the host). The `--` before it in
-/// every argv is a second guard, not the only one.
+/// Checks that an alias may be handed to `ssh`.
 pub fn validate_alias(alias: &str) -> Result<(), String> {
     validate_alias_chars(alias)?;
     if let Some((user, host)) = alias.split_once('@') {
@@ -127,8 +123,7 @@ fn validate_alias_chars(alias: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `label` may be kept: at most [`MAX_LABEL_LEN`] characters, no control or invisible
-/// characters.
+/// Checks that a label may be kept.
 pub fn validate_label(label: &str) -> Result<(), String> {
     if label.chars().count() > MAX_LABEL_LEN {
         return Err(format!("At most {MAX_LABEL_LEN} characters"));
@@ -139,9 +134,7 @@ pub fn validate_label(label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The folder on the other machine as typed: blank is `~`. An absolute path, `~`, `~/…` or a
-/// path relative to the remote home; never `~user` (whose expansion the app does not do), nor a
-/// control character, nor longer than [`MAX_DIR_LEN`].
+/// Parses the remote folder as typed.
 pub fn parse_remote_dir(text: &str) -> Result<String, String> {
     let dir = text.trim();
     if dir.is_empty() {
@@ -159,14 +152,12 @@ pub fn parse_remote_dir(text: &str) -> Result<String, String> {
     Ok(dir.to_owned())
 }
 
-/// POSIX single-quoting: nothing inside is expanded, and an embedded `'` is closed, escaped and
-/// reopened.
+/// Quotes text for a POSIX shell.
 pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// `dir` as a quoted `cd` operand: `~` and `~/…` become `"$HOME"` and the quoted rest, since a
-/// quoted `~` is not expanded.
+/// Quotes `dir` as a `cd` operand.
 fn cd_operand(dir: &str) -> String {
     match dir {
         "" | "~" => "\"$HOME\"".to_owned(),
@@ -178,9 +169,7 @@ fn cd_operand(dir: &str) -> String {
     }
 }
 
-/// The command line the remote login shell runs: `cd -- '<dir>' && exec <command>`, each element
-/// of `command` quoted; with no command, the user's login shell there (`exec "$SHELL" -l`).
-/// Nothing in it writes to the terminal before `exec`.
+/// Builds the command line the remote login shell runs.
 pub fn remote_command(dir: &str, command: &[String]) -> Result<String, String> {
     let dir = parse_remote_dir(dir)?;
     let run = if command.is_empty() {
@@ -195,9 +184,7 @@ pub fn remote_command(dir: &str, command: &[String]) -> Result<String, String> {
     Ok(format!("cd -- {} && exec {run}", cd_operand(&dir)))
 }
 
-/// The argv of a terminal page on `alias`, in `dir` there, running `command` (empty: the login
-/// shell): `ssh` + [`TTY_OPTIONS`] + `--` + the alias + the [`remote_command`] as one argument.
-/// `argv[0]` is `ssh`; the caller may put its resolved path there.
+/// Builds the argv of a terminal page on a remote machine.
 pub fn ssh_tty_argv(alias: &str, dir: &str, command: &[String]) -> Result<Vec<String>, String> {
     validate_alias(alias)?;
     let remote = remote_command(dir, command)?;
@@ -220,9 +207,7 @@ pub fn ssh_check_argv(alias: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-/// Whether `alias` may be reached: it is valid and listed in Settings → General → Remote
-/// Machines (`hosts`) as stored now. A thread keeps its alias for life, so one made on a machine
-/// since removed (or renamed) from the list is refused, never connected to.
+/// Checks that `alias` is valid and listed in Settings.
 pub fn listed(hosts: &[RemoteHost], alias: &str) -> Result<(), String> {
     validate_alias(alias)?;
     if hosts.iter().any(|h| h.alias == alias && h.is_valid()) {
@@ -235,16 +220,7 @@ pub fn listed(hosts: &[RemoteHost], alias: &str) -> Result<(), String> {
     }
 }
 
-/// Whether a link shown on a remote page may be opened on this machine: only `http://` and
-/// `https://` with a host. Anything else (`file://`, `ssh:`, a custom handler's scheme) names
-/// something on the other machine, or asks this one to run a handler the other machine chose.
-///
-/// Judged as given, never trimmed, since the caller launches exactly this string: no ASCII
-/// whitespace anywhere, no control, bidi or otherwise hidden character, at most
-/// [`MAX_LINK_LEN`] bytes. The authority (after `://`, up to the first `/`, `?` or `#`) must
-/// name a host, must not start with `:` (a port with no host), and must hold no `@`: neither
-/// `user:pass@` nor `https://trusted.example@other.example`, which reads as one host and goes
-/// to the other.
+/// Returns whether a link shown on a remote page may be opened on this machine.
 pub fn remote_link_allowed(uri: &str) -> bool {
     if uri.len() > MAX_LINK_LEN
         || uri.bytes().any(|b| b.is_ascii_whitespace())
@@ -289,8 +265,7 @@ pub const THREAD_SCHEME: &str = "ssh://";
 
 pub const MAX_PATH_LEN: usize = 8192;
 
-/// A folder on another machine as a thread keeps it: the listed alias and the folder's
-/// canonical absolute path there (what `pwd -P` said when the thread was made).
+/// A folder on another machine: its listed alias and canonical absolute path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteFolder {
     alias: String,
@@ -298,8 +273,7 @@ pub struct RemoteFolder {
 }
 
 impl RemoteFolder {
-    /// A folder whose alias is valid and whose path is absolute, free of control and invisible
-    /// characters and at most [`MAX_DIR_LEN`] long.
+    /// Builds a folder from a valid alias and an absolute path.
     pub fn new(alias: &str, dir: &str) -> Result<Self, String> {
         validate_alias(alias)?;
         validate_absolute(dir)?;
@@ -317,18 +291,18 @@ impl RemoteFolder {
         &self.dir
     }
 
-    /// What the store's `cwd` column holds: `ssh://<alias><dir>` (the path starts with `/`).
+    /// Returns the `ssh://<alias><dir>` value the store's `cwd` column holds.
     pub fn cwd(&self) -> String {
         format!("{THREAD_SCHEME}{}{}", self.alias, self.dir)
     }
 
-    /// The name shown for it, in the sidebar and the thread's subtitle: `alias:/path`.
+    /// Returns the name shown in the sidebar and subtitle.
     pub fn title(&self) -> String {
         page_title(&self.alias, &self.dir)
     }
 }
 
-/// Whether `dir` is a usable absolute folder on another machine.
+/// Checks that `dir` is a usable absolute folder on another machine.
 fn validate_absolute(dir: &str) -> Result<(), String> {
     if !dir.starts_with('/') {
         return Err("The folder there must be an absolute path".into());
@@ -342,9 +316,7 @@ fn validate_absolute(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A thread's folder, read from its stored `cwd` at every boundary that receives a path: a
-/// folder on this machine, or one on another machine reached with `ssh`. Code that takes a
-/// thread's folder must match both, so nothing local is ever done with a remote path.
+/// A thread's folder, local or on another machine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ThreadFolder {
     Local(String),
@@ -352,9 +324,7 @@ pub enum ThreadFolder {
 }
 
 impl ThreadFolder {
-    /// Reads a stored `cwd`. Anything not starting with [`THREAD_SCHEME`] is a local folder
-    /// (as every thread stored before remote threads was); an `ssh://` value that does not hold
-    /// a valid alias and absolute path is an error, never taken for a local path.
+    /// Reads a stored `cwd` as a local or remote folder.
     pub fn parse(cwd: &str) -> Result<Self, String> {
         let Some(rest) = cwd.strip_prefix(THREAD_SCHEME) else {
             return Ok(Self::Local(cwd.to_owned()));
@@ -366,7 +336,7 @@ impl ThreadFolder {
         RemoteFolder::new(alias, dir).map(Self::Remote)
     }
 
-    /// The folder on another machine, if it is one.
+    /// Returns the remote folder, if it is one.
     pub fn remote(&self) -> Option<&RemoteFolder> {
         match self {
             Self::Remote(folder) => Some(folder),
@@ -374,7 +344,7 @@ impl ThreadFolder {
         }
     }
 
-    /// What the store keeps for it.
+    /// Returns the value the store keeps for it.
     pub fn cwd(&self) -> String {
         match self {
             Self::Local(dir) => dir.clone(),
@@ -383,15 +353,12 @@ impl ThreadFolder {
     }
 }
 
-/// Whether a stored `cwd` names a folder on another machine (valid or not): such a value is
-/// never a local path, whatever else is wrong with it.
+/// Returns whether a stored `cwd` names a folder on another machine.
 pub fn is_remote_cwd(cwd: &str) -> bool {
     cwd.starts_with(THREAD_SCHEME)
 }
 
-/// The agent CLI a thread on another machine runs for `driver`, or why it cannot run there:
-/// Claude and Codex only. agy reads its transcript and media from this machine's disk, and the
-/// Local agent is this app's own runner, which is not on the other machine.
+/// Returns the agent CLI a remote thread runs for `driver`, or why it cannot.
 pub fn chat_cli(driver: crate::adapter::Driver) -> Result<&'static str, String> {
     use crate::adapter::Driver;
     match driver {
@@ -409,9 +376,7 @@ pub fn chat_cli(driver: crate::adapter::Driver) -> Result<&'static str, String> 
     }
 }
 
-/// The buttons a remote approval card keeps: Allow once and Deny. Session and always rules
-/// are judged against this machine's files and folders, so none is offered, kept or applied for
-/// a call on another machine.
+/// Reduces a remote approval card's buttons to Allow once and Deny.
 pub fn approval_options(options: &mut Vec<crate::event::Decision>) {
     use crate::event::Decision;
     options.retain(|d| matches!(d, Decision::Allow | Decision::Deny));
@@ -424,8 +389,7 @@ pub const CODEX_IMAGES_REFUSED: &str =
     "Codex on another machine can't take images: it reads an image from a file path, and the \
      image is on this machine.";
 
-/// Whether an agent on another machine takes images with a prompt: Claude does (they go as
-/// base64 on its input), Codex does not ([`CODEX_IMAGES_REFUSED`]).
+/// Checks whether an agent on another machine takes images with a prompt.
 pub fn takes_images(driver: crate::adapter::Driver) -> Result<(), &'static str> {
     match driver {
         crate::adapter::Driver::Codex => Err(CODEX_IMAGES_REFUSED),
@@ -433,19 +397,17 @@ pub fn takes_images(driver: crate::adapter::Driver) -> Result<(), &'static str> 
     }
 }
 
-/// What a remote thread says when its `ssh` exits 255 (ssh's own failure: no connection, an
-/// unknown host key, a refused login), rather than the agent's.
+/// Builds the notice a remote thread shows when its `ssh` exits 255.
 pub fn unreachable_notice(alias: &str) -> String {
     format!("Could not reach {alias}.")
 }
 
-/// `ssh` exits with 255 when it fails itself, never for the remote command.
+/// Returns whether an exit code is `ssh`'s own failure.
 pub fn ssh_failed(code: Option<i32>) -> bool {
     code == Some(255)
 }
 
-/// What the probe of an agent on another machine found: the login shell there, the `PATH` a
-/// login shell has, and the agent CLI's absolute path on it.
+/// What the probe of an agent on another machine found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteProbe {
     pub shell: String,
@@ -462,21 +424,13 @@ const QUOTE_CANARY: &str = r"a'b c\\d";
 
 pub const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "ash", "mksh", "yash"];
 
-/// Whether `shell` (a path, as `$SHELL` names it) is one of [`POSIX_SHELLS`].
+/// Returns whether `shell` is one of the POSIX shells.
 pub fn posix_shell(shell: &str) -> bool {
     let name = shell.rsplit('/').next().unwrap_or_default();
     !shell.is_empty() && POSIX_SHELLS.contains(&name)
 }
 
-/// The remote command of the probe for `cli` (a bare command name). Read by whatever login
-/// shell the account has, so it is written to parse the same in csh: one line, with no `!` and
-/// no `$` outside single quotes. The login shell itself first prints the quoting canary
-/// ([`QUOTE_CANARY`], quoted with [`sh_quote`] as every value on a thread's command line is), so
-/// the probe learns how the shell that will read those lines quotes, whatever `$SHELL` says. Then
-/// a single-quoted `/bin/sh` script with no `'` in it says the login shell, stops there for any
-/// shell not in [`POSIX_SHELLS`], and otherwise asks a login shell (`-l`, never interactive, its
-/// input empty) for its `PATH` and where `cli` is on it. Markers set the answers apart from
-/// anything a profile prints.
+/// Builds the remote command of the probe for `cli`.
 pub fn probe_command(cli: &str) -> Result<String, String> {
     if cli.is_empty()
         || !cli
@@ -497,11 +451,7 @@ pub fn probe_command(cli: &str) -> Result<String, String> {
     ))
 }
 
-/// What the probe printed, as a [`RemoteProbe`], or why the agent cannot run there: a login
-/// shell not in [`POSIX_SHELLS`] (the thread's command line is POSIX), a quoting canary that did
-/// not come back exactly (the shell parsing the command line does not quote as POSIX does,
-/// whatever `$SHELL` names), no `PATH`, or `cli` not found on it (or not a plain absolute path).
-/// What the other machine printed is redacted before it is quoted.
+/// Parses what the probe printed, or says why the agent cannot run there.
 pub fn parse_probe(cli: &str, stdout: &str) -> Result<RemoteProbe, String> {
     let field = |marker: &str| {
         stdout
@@ -560,8 +510,7 @@ pub fn parse_probe(cli: &str, stdout: &str) -> Result<RemoteProbe, String> {
     })
 }
 
-/// Whether a probed CLI path can follow `env` in the command line: absolute, bounded, with no
-/// control or invisible character and no `=` (which `env` would take for an assignment).
+/// Returns whether a probed CLI path can follow `env` in the command line.
 fn plain_cli_path(cli: &str) -> bool {
     cli.starts_with('/')
         && cli.len() <= MAX_DIR_LEN
@@ -570,29 +519,25 @@ fn plain_cli_path(cli: &str) -> bool {
         && !crate::text::has_hidden(cli)
 }
 
-/// Whether an adapter argument (a model, a session id, a flag) can go on the command line
-/// there: no control, bidi or invisible character, a NUL above all, which no argv can carry.
-/// A model or session id the other machine reported comes back as one of these.
+/// Returns whether an adapter argument can go on the remote command line.
 pub fn plain_arg(arg: &str) -> bool {
     !crate::text::has_control_or_bidi(arg, &[]) && !crate::text::has_hidden(arg)
 }
 
-/// The remote command of the folder check: `cd -- '<dir>' && pwd -P` (the folder as typed,
-/// `~` allowed), which prints the canonical absolute path a thread then keeps.
+/// Builds the remote command of the folder check.
 pub fn folder_command(dir: &str) -> Result<String, String> {
     let dir = parse_remote_dir(dir)?;
     Ok(format!("cd -- {} && pwd -P", cd_operand(&dir)))
 }
 
-/// The folder the check printed: its last line, which must be an absolute path.
+/// Parses the folder the check printed.
 pub fn parse_folder(stdout: &str) -> Result<String, String> {
     let line = stdout.lines().rev().find(|l| !l.is_empty()).unwrap_or("");
     validate_absolute(line).map_err(|_| "The folder there could not be read".to_owned())?;
     Ok(line.to_owned())
 }
 
-/// The argv of an `ssh` with no terminal ([`BATCH_OPTIONS`]) running `remote` (one POSIX line)
-/// on `alias`.
+/// Builds the argv of an `ssh` with no terminal running `remote` on `alias`.
 pub fn ssh_batch_argv(alias: &str, remote: String) -> Result<Vec<String>, String> {
     validate_alias(alias)?;
     let mut argv = vec!["ssh".to_owned()];
@@ -603,11 +548,7 @@ pub fn ssh_batch_argv(alias: &str, remote: String) -> Result<Vec<String>, String
     Ok(argv)
 }
 
-/// The argv of a chat thread's agent on another machine: `ssh` + [`BATCH_OPTIONS`] + `--` + the
-/// alias + `cd -- '<dir>' && exec env PATH='<probed>' '<cli>' '<arg>'…`, every value quoted.
-/// `args` are the adapter's arguments after its program, which the probed CLI replaces. Refused
-/// unless the probe found a POSIX login shell ([`posix_shell`]: the quoting is POSIX), a plain
-/// CLI path and a usable `PATH`, and every argument is [`plain_arg`].
+/// Builds the argv of a chat thread's agent on another machine.
 pub fn ssh_chat_argv(
     folder: &RemoteFolder,
     probe: &RemoteProbe,
@@ -641,23 +582,14 @@ pub fn ssh_chat_argv(
     ssh_batch_argv(&folder.alias, line)
 }
 
-/// Why a batch `ssh` failed, read from its exit and standard error, and whether a terminal
-/// page there would get past it (the user answering a host-key question or a password, which a
-/// batch `ssh` refuses to ask).
+/// Why a batch `ssh` failed and whether a terminal page would get past it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchFailure {
     pub reason: String,
     pub needs_terminal: bool,
 }
 
-/// A batch `ssh`'s failure: the redacted, bounded reason [`check_outcome`] gives, and whether
-/// ssh stopped at something only a person can answer.
-///
-/// The standard error of a batch `ssh` also carries what the command there wrote (the agent CLI,
-/// the remote shell), which can say anything, "Permission denied" included. So for ssh's own
-/// failure (exit 255) both the reason and whether a terminal would help are read only from the
-/// lines ssh itself writes ([`ssh_own_line`]); for any other exit, the command there failed and
-/// no terminal is offered.
+/// Reads a batch `ssh`'s failure from its exit code and standard error.
 pub fn batch_failure(code: Option<i32>, stderr: &str) -> BatchFailure {
     let code = if code == Some(0) { Some(1) } else { code };
     if !ssh_failed(code) {
@@ -714,10 +646,7 @@ const SSH_LINE_STARTS: &[&str] = &[
     "bad owner or permissions on ",
 ];
 
-/// Whether a line of a batch `ssh`'s standard error is ssh's own (`ssh: …`, or one of the
-/// messages OpenSSH writes unprefixed: [`SSH_LINE_STARTS`], `<user>@<host>: Permission denied
-/// (…)`, `No <type> host key is known for …`, a configuration file's error), never the command's
-/// there.
+/// Returns whether a line of a batch `ssh`'s standard error is ssh's own.
 pub fn ssh_own_line(line: &str) -> bool {
     let line = line.trim();
     let lower = line.to_ascii_lowercase();
@@ -754,9 +683,7 @@ pub fn ssh_own_line(line: &str) -> bool {
     false
 }
 
-/// What a thread on another machine has of each part of a local thread. The one list docs,
-/// controls and tests read; [`support`] has no wildcard, so a new part does not compile until it
-/// says what a remote thread does with it.
+/// The parts of a local thread that a remote thread may or may not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Subsystem {
     Agent,
@@ -808,7 +735,7 @@ impl Subsystem {
     ];
 }
 
-/// How a thread on another machine has a [`Subsystem`].
+/// How a remote thread has a subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
     Full,
@@ -818,7 +745,7 @@ pub enum Support {
 
 pub const NOT_ON_REMOTE: &str = "Not available for a folder on another machine";
 
-/// How a thread on another machine has `part`.
+/// Returns how a remote thread has `part`.
 pub fn support(part: Subsystem) -> Support {
     match part {
         Subsystem::Agent => Support::Degraded(
@@ -868,8 +795,7 @@ pub fn page_title(alias: &str, dir: &str) -> String {
     format!("{alias}:{dir}")
 }
 
-/// What the last reachability check of a machine said. Three states, never two: a machine not
-/// checked (this session) is neither reachable nor not.
+/// What the last reachability check of a machine said.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RemoteCheck {
     #[default]
@@ -891,12 +817,7 @@ impl RemoteCheck {
     }
 }
 
-/// The check's answer from `ssh`'s exit code and standard error: exit 0 is reachable, anything
-/// else is not, for the last line ssh wrote (bounded), or the exit code when it wrote nothing.
-///
-/// What ssh writes is not ssh's alone: a `ProxyCommand` or a proxy's error can print a
-/// credential. It is redacted first, as a whole, then stripped of hidden characters, and only
-/// then cut to its bound, so no secret is cut short of what masking recognises.
+/// Reads the check's answer from `ssh`'s exit code and standard error.
 pub fn check_outcome(code: Option<i32>, stderr: &str) -> RemoteCheck {
     if code == Some(0) {
         return RemoteCheck::Reachable;
@@ -1003,7 +924,7 @@ mod tests {
         assert_eq!(tty.last().unwrap(), r#"cd -- "$HOME" && exec "$SHELL" -l"#);
     }
 
-    /// Runs the remote command line in a local POSIX shell, as the remote login shell would.
+    /// Runs the remote command line in a local POSIX shell.
     fn run_in_sh(line: &str, home: &std::path::Path) -> String {
         let out = std::process::Command::new("sh")
             .arg("-c")
@@ -1094,8 +1015,7 @@ mod tests {
         ));
     }
 
-    /// A credential a ProxyCommand printed is masked before the reason is cut to its bound, even
-    /// when the bound falls inside it.
+    /// Checks that a secret is masked before the reason is cut.
     #[test]
     fn check_outcome_masks_a_secret_before_cutting_the_reason() {
         let token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
@@ -1319,8 +1239,7 @@ mod tests {
         assert!(RemoteFolder::new("box", "~/src").is_err(), "only absolute");
     }
 
-    /// Only a POSIX login shell runs a thread's command line: fish reads `\'` inside single
-    /// quotes as an escaped quote, so a value could close [`sh_quote`]'s quoting there.
+    /// Checks that only a POSIX login shell is accepted.
     #[test]
     fn only_a_posix_login_shell_is_accepted() {
         let reply = |shell: &str| {
@@ -1384,8 +1303,7 @@ mod tests {
         }
     }
 
-    /// A CLI path with `=` would be read by `env` as an assignment, and an argument with a NUL
-    /// or a control character (a model or session id the other machine reported) can be no argv.
+    /// Checks that a CLI with `=` or an argument with a control character is refused.
     #[test]
     fn a_cli_with_an_equals_sign_or_an_argument_with_a_control_character_is_refused() {
         let folder = RemoteFolder::new("box", "/srv").unwrap();
@@ -1552,15 +1470,12 @@ mod tests {
         assert!(parse_probe("codex", "").is_err());
     }
 
-    /// What a POSIX login shell prints for the probe's quoting canary.
+    /// Returns what a POSIX login shell prints for the probe's quoting canary.
     fn canary_line() -> String {
         format!("{PROBE_QUOTE}{QUOTE_CANARY}\n")
     }
 
-    /// `$SHELL` is only what the account says: the canary is what the shell that parses the
-    /// command line printed. fish reads `\\` inside single quotes as one backslash (and would
-    /// read `\'` as a quote that does not close), so its transcript is refused even under a
-    /// `$SHELL` naming bash; so is a transcript with no canary, or a changed one.
+    /// Checks that the probe refuses a shell that does not quote as POSIX does.
     #[test]
     fn the_probe_refuses_a_shell_that_does_not_quote_as_posix_does() {
         let rest =
@@ -1627,8 +1542,7 @@ mod tests {
         assert_eq!(unreachable_notice("box"), "Could not reach box.");
     }
 
-    /// What the agent CLI or the shell there wrote to the same standard error never decides why
-    /// ssh failed, nor whether a terminal would help: only ssh's own lines do.
+    /// Checks that a batch failure reads only the lines ssh writes itself.
     #[test]
     fn a_batch_failure_reads_only_the_lines_ssh_writes_itself() {
         let cli = "Error: /srv/app/.env: Permission denied (os error 13)\n\
@@ -1673,8 +1587,7 @@ mod tests {
         }
     }
 
-    /// `Subsystem::ALL` is hand-maintained: `next` has no wildcard, so a new part does not
-    /// compile until it is chained in here, and walking the chain must give exactly `ALL`.
+    /// Checks that every subsystem says what a remote thread has.
     #[test]
     fn every_subsystem_says_what_a_remote_thread_has() {
         use Subsystem::*;

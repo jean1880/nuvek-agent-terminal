@@ -6,8 +6,7 @@ use std::time::Duration;
 use agent_core::provider::{ModelProvider, ProviderKind};
 use agent_kit::local_agent::{ChatClient, HttpChat};
 
-/// Accepts connections on a loopback port for as long as the test runs, answering each request
-/// with `body` and reporting its request line.
+/// Serves `body` to every request on a loopback port and reports each request line.
 fn listen(body: &'static str) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

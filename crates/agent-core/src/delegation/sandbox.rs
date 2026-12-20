@@ -9,17 +9,7 @@ pub struct SandboxedCommands {
     pub network: bool,
 }
 
-/// Whether a worker runs its commands sandboxed without asking: the setting is on, the agent is
-/// Claude or Codex, and its profile's own arguments (`profile_args`: what the user set on the
-/// profile, never what the app adds itself, such as a model server's overlay; `None` when they
-/// cannot be known) pass [`profile_blocks_sandbox`]. A writing worker must also have a worktree
-/// of its own (`lease`) and may run commands (nothing declared, or `exec` declared); a Codex one
-/// must also be allowed to edit (nothing declared, or `edit` declared): its sandbox lets it write
-/// the worktree without asking, which an exec-only limit forbids; a Claude worker's edits still
-/// go through the gate. A plan worker needs neither: its sandbox makes the whole filesystem
-/// read-only, so a command there is a read (a plan worker can never be declared `exec`). `None`:
-/// every command asks (a plan worker's is refused), as before. Network only when the parent
-/// declared it.
+/// Returns whether a worker runs its commands sandboxed without asking.
 pub fn sandboxed_commands(
     setting: bool,
     driver: Driver,
@@ -60,17 +50,7 @@ const CLAUDE_PROFILE_SETTINGS: [&str; 8] = [
     "spinnerTipsEnabled",
 ];
 
-/// Why a worker's profile arguments rule its commands out of running sandboxed without asking,
-/// or `None` when they do not. `args` are the profile's own, never what the app adds.
-///
-/// Claude, an allowlist: every argument must be one of [`CLAUDE_PROFILE_OPTIONS`] (with its value,
-/// separate or after `=`), or a `--settings` given as an inline JSON object whose top-level keys
-/// are all in [`CLAUDE_PROFILE_SETTINGS`]. Anything else (a settings file, permission rules, hooks,
-/// plugins, `--add-dir`, `--allowedTools`, `--mcp-config`, an unknown option) could approve a
-/// command's unsandboxed retry natively or widen the sandbox, so the worker asks for every command
-/// as before; the profile's own rules and hooks are left as they are.
-/// Codex: `--add-dir` or any `sandbox_workspace_write` override (`writable_roots`) widens its
-/// writable roots.
+/// Returns why a worker's profile arguments rule out sandboxed commands, if they do.
 pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'static str> {
     match driver {
         Driver::Claude => claude_profile_blocks_sandbox(args),
@@ -89,7 +69,7 @@ pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'stati
     }
 }
 
-/// [`profile_blocks_sandbox`] for Claude: the allowlist.
+/// Checks Claude profile arguments against the sandbox allowlist.
 fn claude_profile_blocks_sandbox(args: &[String]) -> Option<&'static str> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -150,11 +130,7 @@ pub const CLAUDE_ENV_BLOCKING_SANDBOX: [&str; 15] = [
     "CLAUDE_RUNNER_DENY_WRITE_FOLDERS",
 ];
 
-/// Which variable of the environment a worker starts with rules its commands out of running
-/// sandboxed without asking, or `None`. `value` is the variable's value in that environment
-/// exactly as the process will get it (the app's own, less what is unset, plus the profile's),
-/// `None` when it is not set. Claude only: [`CLAUDE_ENV_BLOCKING_SANDBOX`]; nothing is stripped
-/// or rewritten, the worker just asks as before.
+/// Returns which environment variable rules out sandboxed commands, if any.
 pub fn env_blocks_sandbox(
     driver: Driver,
     value: impl Fn(&str) -> Option<String>,
@@ -167,12 +143,7 @@ pub fn env_blocks_sandbox(
     }
 }
 
-/// The `--settings` object an eligible Claude child is started with: its command sandbox on,
-/// every sandboxed command still through the permission flow (`autoAllowBashIfSandboxed`
-/// false, so the app's gate sees each one), and a command that asks to leave the sandbox
-/// (`dangerouslyDisableSandbox`) put to the permission flow too rather than refused outright.
-/// A plan worker's ([`claude_read_only_sandbox_settings`]) is read-only and cannot be left.
-/// Network only when declared.
+/// Builds the `--settings` object for an eligible Claude child.
 pub fn claude_sandbox_settings(sandbox: SandboxedCommands, mode: TaskMode) -> Value {
     if !mode.writes() {
         return claude_read_only_sandbox_settings(sandbox);
@@ -188,16 +159,7 @@ pub fn claude_sandbox_settings(sandbox: SandboxedCommands, mode: TaskMode) -> Va
     json!({ "sandbox": block })
 }
 
-/// A plan worker's `--settings`: the sandbox on and required (`failIfUnavailable`: a sandbox
-/// that cannot start fails the command rather than running it unconfined), no command may leave
-/// it (`allowUnsandboxedCommands` false: `dangerouslyDisableSandbox` is refused by Claude
-/// itself, and by the gate), and every path denied for writing (`filesystem.denyWrite` `/`,
-/// which takes precedence over the working directory and any `allowWrite`). Each command still
-/// reaches the app's gate (`autoAllowBashIfSandboxed` false). Network only when declared.
-///
-/// The keys are accepted by Claude Code 2.1.346 (its `init` then reports `sandbox_enabled`), but
-/// the read-only behaviour itself is unverified live: on the host it was tried on, the sandbox
-/// failed closed (`apply-seccomp`) before running anything, as [`sandbox_failed`] recognises.
+/// Builds the `--settings` object for a plan worker's read-only sandbox.
 pub fn claude_read_only_sandbox_settings(sandbox: SandboxedCommands) -> Value {
     let mut block = json!({
         "enabled": true,
@@ -224,16 +186,7 @@ const MANAGED_SANDBOX_KEYS: [(&str, bool); 4] = [
 const MANAGED_FILESYSTEM_KEYS: [&str; 3] = ["denyWrite", "denyRead", "allowRead"];
 const WRITE_RULE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
-/// Why one managed settings document (`name`, its file name, never its content) could loosen a
-/// plan worker's read-only sandbox, or let its commands skip the app's gate, or `None`. Strict:
-/// a `sandbox` block may only tighten it ([`MANAGED_SANDBOX_KEYS`], [`MANAGED_FILESYSTEM_KEYS`]);
-/// permissions may add no folder and no writing allow rule, both of which Claude also takes as
-/// writable paths, no `Bash` allow rule (which would run a command without `can_use_tool`) and
-/// no `defaultMode` but `default`; no `hooks` (one could answer a call itself), nor a plugin
-/// enabled (`enabledPlugins`: one force-enabled there brings hooks that even
-/// `allowManagedHooksOnly` keeps) or a marketplace added (`extraKnownMarketplaces`); its `env` may set
-/// none of [`CLAUDE_ENV_BLOCKING_SANDBOX`]; and a policy helper, whose settings cannot be read
-/// here, rules it out. The reason names keys only, never a value.
+/// Returns why a managed settings document could loosen a plan worker's sandbox, if it could.
 pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<String> {
     let because = |what: &str| Some(format!("{name}: {what}"));
     let Some(doc) = doc.as_object() else {
@@ -342,8 +295,7 @@ pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<Strin
 
 pub const CLAUDE_UNSANDBOXED_FIELD: &str = "dangerouslyDisableSandbox";
 
-/// Whether a Claude `Bash` input stays in the sandbox: the escape field absent or exactly
-/// `false`. Any other value (`true`, a string, a number) counts as leaving it.
+/// Returns whether a Claude `Bash` input stays in the sandbox.
 pub fn claude_bash_stays_sandboxed(input: &Value) -> bool {
     match input.get(CLAUDE_UNSANDBOXED_FIELD) {
         None | Some(Value::Bool(false)) => true,
@@ -351,11 +303,7 @@ pub fn claude_bash_stays_sandboxed(input: &Value) -> bool {
     }
 }
 
-/// Whether a command's output says Claude's sandbox could not start on this system (seen on
-/// a kernel that refuses nested user namespaces to unprivileged processes): such a command
-/// failed closed, and every later one will too. Either the seccomp helper's own words, or a
-/// line in which bubblewrap itself (`bwrap:` at its start) reports that it was refused while
-/// setting up (`Permission denied`, `Operation not permitted`, `setting up uid map`).
+/// Returns whether a command's output says Claude's sandbox could not start.
 pub fn sandbox_failed(output: &str) -> bool {
     output.contains("apply-seccomp")
         || output.contains("nested userns")
@@ -421,9 +369,7 @@ mod tests {
         }
     }
 
-    /// A plan worker runs any command read-only: no lease or `exec` needed (it can never be
-    /// declared one), network only when declared, and never with the setting off or a profile
-    /// that could widen the sandbox.
+    /// Checks that a plan worker is eligible for its read-only sandbox.
     #[test]
     fn a_plan_worker_is_eligible_for_its_read_only_sandbox() {
         let plan = |setting, driver, lease, caps: Option<&[Capability]>| {
@@ -457,8 +403,7 @@ mod tests {
         }
     }
 
-    /// An exec-only worker (no `edit` declared): Claude's edits still reach the gate, so its
-    /// commands may run sandboxed; Codex's sandbox would let it write unasked, so it may not.
+    /// Checks that an exec-only Codex worker is not eligible but a Claude one is.
     #[test]
     fn an_exec_only_codex_worker_is_not_eligible_but_claude_is() {
         for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
@@ -481,9 +426,7 @@ mod tests {
         }
     }
 
-    /// A Claude worker whose environment loads plugins, moves its settings or turns permission
-    /// checks off asks for every command; an empty value, an unrelated variable or another agent
-    /// does not.
+    /// Checks that an environment loading plugins or moving settings rules out a Claude worker.
     #[test]
     fn an_environment_that_loads_plugins_or_settings_rules_a_claude_worker_out() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
@@ -513,9 +456,7 @@ mod tests {
         }
     }
 
-    /// A Claude profile keeps its workers' commands unasked only when it adds nothing beyond
-    /// display and model choices (an allowlist); Codex's writable roots widened from its command
-    /// line rule it out.
+    /// Checks that only display and model choices in a profile keep commands unasked.
     #[test]
     fn only_a_profile_of_display_and_model_choices_keeps_commands_unasked() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -628,8 +569,7 @@ mod tests {
         assert_eq!(net["sandbox"]["autoAllowBashIfSandboxed"], false);
     }
 
-    /// A plan worker's sandbox: required, never left, every path denied for writing; network
-    /// only when declared.
+    /// Checks that a plan worker's Claude sandbox is read-only and cannot be left.
     #[test]
     fn a_plan_workers_claude_sandbox_is_read_only_and_cannot_be_left() {
         let plain = claude_sandbox_settings(SandboxedCommands { network: false }, TaskMode::Plan);
@@ -650,10 +590,7 @@ mod tests {
         assert_eq!(net["sandbox"]["filesystem"]["denyWrite"], json!(["/"]));
     }
 
-    /// A managed settings document that could loosen a plan worker's read-only sandbox rules it
-    /// out; one that leaves it alone or only tightens it does not.
-    /// A worker environment that points Claude at managed settings the app never read, or turns
-    /// off a sandbox check, rules a Claude worker out.
+    /// Checks that an environment redirecting managed settings rules out a Claude worker.
     #[test]
     fn an_environment_that_redirects_managed_settings_rules_a_claude_worker_out() {
         for name in [

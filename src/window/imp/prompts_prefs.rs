@@ -14,7 +14,7 @@ const NAME_HELP: &str = "Typed after / in a thread's prompt: letters, digits, - 
 const FOLDER_HELP: &str = "Offered only in threads in this folder or inside it; blank: everywhere";
 const BODY_HELP: &str = "Put in the prompt for you to read and edit; never sent on its own";
 
-/// What a row's subtitle says of a prompt: its problem when it is not offered, else its scope.
+/// Returns what a row's subtitle says of a prompt.
 fn row_subtitle(prompt: &SavedPrompt, problem: Option<&str>) -> String {
     match problem {
         Some(problem) => format!("Not offered: {problem}"),
@@ -25,7 +25,7 @@ fn row_subtitle(prompt: &SavedPrompt, problem: Option<&str>) -> String {
     }
 }
 
-/// Each prompt's problem, as the typeahead judges them.
+/// Returns each prompt's problem, as the typeahead judges them.
 fn problems_of(prompts: &[SavedPrompt]) -> Vec<Option<String>> {
     saved_prompts::problems(
         prompts,
@@ -34,14 +34,14 @@ fn problems_of(prompts: &[SavedPrompt]) -> Vec<Option<String>> {
     )
 }
 
-/// The text of `view`.
+/// Returns the text of `view`.
 fn view_text(view: &gtk4::TextView) -> String {
     let buffer = view.buffer();
     let (start, end) = buffer.bounds();
     buffer.text(&start, &end, false).to_string()
 }
 
-/// Shows `problem` (or, with none, the help) under a text view, for the eye and a screen reader.
+/// Shows `problem` or the help under a text view.
 fn mark_view(view: &gtk4::TextView, note: &gtk4::Label, problem: Option<&str>) {
     match problem {
         Some(problem) => {
@@ -63,7 +63,7 @@ fn mark_view(view: &gtk4::TextView, note: &gtk4::Label, problem: Option<&str>) {
     }
 }
 
-/// The three fields of a prompt, as an edited row and the new-prompt form both show them.
+/// The three fields of a prompt.
 struct Fields {
     name_row: adw::ActionRow,
     name: gtk4::Entry,
@@ -78,7 +78,7 @@ struct Fields {
 }
 
 impl Fields {
-    /// The fields filled from `prompt`. `apply_label` names the text's button.
+    /// Builds the fields filled from `prompt`.
     fn new(prompt: &SavedPrompt, apply_label: &str) -> Self {
         let (name_row, name) = entry_row("Name", NAME_HELP, &prompt.name, "review");
 
@@ -177,7 +177,7 @@ impl Fields {
         }
     }
 
-    /// The fields a new prompt is read from.
+    /// Returns the fields a new prompt is read from.
     fn form(&self) -> Form {
         Form {
             name: self.name.clone(),
@@ -189,9 +189,7 @@ impl Fields {
         }
     }
 
-    /// Opens a folder chooser over the window the button is in (the Settings dialog's own), a
-    /// folder picked goes into the folder entry and `then` runs. The chooser starts where it
-    /// likes: looking the typed folder up first would touch the disk on the main thread.
+    /// Opens a folder chooser and puts the picked folder in the folder entry.
     fn connect_choose(&self, then: impl Fn() + 'static) {
         let folder = self.folder.downgrade();
         let then = Rc::new(then);
@@ -220,7 +218,7 @@ impl Fields {
     }
 }
 
-/// One prompt's row and the controls whose names say which prompt they act on.
+/// One prompt's row and its controls.
 struct PromptRow {
     row: adw::ExpanderRow,
     named: Vec<(gtk4::Button, &'static str)>,
@@ -231,7 +229,7 @@ struct PromptRow {
 }
 
 impl PromptRow {
-    /// Names the row and its controls after `label` (`/name`).
+    /// Names the row and its controls after `label`.
     fn name(&self, label: &str) {
         self.row.set_title(&glib::markup_escape_text(label));
         for (button, verb) in &self.named {
@@ -252,7 +250,7 @@ struct Form {
     folder_row: adw::ActionRow,
 }
 
-/// [`Form`] held weakly, as its own widgets' handlers must hold it.
+/// A weak handle on the new-prompt form.
 #[derive(Clone)]
 struct WeakForm {
     name: glib::WeakRef<gtk4::Entry>,
@@ -275,7 +273,7 @@ impl Form {
         }
     }
 
-    /// What the fields hold now, as a prompt (no id).
+    /// Returns what the fields hold now as a prompt.
     fn candidate(&self) -> SavedPrompt {
         let folder = self.folder.text().trim().to_owned();
         SavedPrompt {
@@ -300,9 +298,7 @@ impl WeakForm {
     }
 }
 
-/// The Saved Prompts group while Settings is open: one row per prompt, rebuilt when one is
-/// added, copied, deleted or put back. Held only by its controls' handlers, and holding the
-/// window and the group weakly, so closing Settings frees it.
+/// The Saved Prompts group while Settings is open.
 struct Prompts {
     window: glib::WeakRef<Window>,
     group: glib::WeakRef<adw::PreferencesGroup>,
@@ -316,7 +312,7 @@ impl Prompts {
         self.window.upgrade()
     }
 
-    /// Draws one row per prompt (or the empty line), then the new-prompt form.
+    /// Draws one row per prompt and then the new-prompt form.
     fn rebuild(self: &Rc<Self>) {
         let (Some(group), Some(add_row), Some(empty), Some(window)) = (
             self.group.upgrade(),
@@ -344,8 +340,7 @@ impl Prompts {
         self.refresh();
     }
 
-    /// Brings every row's title and subtitle up to date: a change to one prompt can make
-    /// another a duplicate, or stop it being one.
+    /// Brings every row's title and subtitle up to date.
     fn refresh(&self) {
         let Some(window) = self.window() else {
             return;
@@ -402,15 +397,13 @@ impl Prompts {
         }
     }
 
-    /// Saves the config after a change and brings the rows up to date.
+    /// Saves the config after a change and updates the rows.
     fn changed(&self, window: &Window) {
         window.imp().schedule_config_save();
         self.refresh();
     }
 
-    /// Runs `edit` on the prompt at `index` when it is still the one `shown` was built from (a
-    /// commit arriving after the list changed under it does nothing), then keeps `shown` in
-    /// step. Returns what `edit` said, or `None` when the prompt is not there any more.
+    /// Runs `edit` on the prompt at `index` if it is still the one shown.
     fn edit<T>(
         &self,
         index: usize,
@@ -430,9 +423,7 @@ impl Prompts {
         Some((window, result))
     }
 
-    /// Removes the prompt at `index` when it is still `shown`, leaving `shown` unchanged so
-    /// another click or focus-leave on the dying row before the idle rebuild cannot hit the
-    /// prompt that shifted into `index`.
+    /// Removes the prompt at `index` if it is still the one shown.
     fn remove_at(
         &self,
         index: usize,
@@ -688,8 +679,7 @@ impl Prompts {
         shown
     }
 
-    /// Says `text` on the Settings dialog's toast overlay; with `undo`, offers to put that
-    /// removed prompt back where it was.
+    /// Shows `text` as a toast, optionally offering to put a removed prompt back.
     fn toast(self: &Rc<Self>, text: &str, undo: Option<(usize, SavedPrompt)>) {
         let Some(group) = self.group.upgrade() else {
             return;
@@ -736,7 +726,7 @@ impl Prompts {
 }
 
 impl AgentTerminalWindow {
-    /// Settings → General → Saved Prompts.
+    /// Builds the Saved Prompts group.
     pub(super) fn saved_prompts_group(&self) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
             .title("Saved Prompts")
@@ -931,10 +921,7 @@ pub(super) mod tests {
         );
     }
 
-    /// The Saved Prompts group, driven as a user drives it: a field is saved only when it is
-    /// valid and committed, a refusal is shown on the field and saves nothing, an invalid entry
-    /// already in the file is listed and kept, Duplicate and Delete change the list, and an Undo
-    /// that would now clash is refused. Run from the window test.
+    /// Checks that the Saved Prompts group saves only what is valid.
     pub(in crate::window) fn the_saved_prompts_group_saves_only_what_is_valid(
         window: &crate::window::AgentTerminalWindow,
     ) {

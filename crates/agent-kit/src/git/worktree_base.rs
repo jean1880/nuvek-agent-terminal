@@ -1,6 +1,6 @@
 use super::{
-    commit_tree, create_ref, diff_against, discover, fresh_snapshot, git_raw, numstat_totals,
-    trimmed, DiffOutcome, RepoInfo, SessionStat, QUERY_TIMEOUT_SECS,
+    commit_tree, create_ref, diff_against, diff_trees, discover, fresh_snapshot, git_raw,
+    numstat_totals, trimmed, DiffOutcome, RepoInfo, SessionStat, QUERY_TIMEOUT_SECS,
 };
 use crate::diff::{DiffBase, SessionStart};
 use std::path::Path;
@@ -68,24 +68,49 @@ pub fn take_worktree_baseline(toplevel: &Path) -> Result<Option<String>, String>
     }
 }
 
-/// The diff of the worktree at `toplevel` for `base`, ThisTab from `baseline` and LastTurn from `last_turn`, never offering Undo.
+/// Snapshots the worktree at `toplevel` as a bare tree id, writing no ref; `None` outside a repository or when git is busy.
+pub fn take_worktree_snapshot(toplevel: &Path) -> Result<Option<String>, String> {
+    let Some(repo) = repo_at(toplevel)? else {
+        return Ok(None);
+    };
+    fresh_snapshot(&repo, "worktree-turn")
+}
+
+/// Whether `tree` is still in `repo`'s object store.
+fn tree_exists(repo: &RepoInfo, tree: &str) -> bool {
+    git_raw(
+        &repo.toplevel,
+        ["cat-file", "-e", &format!("{tree}^{{tree}}")],
+        &[],
+        QUERY_TIMEOUT_SECS,
+    )
+    .is_ok()
+}
+
+/// The diff of the worktree at `toplevel` for `base`, ThisTab from `baseline` and LastTurn between the `last_turn` start and end snapshots, never offering Undo.
 pub fn worktree_diff(
     toplevel: &Path,
     base: DiffBase,
     baseline: Option<&str>,
-    last_turn: Option<&str>,
+    last_turn: Option<(&str, &str)>,
 ) -> Result<DiffOutcome, String> {
     let Some(repo) = repo_at(toplevel)? else {
         return Ok(DiffOutcome::NotRepo);
     };
     let (base, start) = match base {
-        DiffBase::LastTurn => match last_turn {
-            Some(rev) => (
-                DiffBase::ThisTab,
-                SessionStart::At(checked(rev)?.to_owned()),
-            ),
-            None => return Ok(DiffOutcome::Unavailable(NO_LAST_TURN.to_string())),
-        },
+        DiffBase::LastTurn => {
+            let Some((from, to)) = last_turn else {
+                return Ok(DiffOutcome::Unavailable(NO_LAST_TURN.to_string()));
+            };
+            let (from, to) = (checked(from)?, checked(to)?);
+            if !tree_exists(&repo, from) || !tree_exists(&repo, to) {
+                return Ok(DiffOutcome::Unavailable(NO_LAST_TURN.to_string()));
+            }
+            let mut diff = diff_trees(&repo, from, to)?;
+            diff.undo_to = None;
+            diff.to_checkpoint = None;
+            return Ok(DiffOutcome::Ready(diff));
+        }
         DiffBase::ThisTab => match baseline {
             Some(rev) => (base, SessionStart::At(checked(rev)?.to_owned())),
             None => return Ok(DiffOutcome::Unavailable(NOTHING_RECORDED.to_string())),
@@ -265,24 +290,55 @@ mod tests {
     }
 
     #[test]
-    fn last_turn_diffs_from_the_latest_snapshot_and_leaves_user_state_alone() {
+    fn last_turn_is_the_last_finished_turn_between_its_snapshots_and_leaves_user_state_alone() {
         let Some(main) = repo() else { return };
         let parent = tempfile::tempdir().unwrap();
         let wt = linked(main.path(), parent.path(), "side");
-        fs::write(wt.join("a.txt"), "turn one\n").unwrap();
-        let first = take_worktree_baseline(&wt).unwrap().unwrap();
-        fs::write(wt.join("b.txt"), "turn one too\n").unwrap();
-        let second = take_worktree_baseline(&wt).unwrap().unwrap();
-        fs::write(wt.join("new.txt"), "turn two\n").unwrap();
+        let snap = |dir: &Path| take_worktree_snapshot(dir).unwrap().unwrap();
+        fs::write(wt.join("a.txt"), "before one\n").unwrap();
+        let start_one = snap(&wt);
+        fs::write(wt.join("b.txt"), "turn one\n").unwrap();
+        let end_one = snap(&wt);
+        let start_two = snap(&wt);
+        fs::write(wt.join("new.txt"), "turn two, still running\n").unwrap();
         let before = user_state(&wt);
-        let last = ready(worktree_diff(&wt, DiffBase::LastTurn, None, Some(&second)).unwrap());
-        assert_eq!(paths(&last), vec!["new.txt"]);
-        let both = ready(worktree_diff(&wt, DiffBase::LastTurn, None, Some(&first)).unwrap());
-        assert_eq!(paths(&both), vec!["b.txt", "new.txt"]);
+        let last = ready(
+            worktree_diff(&wt, DiffBase::LastTurn, None, Some((&start_one, &end_one))).unwrap(),
+        );
+        assert_eq!(
+            paths(&last),
+            vec!["b.txt"],
+            "turn two's edit is not in turn one's"
+        );
         assert_eq!(last.undo_to, None);
         assert_eq!(last.to_checkpoint, None);
+        let ended = snap(&wt);
+        let two = ready(
+            worktree_diff(&wt, DiffBase::LastTurn, None, Some((&start_two, &ended))).unwrap(),
+        );
+        assert_eq!(paths(&two), vec!["new.txt"]);
         assert_eq!(user_state(&wt), before);
-        assert!(worktree_diff(&wt, DiffBase::LastTurn, None, Some("--output=x")).is_err());
+        assert!(fs::read_dir(main.path().join(".git/refs"))
+            .unwrap()
+            .all(|e| e.unwrap().file_name() != "agent-terminal"));
+        assert!(worktree_diff(
+            &wt,
+            DiffBase::LastTurn,
+            None,
+            Some(("--output=x", &end_one))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_collected_turn_snapshot_is_unavailable_not_an_error() {
+        let Some(main) = repo() else { return };
+        let gone = "0123456789abcdef0123456789abcdef01234567";
+        let here = take_worktree_snapshot(main.path()).unwrap().unwrap();
+        assert_eq!(
+            worktree_diff(main.path(), DiffBase::LastTurn, None, Some((gone, &here))).unwrap(),
+            DiffOutcome::Unavailable(NO_LAST_TURN.to_string())
+        );
     }
 
     #[test]

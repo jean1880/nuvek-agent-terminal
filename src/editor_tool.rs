@@ -52,7 +52,7 @@ impl EditorTools {
     }
 }
 
-/// The button label.
+/// Returns the button label.
 pub fn open_label(tool: &EditorTool) -> String {
     format!("Open in {}", tool.name)
 }
@@ -73,7 +73,7 @@ pub struct OpenRequest {
 }
 
 impl OpenRequest {
-    /// A request for `location`.
+    /// Returns a request for `location`.
     pub fn at(folder: impl Into<PathBuf>, location: editor::Location) -> Self {
         Self {
             folder: folder.into(),
@@ -99,7 +99,7 @@ pub fn judge(req: &OpenRequest) -> Result<Target, String> {
     Ok(target)
 }
 
-/// [`judge`], then refuses a file outside the folder.
+/// Judges the request, then refuses a file outside the folder.
 pub fn contain(req: &OpenRequest, confirmed: Option<&Path>) -> Result<Target, String> {
     let target = judge(req)?;
     if !target.inside && confirmed != Some(target.abs.as_path()) {
@@ -145,7 +145,7 @@ pub fn prepare(
     })
 }
 
-/// The whole open, blocking.
+/// Opens the file, blocking until it is done.
 pub fn open_blocking(
     tool: &EditorTool,
     req: &OpenRequest,
@@ -246,7 +246,7 @@ async fn open_in(
     .unwrap_or_else(|_| Err("opening the editor panicked".to_owned()))
 }
 
-/// The system's handler.
+/// Opens the file with the system's handler.
 async fn open_default(req: OpenRequest, confirmed: Option<PathBuf>) -> Result<(), String> {
     let target = gio::spawn_blocking(move || contain(&req, confirmed.as_deref()))
         .await

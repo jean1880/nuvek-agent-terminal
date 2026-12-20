@@ -15,7 +15,7 @@ pub fn has_hidden(text: &str) -> bool {
     text.chars().any(is_hidden)
 }
 
-/// `text` without its [`is_hidden`] characters.
+/// Returns `text` without its [`is_hidden`] characters.
 pub fn without_hidden(text: &str) -> String {
     text.chars().filter(|c| !is_hidden(*c)).collect()
 }
@@ -33,7 +33,7 @@ pub fn has_control_or_bidi(s: &str, allowed: &[char]) -> bool {
         .any(|c| (c.is_control() && !allowed.contains(&c)) || is_bidi_or_zero_width(c))
 }
 
-/// `s` cut to at most `max` bytes at a character boundary.
+/// Returns `s` cut to at most `max` bytes at a character boundary.
 pub fn truncate_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
@@ -50,7 +50,7 @@ pub fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
     serde_json::to_string(v).map_or(usize::MAX, |s| s.len())
 }
 
-/// `text` with CRLF and every other line separator a model may honour.
+/// Returns `text` with CRLF and every other line separator a model may honour normalised.
 pub fn normalise_line_breaks(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
@@ -61,7 +61,7 @@ pub fn normalise_line_breaks(text: &str) -> String {
         .collect()
 }
 
-/// `lines` joined with `\n`, each one `matches` accepts quoted with `> `.
+/// Joins `lines` with `\n`, quoting each one `matches` accepts with `> `.
 pub fn quote_matching_lines<'a>(
     lines: impl Iterator<Item = &'a str>,
     matches: impl Fn(&str) -> bool,

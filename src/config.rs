@@ -130,7 +130,7 @@ pub fn is_valid_profile_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// A fresh profile id.
+/// Returns a fresh profile id.
 pub fn new_profile_id() -> String {
     format!("p-{}", fresh_hex())
 }
@@ -191,7 +191,7 @@ pub fn new_agent_profile(driver: agent_core::adapter::Driver) -> Profile {
     profile
 }
 
-/// `base`, or `base 2`, `base 3`….
+/// Returns `base`, or `base 2`, `base 3`… whichever name is unused.
 pub fn unique_profile_name(profiles: &[Profile], base: &str) -> String {
     let taken = |name: &str| profiles.iter().any(|p| p.name == name);
     if !taken(base) {
@@ -567,7 +567,7 @@ fn default_icon_unknown() -> String {
 
 pub const MAX_INDICATORS: usize = 5;
 
-/// The app's colours.
+/// The app's colour scheme choices.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
@@ -879,7 +879,7 @@ impl TerminalConfig {
         }
     }
 
-    /// [`Self::permission_sources`] as paths.
+    /// Returns [`Self::permission_sources`] as paths.
     pub fn permission_source_paths(&self) -> Vec<PathBuf> {
         self.permission_sources
             .iter()
@@ -1275,7 +1275,7 @@ impl TerminalConfig {
         Self::config_dir().join("config.json")
     }
 
-    /// The model tag file.
+    /// Returns the model tag file's path.
     pub fn model_tags_file(&self) -> PathBuf {
         Self::model_tags_file_in(
             self.model_tags_path.as_deref(),
@@ -1283,7 +1283,7 @@ impl TerminalConfig {
         )
     }
 
-    /// [`Self::model_tags_file`] with the config directory passed in.
+    /// Returns the model tag file's path with the config directory passed in.
     fn model_tags_file_in(set: Option<&str>, config_dir: &Path) -> PathBuf {
         match set.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => PathBuf::from(crate::utils::expand_tilde(p)),
@@ -1299,7 +1299,7 @@ impl TerminalConfig {
         )
     }
 
-    /// [`Self::user_model_tags_file`] with the config directory passed in.
+    /// Returns the user model tag file's path with the config directory passed in.
     fn user_model_tags_file_in(set: Option<&str>, config_dir: &Path) -> PathBuf {
         match set.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => PathBuf::from(crate::utils::expand_tilde(p)),
@@ -1307,7 +1307,7 @@ impl TerminalConfig {
         }
     }
 
-    /// The pre-2.0 configuration directory.
+    /// Returns the pre-2.0 configuration directory.
     fn legacy_config_path() -> PathBuf {
         Self::config_home()
             .join("antigravity-terminal")
@@ -1705,7 +1705,7 @@ impl TerminalConfig {
         index
     }
 
-    /// The Local agent's servers.
+    /// Returns the Local agent's servers.
     pub fn local_servers(&self) -> Vec<&Profile> {
         self.profiles
             .iter()
@@ -3058,7 +3058,7 @@ mod tests {
         assert_eq!(back.duplicate("Copy").free_to_run, Some(true));
     }
 
-    /// `headroom_probe`.
+    /// Checks that a server's `headroom_probe` is optional and round-trips.
     #[test]
     fn a_servers_headroom_probe_is_optional_and_round_trips() {
         use agent_core::headroom_probe::{HeadroomProbe, DEFAULT_TIMEOUT_S};

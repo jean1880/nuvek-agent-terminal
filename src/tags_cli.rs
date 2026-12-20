@@ -77,7 +77,7 @@ fn driver_named(name: &str) -> Result<Driver, String> {
         })
 }
 
-/// The profile `text` names.
+/// Returns the profile `text` names.
 pub fn resolve_profile<'a>(profiles: &'a [Profile], text: &str) -> Result<&'a Profile, String> {
     let text = text.trim();
     if let Some(p) = profiles.iter().find(|p| p.id == text) {

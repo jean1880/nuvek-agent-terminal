@@ -35,7 +35,7 @@ pub(crate) enum Role {
     Child,
 }
 
-/// `$XDG_RUNTIME_DIR/agent-terminal`, proven a real 0700 directory owned by this uid.
+/// A `$XDG_RUNTIME_DIR/agent-terminal` directory proven real, 0700 and owned by this uid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeDir(PathBuf);
 
@@ -80,7 +80,7 @@ pub(crate) struct InheritMcpSource {
     pub repo_root: Option<PathBuf>,
 }
 
-/// Input of `launch::prepare_binding`.
+/// The input of `launch::prepare_binding`.
 #[derive(Debug, Clone)]
 pub(crate) struct BindingRequest {
     pub driver: Driver,
@@ -142,11 +142,11 @@ pub(crate) trait CallDispatcher {
     /// The result of call `id` was written to the connection.
     fn delivered(&self, conn: ConnId, id: u64);
     fn cancel(&self, conn: ConnId, id: u64);
-    /// The connection is gone.
+    /// Handles the loss of a connection.
     fn closed(&self, conn: ConnId);
 }
 
-/// `/proc` facts for L3 and the census.
+/// A source of `/proc` facts for L3 and the census.
 pub(crate) trait ProcFacts {
     fn stat(&self, pid: u32) -> Option<String>;
     fn exe_id(&self, pid: u32) -> Option<(u64, u64)>;
@@ -194,7 +194,7 @@ pub(crate) trait ApprovalGate {
     }
 }
 
-/// Constructor input of `authority::ChildAuthority::new`.
+/// The constructor input of `authority::ChildAuthority::new`.
 #[derive(Clone)]
 pub(crate) struct AuthorityParams {
     pub inherited: InheritedAuthority,
@@ -234,7 +234,7 @@ pub(crate) trait DelegationHooks {
     }
     /// Takes the binding staged for exactly this generation.
     fn binding(&self, driver: Driver, generation: ProcessGeneration) -> Option<LaunchBinding>;
-    /// After a successful spawn.
+    /// Handles a successful spawn.
     fn process_started(&self, generation: ProcessGeneration, pid: Option<i32>, watch: ExitWatch);
     /// The binding taken for `generation` will.
     fn launch_abandoned(&self, _generation: ProcessGeneration) {}
@@ -266,7 +266,7 @@ pub(crate) trait ChildPublish {
     fn scope(&self) -> Option<Scope> {
         None
     }
-    /// [`Self::persist`] for an event that belongs to `scope`.
+    /// Persists an event that belongs to `scope`.
     fn persist_in(&self, _scope: &Scope, thread: &str, provider: Option<&str>, env: &Envelope) {
         self.persist(thread, provider, env);
     }
@@ -341,7 +341,7 @@ pub(crate) trait WorkerSubscriber {
     /// All of the history has been replayed.
     fn replay_finished(&self) {}
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]);
-    /// `from` just sent `to` a task or a message.
+    /// Records that `from` just sent `to` a task or a message.
     fn spoke(&self, _from: &WorkerId, _to: &WorkerId) {}
 }
 

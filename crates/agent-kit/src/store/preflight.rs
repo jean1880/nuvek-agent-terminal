@@ -221,7 +221,7 @@ pub(crate) fn resolve(db: &Path) -> Result<PathBuf> {
     Ok(real)
 }
 
-/// `fail_at` outside tests: nothing.
+/// Expands to nothing outside tests.
 #[cfg(not(test))]
 macro_rules! fail_at {
     ($hooks:expr, $at:ident) => {

@@ -44,7 +44,7 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
 }
 
-/// `****` plus the last four characters, the masking convention.
+/// Returns `****` plus the last four characters, the masking convention.
 fn mask(secret: &str) -> String {
     let tail: Vec<char> = secret.chars().rev().take(4).collect();
     format!("****{}", tail.into_iter().rev().collect::<String>())
@@ -800,7 +800,7 @@ fn shell_mask(text: &str, from: usize, s: usize, e: usize) -> String {
     out
 }
 
-/// `start` moved past spaces and tabs.
+/// Returns `start` moved past spaces and tabs.
 fn skip_blanks(bytes: &[u8], mut start: usize) -> usize {
     while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
         start += 1;
@@ -1301,7 +1301,7 @@ mod tests {
         ("%cu%", concat!("cu", "rl")),
     ];
 
-    /// `template` with every marker replaced by the word it stands for.
+    /// Returns `template` with every marker replaced by the word it stands for.
     pub(super) fn fx(template: &str) -> String {
         MARKERS
             .iter()
@@ -1677,7 +1677,7 @@ mod tests {
             );
         }
 
-        /// `redact` is idempotent on its own output.
+        /// Checks that redacting its own output changes nothing.
         #[test]
         fn redact_is_idempotent_on_its_output() {
             for text in [

@@ -57,7 +57,7 @@ impl Popup {
         self.open = false;
     }
 
-    /// Mouse selection.
+    /// Selects an item by mouse.
     pub fn select(&mut self, index: usize) {
         if index < self.len {
             self.selected = index;
@@ -143,7 +143,7 @@ pub fn parse_mode(arg: &str) -> Option<Mode> {
     }
 }
 
-/// `/handoff` argument → agent.
+/// Parses a `/handoff` argument into an agent.
 pub fn parse_driver(arg: &str) -> Option<Driver> {
     match arg.trim().to_lowercase().as_str() {
         "claude" => Some(Driver::Claude),

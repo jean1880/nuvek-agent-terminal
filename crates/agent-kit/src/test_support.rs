@@ -51,7 +51,7 @@ pub fn init_repo_at(dir: &Path, files: &[(&str, &[u8])]) {
     git(dir, &["commit", "-q", "-m", "init"]);
 }
 
-/// Whether git is installed.
+/// Returns whether git is installed.
 pub fn git_or_skip() -> bool {
     let installed = crate::git::git_installed();
     if !installed {

@@ -167,7 +167,7 @@ mod tests {
         static TEST_SANDBOX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     type CommittedHook = Rc<dyn Fn(&agent_core::event::Event)>;
-    /// `request` as the bridge sends it, with call id `id`.
+    /// Builds the call for `request` as the bridge sends it, with call id `id`.
     fn call(id: u64, request: ToolRequest) -> agent_core::delegation::ipc::Call {
         agent_core::delegation::ipc::Call {
             id,
@@ -305,7 +305,7 @@ mod tests {
             }
         });
     }
-    /// `command` picks the fixture profile's driver.
+    /// Builds a harness whose fixture profile's driver `command` picks.
     fn harness_with(command: &str) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
         let dir = tempfile::tempdir().expect("private directory");
         {

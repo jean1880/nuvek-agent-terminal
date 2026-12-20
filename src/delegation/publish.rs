@@ -496,7 +496,7 @@ pub(super) fn encoded_len(env: &Envelope) -> usize {
             Ok(())
         }
     }
-    /// `text` as a JSON string holds it.
+    /// Returns the length `text` has as a JSON string.
     fn escaped(text: &str) -> usize {
         text.bytes()
             .map(|b| match b {
@@ -541,7 +541,7 @@ pub(super) fn category(event: &Event) -> Option<EventCategory> {
         _ => return None,
     })
 }
-/// A turn's own events.
+/// Returns whether `event` belongs to a turn.
 fn in_turn(event: &Event) -> bool {
     matches!(
         event,
@@ -906,7 +906,7 @@ impl Supervisor {
         self.run_ended(worker, run, stored_worker.state, None);
         true
     }
-    /// `run`'s end is stored.
+    /// Records that `run` of `worker` has ended.
     fn run_ended(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,

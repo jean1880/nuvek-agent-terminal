@@ -289,12 +289,12 @@ impl AgentProcess {
         pump(shared);
     }
 
-    /// `f` is told, once, why a write to stdin failed while the process carried on running.
+    /// Calls `f` once when a write to stdin fails while the process carries on running.
     pub fn connect_write_failure(&self, f: impl FnOnce(String) + 'static) {
         *self.shared.on_write_failure.borrow_mut() = Some(Box::new(f));
     }
 
-    /// `f` is told of each line of stdout.
+    /// Sets `f` as the callback for a stdout line that is too long.
     pub fn connect_long_line(&self, f: impl Fn() + 'static) {
         *self.shared.on_long_line.borrow_mut() = Some(Rc::new(f));
     }
@@ -330,7 +330,7 @@ impl ExitWatch {
         self.shared.phase()
     }
 
-    /// `f` is called on the main thread with every later phase, ending with [`StopPhase::Exited`].
+    /// Calls `f` on the main thread with every later phase, ending with [`StopPhase::Exited`].
     pub fn connect_phase(&self, f: impl Fn(StopPhase) + 'static) {
         if !self.shared.exited.get() {
             self.shared.watchers.borrow_mut().push(Rc::new(f));
@@ -410,7 +410,7 @@ pub(crate) fn live_agents() -> usize {
     LIVE.with(|l| l.borrow().len())
 }
 
-/// The state letter.
+/// Returns the process's state letter.
 fn leader_state(pid: i32) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit(')').next()?.trim_start().chars().next()
@@ -616,7 +616,7 @@ pub async fn write_key_file(argv: &mut [String], key: String) -> Result<KeyFileH
     write_key_file_in(&key_root()?, argv, key).await
 }
 
-/// [`write_key_file`] under `root`.
+/// Writes a key file under `root`.
 pub async fn write_key_file_in(
     root: &std::path::Path,
     argv: &mut [String],
@@ -647,7 +647,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Where key files go.
+/// Returns the folder key files go in.
 fn key_root() -> Result<std::path::PathBuf, String> {
     #[cfg(test)]
     if let Some(root) = TEST_KEY_ROOT.with(|r| r.borrow().clone()) {
@@ -760,7 +760,7 @@ pub struct SideOutput {
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 const SIDE_OUTPUT_CAP: usize = 1 << 20;
 
-/// [`run_side`] with both streams, read as they arrive.
+/// Runs [`run_side`] and returns both streams, read as they arrive.
 pub async fn run_side_full(
     argv: Vec<String>,
     cwd: Option<String>,
@@ -1033,7 +1033,7 @@ mod tests {
         });
     }
 
-    /// Whether `pid` is gone.
+    /// Returns whether `pid` is gone.
     fn is_gone(pid: i32) -> bool {
         leader_state(pid).is_none_or(|s| s == 'Z')
     }
@@ -1289,7 +1289,7 @@ mod tests {
         assert_eq!(out.trim(), "same");
     }
 
-    /// An unbound thread-model placeholder.
+    /// Checks that an unbound thread-model placeholder is never exported.
     #[test]
     fn an_unbound_thread_model_is_never_exported() {
         let env = AgentEnv {

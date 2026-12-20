@@ -664,7 +664,7 @@ impl Supervisor {
         self.notify_registry();
         Ok(accepted.receipt)
     }
-    /// The root thread's folder.
+    /// Returns the root thread's folder.
     pub(super) fn root_folder(&self, root: &WorkerId) -> Option<String> {
         let state = self.state.borrow();
         let cwd = state.workers.get(root)?.cwd.to_str()?;

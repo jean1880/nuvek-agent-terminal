@@ -99,7 +99,7 @@ pub fn validate_alias(alias: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// [`validate_alias`]'s length and character rules.
+/// Checks [`validate_alias`]'s length and character rules.
 fn validate_alias_chars(alias: &str) -> Result<(), String> {
     if alias.is_empty() {
         return Err("Enter the machine's ssh name (a Host alias, host name or user@host)".into());

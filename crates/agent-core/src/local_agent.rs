@@ -59,7 +59,7 @@ impl RunnerArgs {
         out
     }
 
-    /// The arguments after [`RUNNER_FLAG`].
+    /// Returns the arguments after [`RUNNER_FLAG`].
     pub fn to_args(&self) -> Vec<String> {
         let mut out = Self::server_args(&self.server, self.key_env.as_deref());
         out.extend(self.session_args());
@@ -614,7 +614,7 @@ pub fn content_address(bytes: &[u8]) -> String {
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Standard, padded base64.
+/// Returns `bytes` as standard, padded base64.
 pub fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -778,7 +778,7 @@ impl StreamReader {
         Self::default()
     }
 
-    /// [`Self::new`], knowing the tool names offered besides the built-ins.
+    /// Builds like [`Self::new`], knowing the tool names offered besides the built-ins.
     pub fn with_known_names<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
         Self {
             known_names: names.into_iter().map(Into::into).collect(),

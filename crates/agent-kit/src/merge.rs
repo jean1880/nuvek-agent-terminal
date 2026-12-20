@@ -602,7 +602,7 @@ fn tip(repo: &Path, name: &str, env: &[(&str, &OsStr)]) -> Result<String, String
     }
 }
 
-/// `rev-list --left-right --count` output: the left count, then the right.
+/// Reads the `rev-list --left-right --count` output: the left count, then the right.
 fn read_counts(out: &[u8]) -> Option<(u32, u32)> {
     let text = String::from_utf8_lossy(out);
     let mut parts = text.split_whitespace();
@@ -1775,7 +1775,7 @@ mod tests {
             ENV.iter().map(|(k, v)| (*k, OsStr::new(v))).collect()
         }
 
-        /// `<tmp>/main` on `main`, and a worktree on `feat` with one commit of its own.
+        /// A fixture of `<tmp>/main` on `main` and a worktree on `feat` with one commit.
         struct Fixture {
             tmp: tempfile::TempDir,
             main: PathBuf,

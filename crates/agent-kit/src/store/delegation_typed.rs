@@ -458,7 +458,7 @@ impl Store {
         }
     }
 
-    /// `w` and every descendant, `w` first, then breadth first by creation.
+    /// Returns `w` and every descendant, `w` first, then breadth first by creation.
     pub fn delegation_subtree(&self, w: &WorkerId) -> Result<Vec<WorkerId>> {
         let row = self.worker_row(w)?;
         let all = self.delegation_workers_of_root(&row.root_id)?;
@@ -926,7 +926,7 @@ impl Store {
         }))
     }
 
-    /// `target` must be a strict descendant of `principal` in the same root.
+    /// Checks that `target` is a strict descendant of `principal` in the same root.
     fn descendant_check(
         &self,
         principal: &WorkerRow,
@@ -1225,7 +1225,7 @@ impl Store {
         self.end_undispatched(row, error, DeliveryState::Cancelled, now)
     }
 
-    /// [`Self::invalidate_operation`], its queued parent→child message moving to `message`.
+    /// Ends an undispatched operation, moving its queued message to `message`.
     fn end_undispatched(
         &self,
         row: &OperationRow,
@@ -1325,7 +1325,7 @@ impl Store {
         }))
     }
 
-    /// [`Store::record_delegation_dispatch`].
+    /// Records a dispatch once, as [`Store::record_delegation_dispatch`] does.
     pub fn record_delegation_dispatch_once(
         &self,
         op: &OperationId,
@@ -1982,7 +1982,7 @@ impl Store {
         })
     }
 
-    /// Historical relinking.
+    /// Relinks historical events and aliases under `root_worker`.
     pub fn relink_delegation_history(
         &self,
         root_worker: &WorkerId,
@@ -2924,7 +2924,7 @@ fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
 
 const MAX_ACTIVITY_SUMMARY_BYTES: usize = 240;
 
-/// `text`'s first non-empty line, cut on a character boundary to `max` bytes with the cut.
+/// Returns `text`'s first non-empty line, cut on a character boundary to `max` bytes.
 fn first_line(text: &str, max: usize) -> String {
     const MARK: &str = "…";
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -2937,7 +2937,7 @@ fn first_line(text: &str, max: usize) -> String {
     format!("{room}{MARK}")
 }
 
-/// `text` cut to at most `max` bytes on a character boundary.
+/// Returns `text` cut to at most `max` bytes on a character boundary.
 fn truncate_whole_marker(text: &str, max: usize) -> &str {
     const OPEN: &str = "****";
     let cut = truncate_bytes(text, max);

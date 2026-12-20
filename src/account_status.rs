@@ -78,7 +78,7 @@ pub fn merge(
     changed
 }
 
-/// `~/.gemini/google_accounts.json`, from the value of `HOME`.
+/// Returns `~/.gemini/google_accounts.json`, from the value of `HOME`.
 pub fn google_accounts_path(home: Option<PathBuf>) -> Option<PathBuf> {
     let home = home.filter(|h| h.is_absolute())?;
     Some(home.join(".gemini/google_accounts.json"))

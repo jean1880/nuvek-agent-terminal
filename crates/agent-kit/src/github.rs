@@ -13,7 +13,7 @@ pub struct GithubRepo {
 }
 
 impl GithubRepo {
-    /// `owner/name`.
+    /// Returns `owner/name`.
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }

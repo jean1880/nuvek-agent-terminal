@@ -128,7 +128,7 @@ fn is_source_name(name: &OsStr) -> bool {
     WORKSPACE_SOURCE_NAMES.iter().any(|n| OsStr::new(n) == name)
 }
 
-/// One searched directory.
+/// Scans one searched directory.
 fn scan_directory(dir: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal> {
     let hooks = dir.join("hooks/hooks.json");
     if present(&hooks, cwd)? {
@@ -146,7 +146,7 @@ fn scan_directory(dir: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refus
     scan_tree(&agents, cwd, limits)
 }
 
-/// The recursive `.agents` scan.
+/// Scans the `.agents` tree recursively.
 fn scan_tree(agents: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal> {
     let unreadable = |p: &Path| L2Refusal::Unreadable(shown(p, cwd));
     let root_meta = std::fs::metadata(agents).map_err(|_| unreadable(agents))?;

@@ -183,7 +183,7 @@ impl HealTails {
             && !self.items.contains_key(&key(thread, item))
     }
 
-    /// The item started.
+    /// Starts an item's tail, unless tails are disabled or full.
     pub(crate) fn refuse(&mut self, thread: &str, item: &str) {
         let k = key(thread, item);
         if !self.enabled || (!self.items.contains_key(&k) && self.items.len() >= self.max_items) {
@@ -192,7 +192,7 @@ impl HealTails {
         self.set(k, Some(ItemTail::default()));
     }
 
-    /// The item started.
+    /// Restarts the tail of an item already tracked.
     pub(crate) fn arm(&mut self, thread: &str, item: &str) {
         if !self.enabled {
             return;
@@ -272,7 +272,7 @@ impl HealTails {
             .map(|t| t.streams.clone())
     }
 
-    /// Every trusted tail.
+    /// Returns every trusted tail.
     #[cfg(test)]
     pub(crate) fn all_trusted(&self) -> Vec<(Key, Vec<(StreamKind, StreamRows)>)> {
         self.items
@@ -336,7 +336,7 @@ impl HealTails {
         self.set(k, Some(tail));
     }
 
-    /// The item completed.
+    /// Drops the tail of a completed item.
     pub(crate) fn consume(&mut self, thread: &str, item: &str) {
         let k = key(thread, item);
         if self.items.contains_key(&k) {

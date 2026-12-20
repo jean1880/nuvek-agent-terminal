@@ -165,7 +165,7 @@ impl GitSummary {
         self.uncertain.set_visible(action.uncertain);
     }
 
-    /// What the section shows.
+    /// Returns what the section shows.
     #[cfg(test)]
     pub fn shown(&self) -> Option<Shown> {
         if !self.root.is_visible() {
@@ -218,7 +218,7 @@ pub(crate) mod tests {
         assert_eq!(cut("short"), "short");
     }
 
-    /// GTK: run from `view::tests::ui_checks`.
+    /// Checks that the section shows the reading and hides for anything else.
     pub(crate) fn the_section_shows_the_reading_and_hides_for_anything_else() {
         let summary = GitSummary::new();
         let action = reading(

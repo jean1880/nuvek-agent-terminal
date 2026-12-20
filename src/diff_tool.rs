@@ -61,14 +61,14 @@ impl DiffTools {
     }
 }
 
-/// The button label.
+/// Returns the button label.
 pub fn open_label(tool: &DiffTool) -> String {
     format!("Open in {}", tool.name)
 }
 
 pub const NO_TOOL_HINT: &str = "Set a diff tool in Settings";
 
-/// Where `{new}` comes from.
+/// The source `{new}` is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewSide {
     Working,
@@ -149,7 +149,7 @@ fn file_root(toplevel: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Could not resolve the repository: {e}"))
 }
 
-/// The whole open, blocking.
+/// Opens the file, blocking until it is done.
 pub fn open_blocking(
     tool: &DiffTool,
     req: &OpenRequest,
@@ -160,7 +160,7 @@ pub fn open_blocking(
     spawn_detached("diff tool", &tool.name, &prepared)
 }
 
-/// [`open_blocking`] off the main thread, locating the program with the app's own probe.
+/// Opens the file off the main thread, locating the program with the app's own probe.
 pub async fn open(tool: DiffTool, req: OpenRequest) -> Result<(), String> {
     let (path, home, shell) = (
         std::env::var("PATH").ok(),
@@ -225,7 +225,7 @@ pub async fn installed_presets() -> Vec<bool> {
     .unwrap_or_default()
 }
 
-/// Start-up housekeeping.
+/// Removes stale diff temp files at start-up.
 pub fn sweep_stale() {
     let Some(root) = filediff::temp_root(std::env::var("XDG_RUNTIME_DIR").ok().as_deref()) else {
         return;
@@ -238,7 +238,7 @@ pub fn sweep_stale() {
     });
 }
 
-/// Exit housekeeping.
+/// Removes this process's own diff temp files at exit.
 pub fn remove_own() {
     if let Some(root) = filediff::temp_root(std::env::var("XDG_RUNTIME_DIR").ok().as_deref()) {
         filediff::remove_own_temp(&root);

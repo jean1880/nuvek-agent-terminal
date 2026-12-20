@@ -461,7 +461,7 @@ fn unsent_message(draft: bool, held: bool) -> bool {
     draft || held
 }
 
-/// `“title”`, or "This thread" for an untitled one.
+/// Returns `“title”`, or "This thread" for an untitled one.
 fn thread_subject(title: &str) -> String {
     if title.is_empty() {
         "This thread".to_owned()
@@ -2009,7 +2009,7 @@ struct ThreadFolders {
 }
 
 impl ThreadFolders {
-    /// Blocking: stats the disk.
+    /// Resolves the folder; blocking, as it stats the disk.
     fn resolve(&self) -> Result<crate::utils::NewThreadDir, String> {
         let dirs = crate::utils::NewThreadDirs {
             explicit: self.explicit.as_deref(),
@@ -2064,7 +2064,7 @@ impl LeftBehind {
         self.0.as_deref()
     }
 
-    /// `text`, then what is left behind.
+    /// Returns `text`, then what is left behind.
     pub(super) fn said(&self, text: &str) -> String {
         match &self.0 {
             Some(left) => format!("{text}\n\n{left}"),
@@ -3006,7 +3006,7 @@ fn requested_profile(
     }
 }
 
-/// [`agent_launch`] against an explicit availability.
+/// Builds [`agent_launch`] against an explicit availability.
 fn agent_launch_with(
     state: &Availability,
     driver: Driver,
@@ -3653,7 +3653,7 @@ impl AgentTerminalWindow {
         self.schedule_config_save();
     }
 
-    /// F9.
+    /// Toggles the sidebar (F9).
     pub(super) fn toggle_sidebar(&self) {
         let split = self.split_view.borrow().clone();
         if let Some(split) = split {
@@ -6972,7 +6972,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// [`Self::start_remote_session`] once the agent there is found.
+    /// Starts [`Self::start_remote_session`] once the agent there is found.
     fn start_remote_session_probed(
         &self,
         page: &adw::TabPage,
@@ -7871,7 +7871,7 @@ impl AgentTerminalWindow {
             .map(f)
     }
 
-    /// [`Self::with_chat`], mutably.
+    /// Calls `f` on the thread's chat tab, mutably.
     pub(super) fn with_chat_mut<R>(
         &self,
         thread: &str,
@@ -7950,7 +7950,7 @@ impl AgentTerminalWindow {
             .map(f)
     }
 
-    /// [`Self::with_thread_tab`], mutably.
+    /// Calls `f` on the thread's tab, mutably.
     pub(super) fn with_thread_tab_mut<R>(
         &self,
         thread: &str,
@@ -7973,7 +7973,7 @@ impl AgentTerminalWindow {
             .flatten()
     }
 
-    /// [`Self::with_page_chat`], mutably.
+    /// Calls `f` on the page's chat tab, mutably.
     pub(super) fn with_page_chat_mut<R>(
         &self,
         page: &adw::TabPage,

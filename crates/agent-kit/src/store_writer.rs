@@ -172,7 +172,7 @@ impl Shared {
         })
     }
 
-    /// After the writer unwound.
+    /// Fails the queued operations after the writer unwound.
     fn abandon(&self, rx: &Receiver<Op>, reopen: bool) -> bool {
         const WHY: &str = "the store writer stopped";
         let mut closed = self.lock_closed();
@@ -290,7 +290,7 @@ impl StoreWriter {
         Self::spawn_with(path, WriterConfig::default())
     }
 
-    /// [`StoreWriter::spawn`] with its own checkpoint timing and queue bounds.
+    /// Spawns like [`StoreWriter::spawn`], with its own checkpoint timing and queue bounds.
     pub fn spawn_with(path: &Path, config: WriterConfig) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -332,7 +332,7 @@ impl StoreWriter {
         self.write_sized(what, thread, DEFAULT_COST, false, job)
     }
 
-    /// [`StoreWriter::write`] with its size counted against the byte bound.
+    /// Writes like [`StoreWriter::write`], counting its size against the byte bound.
     pub fn write_sized(
         &self,
         what: &'static str,
@@ -446,7 +446,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::call`] for a job that can fail.
+    /// Calls like [`StoreWriter::call`], for a job that can fail.
     pub fn call_result<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -469,7 +469,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::call_result_sized`], awaited.
+    /// Waits for [`StoreWriter::call_result_sized`].
     pub fn call_result_receipt<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -535,7 +535,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::durable_call`], awaited.
+    /// Waits for [`StoreWriter::durable_call`].
     pub fn durable_receipt<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -544,7 +544,7 @@ impl StoreWriter {
         self.durable_receipt_sized(what, DEFAULT_COST, job)
     }
 
-    /// [`StoreWriter::durable_call_sized`], awaited.
+    /// Waits for [`StoreWriter::durable_call_sized`].
     pub fn durable_receipt_sized<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -758,7 +758,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::barrier`], awaited.
+    /// Waits for [`StoreWriter::barrier`].
     pub fn barrier_receipt(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.shared.lock_streams().tail = None;
@@ -778,7 +778,7 @@ impl StoreWriter {
         self.shared.pending.load(Ordering::SeqCst)
     }
 
-    /// How many writes failed.
+    /// Returns how many writes failed.
     pub fn failures(&self) -> (u64, Option<String>) {
         let last = self.shared.last_failure.lock().ok().and_then(|l| l.clone());
         (self.shared.failures.load(Ordering::SeqCst), last)
@@ -881,7 +881,7 @@ fn ensure_attachment_index(store: &Store) {
     }
 }
 
-/// The writer's own connection.
+/// Opens the writer's own connection.
 fn open_writer(path: &Path) -> Result<Store> {
     let store = Store::open(path)?;
     store.set_autocheckpoint(0)?;
@@ -889,7 +889,7 @@ fn open_writer(path: &Path) -> Result<Store> {
     Ok(store)
 }
 
-/// The writer thread's life.
+/// Runs the writer thread until it ends.
 fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
     let mut stop = Vec::new();
     let mut restarts = 0;
@@ -1391,7 +1391,7 @@ impl StoreHandle {
         Ok(item)
     }
 
-    /// [`Self::append_user_message_with_id`] with the refs of the images sent with it.
+    /// Appends like [`Self::append_user_message_with_id`], with the refs of the images sent.
     pub fn append_user_input_with_id(
         &self,
         thread: &str,
@@ -1414,7 +1414,7 @@ impl StoreHandle {
         Ok(())
     }
 
-    /// [`Store::append_scheduled_user_input`], returning the item id once admitted.
+    /// Appends like [`Store::append_scheduled_user_input`], returning the item id once admitted.
     pub fn append_scheduled_user_input(
         &self,
         thread: &str,
@@ -1552,7 +1552,7 @@ impl StoreHandle {
         Ok(id)
     }
 
-    /// The thread's page closed.
+    /// Forgets a thread whose page closed.
     pub fn forget_thread(&self, thread: &str) {
         let t = thread.to_owned();
         let _ = self.write("forget a closed thread", Some(thread), move |s| {

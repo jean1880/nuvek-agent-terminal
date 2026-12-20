@@ -661,7 +661,7 @@ impl Activity {
         }
     }
 
-    /// What the header says.
+    /// Returns what the header says.
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Idle => None,

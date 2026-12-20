@@ -17,7 +17,7 @@ pub fn colour_name(driver: Driver) -> String {
     format!("brand_{}", driver.info().key)
 }
 
-/// `driver`'s colour as cairo takes it, each channel 0.0..=1.0.
+/// Returns `driver`'s colour as cairo takes it, each channel 0.0..=1.0.
 pub fn rgb(driver: Driver) -> (f64, f64, f64) {
     let hex = driver.info().accent_hex.trim_start_matches('#');
     let channel = |at: usize| {
@@ -50,7 +50,7 @@ fn contrast(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
 
 const LIGHT_GROUND: (f64, f64, f64) = (0.9, 0.9, 0.9);
 
-/// `driver`'s colour for a light window.
+/// Returns `driver`'s colour for a light window.
 pub fn rgb_on_light(driver: Driver) -> (f64, f64, f64) {
     let (r, g, b) = rgb(driver);
     (0..=100)

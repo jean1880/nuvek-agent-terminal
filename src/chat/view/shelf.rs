@@ -12,7 +12,7 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// `icon` and `what` head the card.
+    /// Builds a shelf card headed by `icon` and `what`.
     pub fn new(
         icon: &str,
         what: &'static str,

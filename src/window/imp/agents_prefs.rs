@@ -538,7 +538,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Resolves Codex's folder.
+    /// Reads the rules snapshot at `path` and passes it to `done`.
     fn read_rules_snapshot<T: Send + 'static>(
         &self,
         path: std::path::PathBuf,
@@ -814,7 +814,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// "Automatic Pattern Approvals".
+    /// Returns the "Automatic Pattern Approvals" row.
     pub(super) fn pattern_approval_row(&self) -> adw::SwitchRow {
         self.config_switch(
             "Automatic Pattern Approvals",
@@ -1251,7 +1251,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// The differences dialog.
+    /// Presents the differences dialog.
     fn present_sync_differences(
         parent: &gtk4::Widget,
         status: &crate::always_allow::PermissionSyncStatus,
@@ -1654,12 +1654,12 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// `driver`'s on/off switch, saying what detection found.
+    /// Returns `driver`'s on/off switch, saying what detection found.
     pub(super) fn agent_enabled_row(&self, driver: Driver, dialog: &adw::Dialog) -> adw::SwitchRow {
         self.agent_enabled_row_linked(driver, dialog).0
     }
 
-    /// [`Self::agent_enabled_row`], with what the Detected row found.
+    /// Builds [`Self::agent_enabled_row`], with what the Detected row found.
     fn agent_enabled_row_linked(
         &self,
         driver: Driver,
@@ -2030,7 +2030,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The detail rows alone.
+    /// Adds the detail rows alone.
     #[cfg(test)]
     fn add_agent_detail_rows(
         &self,
@@ -2042,7 +2042,7 @@ impl AgentTerminalWindow {
         self.add_agent_detail_rows_linked(group, driver, profile, dialog, None);
     }
 
-    /// [`Self::add_agent_detail_rows`], telling the agent's Enabled row.
+    /// Adds the detail rows, telling the agent's Enabled row.
     fn add_agent_detail_rows_linked(
         &self,
         group: &adw::PreferencesGroup,
@@ -2446,7 +2446,7 @@ fn always_allowed_rows() -> adw::ExpanderRow {
     always_allowed_rows_at(crate::always_allow::path())
 }
 
-/// [`always_allowed_rows`] over the rules file at `path`.
+/// Returns [`always_allowed_rows`] over the rules file at `path`.
 pub(in crate::window::imp) fn always_allowed_rows_at(
     path: Option<std::path::PathBuf>,
 ) -> adw::ExpanderRow {
@@ -2538,7 +2538,7 @@ fn catalogue_efforts(driver: Driver) -> Vec<String> {
     out
 }
 
-/// The Enabled row's subtitle.
+/// Returns the Enabled row's subtitle.
 fn enabled_subtitle(
     driver: Driver,
     (scanned_at, state): (u64, &Availability),
@@ -3280,7 +3280,7 @@ pub(super) mod tests {
         assert_titles_render(&page, "setup walkthrough");
     }
 
-    /// A Settings removal.
+    /// Checks that a Settings removal never blocks the main thread on the store lock.
     #[test]
     fn a_settings_removal_never_blocks_the_main_thread_on_the_store_lock() {
         use crate::always_allow::{AlwaysRules, Context, Rule, FILE_NAME};
@@ -3330,7 +3330,7 @@ pub(super) mod tests {
         });
     }
 
-    /// A Settings import's completion.
+    /// Checks that a Settings import's completion waits for the background job.
     #[test]
     fn import_completion_waits_for_the_background_job() {
         use crate::always_allow::{AlwaysRules, FILE_NAME};

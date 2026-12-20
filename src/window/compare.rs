@@ -81,7 +81,7 @@ pub(crate) fn changed_in_all(columns: &[ChangesColumn]) -> Vec<String> {
         .collect()
 }
 
-/// What Refresh calls ([`CompareWindow::connect_refresh`]).
+/// The callback Refresh calls ([`CompareWindow::connect_refresh`]).
 type Refresh = Rc<dyn Fn(&CompareWindow)>;
 
 /// What Keep This One calls, with its column ([`CompareWindow::connect_keep`]).
@@ -232,7 +232,7 @@ impl CompareWindow {
         WeakCompareWindow(Rc::downgrade(&self.0))
     }
 
-    /// The window itself.
+    /// Returns the window itself.
     pub(crate) fn window(&self) -> &adw::Window {
         &self.0.window
     }

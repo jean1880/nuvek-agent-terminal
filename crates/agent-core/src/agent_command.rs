@@ -740,7 +740,7 @@ fn agy(rest: &[String]) -> Option<AgentCommand> {
     })
 }
 
-/// `agent-terminal --local-agent …`.
+/// Reads `agent-terminal --local-agent …` as an agent command.
 fn local_runner(rest: &[String]) -> Option<AgentCommand> {
     if rest.first().map(String::as_str) != Some(crate::local_agent::RUNNER_FLAG) {
         return None;

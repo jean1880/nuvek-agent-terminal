@@ -335,7 +335,7 @@ fn strings(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// `[{const, title}]` options.
+/// Reads `[{const, title}]` options.
 fn titled(value: &Value) -> Option<Vec<ChoiceOption>> {
     value
         .as_array()?

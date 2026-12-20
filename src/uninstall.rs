@@ -40,7 +40,7 @@ fn refusal(euid: u32, elevated_by_tool: bool, home_owner: Option<u32>) -> Option
     }
 }
 
-/// The CLI.
+/// Runs the uninstall command line.
 pub fn cli(args: &[String]) -> glib::ExitCode {
     let mut answer = None;
     for arg in args {
@@ -138,7 +138,7 @@ fn ask(question: &str, default: bool) -> Option<bool> {
     }
 }
 
-/// `default` for Enter alone.
+/// Parses a yes/no answer, taking `default` for Enter alone.
 fn parse_answer(line: &str, default: bool) -> Option<bool> {
     match line.trim().to_lowercase().as_str() {
         "" => Some(default),
@@ -255,7 +255,7 @@ pub fn inputs() -> uninstall::Inputs {
     inputs_with(&crate::config::TerminalConfig::load())
 }
 
-/// [`inputs`] for the settings `config`.
+/// Returns the uninstall inputs for the settings `config`.
 fn inputs_with(config: &crate::config::TerminalConfig) -> uninstall::Inputs {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let home = var("HOME")
@@ -319,7 +319,7 @@ fn inputs_with(config: &crate::config::TerminalConfig) -> uninstall::Inputs {
     }
 }
 
-/// Settings confirmed an uninstall.
+/// Starts the uninstall that Settings confirmed.
 pub fn request(remove_data: bool) {
     if let Ok(mut pending) = REQUEST.lock() {
         *pending = Some(remove_data);

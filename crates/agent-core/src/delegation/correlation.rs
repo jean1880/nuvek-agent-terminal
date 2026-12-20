@@ -56,7 +56,7 @@ fn key_field<'a>(meta: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     }
 }
 
-/// `"<id>:<n>"` → n.
+/// Parses `"<id>:<n>"` into n.
 fn agy_step(progress_token: &str) -> Option<u64> {
     let (id, n) = progress_token.rsplit_once(':')?;
     if id.is_empty() || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
@@ -65,7 +65,7 @@ fn agy_step(progress_token: &str) -> Option<u64> {
     n.parse().ok()
 }
 
-/// The whitelisted keys only.
+/// Returns the invocation key read from the whitelisted keys only.
 pub fn invocation_from_meta(meta: &Map<String, Value>) -> Option<InvocationKey> {
     if meta.contains_key("claudecode/toolUseId") {
         return key_field(meta, "claudecode/toolUseId").map(|id| InvocationKey::Claude {
@@ -289,7 +289,7 @@ impl fmt::Debug for ObservedCalls {
 }
 
 impl ObservedCalls {
-    /// `salt`: 16 random bytes from the app.
+    /// Builds the set from `salt`, 16 random bytes from the app.
     pub fn new(salt: [u8; 16], cap: usize) -> Self {
         Self {
             salt,
@@ -362,7 +362,7 @@ mod tests {
         }
     }
 
-    /// Scrubbed `_meta` from tests/fixtures/real/delegation/claude/d1_basic/mcp-server.ndjson.
+    /// Returns the scrubbed `_meta` of a recorded Claude call.
     fn claude_meta() -> Map<String, Value> {
         meta(json!({"claudecode/toolUseId": "toolu_01JqmgHtuKFaLatCTWfyf523", "progressToken": 2}))
     }
@@ -643,7 +643,7 @@ mod tests {
         assert!(!format!("{o1:?}").contains("salt"));
     }
 
-    /// Reference vectors.
+    /// Checks that SipHash matches the reference vectors.
     #[test]
     fn siphash_matches_the_reference_vectors() {
         let key: [u8; 16] = std::array::from_fn(|i| i as u8);

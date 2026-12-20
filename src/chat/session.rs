@@ -733,7 +733,7 @@ impl ChatSession {
         Self::build_with(adapter, open, store, thread, sink, env, opts, None)
     }
 
-    /// [`Self::build`], on another machine when `remote` is given.
+    /// Builds a session, on another machine when `remote` is given.
     #[allow(clippy::too_many_arguments)]
     fn build_with(
         mut adapter: Box<dyn Adapter>,
@@ -10412,7 +10412,7 @@ pub(crate) mod tests {
         (with_rules_in(ctx, dir, session), seen)
     }
 
-    /// `session` with its Always rules in `dir`, once its process is up.
+    /// Returns `session` with its Always rules in `dir`, once its process is up.
     fn with_rules_in(
         ctx: &glib::MainContext,
         dir: &Path,

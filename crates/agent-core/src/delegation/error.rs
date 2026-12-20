@@ -98,7 +98,7 @@ impl ErrorCode {
         }
     }
 
-    /// The snake_case wire name.
+    /// Returns the snake_case wire name.
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorCode::RuntimeUnavailable => "runtime_unavailable",

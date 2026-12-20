@@ -70,7 +70,7 @@ impl ChatSession {
         labelled_text(input)
     }
 
-    /// [`ChatSession::with_env`] with delegation hooks and, for a supervised child, its policy.
+    /// Builds like [`ChatSession::with_env`], with delegation hooks and, for a child, its policy.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_options(
         adapter: Box<dyn Adapter>,
@@ -158,7 +158,7 @@ impl ChatSession {
         self.status().mode
     }
 
-    /// The contract's process generation.
+    /// Returns the contract's process generation.
     pub(crate) fn process_generation(&self) -> ProcessGeneration {
         ProcessGeneration(self.inner.process_generation.get())
     }

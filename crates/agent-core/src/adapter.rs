@@ -325,7 +325,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// A text-only [`Command::Prompt`].
+    /// Builds a text-only [`Command::Prompt`].
     pub fn prompt(text: impl Into<String>) -> Self {
         Command::Prompt {
             text: text.into(),
@@ -333,7 +333,7 @@ impl Command {
         }
     }
 
-    /// A text-only [`Command::Steer`].
+    /// Builds a text-only [`Command::Steer`].
     pub fn steer(text: impl Into<String>) -> Self {
         Command::Steer {
             text: text.into(),

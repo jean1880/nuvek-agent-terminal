@@ -382,7 +382,7 @@ fn parse(args: &[String], spec: Spec<'_>) -> Args {
     out
 }
 
-/// `-1`, `-20`: a count (`git log -3`), not an option cluster.
+/// Returns whether `s` is a count such as `-1` or `-20`, not an option cluster.
 fn is_number(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -1275,7 +1275,7 @@ fn git_switch(rest: &[String]) -> GitAction {
     a
 }
 
-/// An in-progress operation's control.
+/// Returns the verb for an in-progress operation's control flag.
 fn sequencer_step(args: &Args) -> Option<&'static str> {
     [
         ("--abort", "Abort"),

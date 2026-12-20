@@ -286,7 +286,7 @@ const RESTORE_TIMEOUT_SECS: u64 = 120;
 
 const LISTED_PATHS: usize = 30;
 
-/// The confirmation's text.
+/// Returns the confirmation's text.
 pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
     let deleted: std::collections::HashSet<&str> =
         plan.deleted.iter().map(String::as_str).collect();
@@ -345,7 +345,7 @@ pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
     text
 }
 
-/// `rel` inside `toplevel`, or `None` if it could lead anywhere else.
+/// Returns `rel` inside `toplevel`, or `None` if it could lead anywhere else.
 pub fn contained(toplevel: &Path, rel: &Path) -> Option<PathBuf> {
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;

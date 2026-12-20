@@ -364,7 +364,7 @@ impl ClaudeAdapter {
             .collect()
     }
 
-    /// `background_tasks_changed`: the full list of running background tasks.
+    /// Reads `background_tasks_changed`: the full list of running background tasks.
     fn background_tasks(&mut self, v: &Value) -> Vec<Envelope> {
         let tasks: Vec<BackgroundTask> = array_of(v, "tasks")
             .iter()

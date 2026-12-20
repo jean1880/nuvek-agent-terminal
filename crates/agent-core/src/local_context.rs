@@ -171,7 +171,7 @@ impl LocalLaunchContext {
         }
     }
 
-    /// [`Self::validate`], and no MCP server: what a supervised runner accepts.
+    /// Validates for a supervised runner: [`Self::validate`], and no MCP server.
     pub fn validate_for_child(&self) -> Result<(), String> {
         self.validate()?;
         if !self.mcp_servers.is_empty() {

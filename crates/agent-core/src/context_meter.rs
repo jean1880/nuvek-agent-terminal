@@ -75,7 +75,7 @@ impl ContextWarning {
         }
     }
 
-    /// The dropdown's words.
+    /// Returns the dropdown's words.
     pub fn label(self) -> &'static str {
         match self {
             ContextWarning::Off => "Never",
@@ -198,7 +198,7 @@ impl ContextMeter {
         }
     }
 
-    /// The header button's text.
+    /// Returns the header button's text.
     pub fn text(&self) -> String {
         match self.percent_left() {
             Some(p) if self.is_estimate() => format!("~{p}% left"),
@@ -207,7 +207,7 @@ impl ContextMeter {
         }
     }
 
-    /// The popover's heading.
+    /// Returns the popover's heading.
     pub fn summary(&self) -> String {
         match self.state() {
             ContextState::Unknown => "Context size not reported".to_owned(),
@@ -226,7 +226,7 @@ impl ContextMeter {
         }
     }
 
-    /// The header button's tooltip.
+    /// Returns the header button's tooltip.
     pub fn tooltip(&self) -> String {
         let ContextState::Known { left, .. } = self.state() else {
             return if self.used > 0 {
@@ -372,7 +372,7 @@ pub struct ActionRow {
     pub reason: Option<String>,
 }
 
-/// The offer's buttons.
+/// Returns the offer's buttons.
 pub fn offer_actions(compact_command: Option<&str>, agent: &str, running: bool) -> Vec<ActionRow> {
     actions(compact_command, agent, running, false)
         .into_iter()
@@ -380,7 +380,7 @@ pub fn offer_actions(compact_command: Option<&str>, agent: &str, running: bool) 
         .collect()
 }
 
-/// The popover's rows.
+/// Returns the popover's rows.
 pub fn actions(
     compact_command: Option<&str>,
     agent: &str,

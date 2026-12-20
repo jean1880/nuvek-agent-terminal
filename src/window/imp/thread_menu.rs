@@ -1136,7 +1136,7 @@ pub(in crate::window) struct PinReceipt {
 }
 
 impl PinChange {
-    /// The store write.
+    /// Applies the change to the store and returns a receipt.
     pub(in crate::window) fn apply(
         self,
         store: &agent_kit::store::Store,

@@ -167,7 +167,7 @@ pub(super) fn displayable(text: &str) -> bool {
     !text.is_empty() && !crate::text::has_hidden(text)
 }
 
-/// `text` without hidden characters.
+/// Returns `text` without hidden characters.
 pub(super) fn visible(text: &str) -> String {
     crate::text::without_hidden(text)
 }
@@ -180,7 +180,7 @@ pub fn is_plain_absolute(path: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
-/// `text` cut to `max` characters, ending in an ellipsis when cut.
+/// Returns `text` cut to `max` characters, ending in an ellipsis when cut.
 pub fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         None => text.to_owned(),
@@ -188,7 +188,7 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// `path` with `.` dropped and `..` applied lexically.
+/// Returns `path` with `.` dropped and `..` applied lexically.
 fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for part in path.components() {
@@ -473,7 +473,7 @@ fn grant(typed: &Typed) -> Value {
     Value::Object(grant)
 }
 
-/// `grant` with literal paths renamed to where they really lead.
+/// Returns `grant` with literal paths renamed to where they really lead.
 pub(super) fn rewrite_paths(grant: &Value, paths: &Value) -> Result<Value, String> {
     let paths = paths.as_object().ok_or("the path renames are not a map")?;
     for (from, to) in paths {
@@ -523,7 +523,7 @@ pub(super) fn rewrite_paths(grant: &Value, paths: &Value) -> Result<Value, Strin
     }
 }
 
-/// One target in words.
+/// Returns one target in words.
 fn words(target: &Target) -> String {
     match target {
         Target::Path(path) => path.clone(),
@@ -881,7 +881,7 @@ mod tests {
         );
     }
 
-    /// SEC-04 and SEC-07.
+    /// Checks that contradictions and unanchored globs are unrenderable.
     #[test]
     fn contradictions_and_unanchored_globs_are_unrenderable() {
         let glob = |pattern: &str| json!({"fileSystem": {"entries": [entry("read", json!({"type": "glob_pattern", "pattern": pattern}))]}});

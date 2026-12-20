@@ -32,7 +32,7 @@ impl ExportFormat {
         }
     }
 
-    /// The file extension.
+    /// Returns the file extension.
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::Markdown => "md",
@@ -144,7 +144,7 @@ pub fn file_slug(title: &str) -> String {
     }
 }
 
-/// `text` cut to at most `cap` characters.
+/// Returns `text` cut to at most `cap` characters.
 fn capped(text: &str, cap: usize) -> (&str, usize) {
     match text.char_indices().nth(cap) {
         Some((at, _)) => (&text[..at], text[at..].chars().count()),
@@ -152,12 +152,12 @@ fn capped(text: &str, cap: usize) -> (&str, usize) {
     }
 }
 
-/// `text` on one line, for a heading or a divider.
+/// Returns `text` on one line, for a heading or a divider.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `text` as an inline code span the text cannot close.
+/// Returns `text` as an inline code span the text cannot close.
 fn code_span(text: &str) -> String {
     let text = one_line(text);
     let mut ticks = "`".to_owned();
@@ -167,7 +167,7 @@ fn code_span(text: &str) -> String {
     format!("{ticks} {text} {ticks}")
 }
 
-/// `text` as one italic line.
+/// Returns `text` as one italic line.
 fn italic(text: &str) -> String {
     format!("*{}*", one_line(text).replace('*', "\\*"))
 }
@@ -351,7 +351,7 @@ struct JsonDocument {
     items: Vec<JsonItem>,
 }
 
-/// The JSON document.
+/// Renders the JSON document.
 fn render_json(meta: &ExportMeta, items: &[ExportItem], options: &ExportOptions) -> String {
     let items = kept(items, options);
     let agents = resolved_agents(&items);

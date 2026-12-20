@@ -45,7 +45,7 @@ pub(crate) struct CatalogServices {
     pub local_usage: LocalUsageFn,
 }
 
-/// [`CatalogServices::local_usage`].
+/// The function type behind [`CatalogServices::local_usage`].
 pub(crate) type LocalUsageFn =
     Rc<dyn Fn(&Profile, i64) -> Option<agent_core::delegation::wire::UsageInfo>>;
 
@@ -68,9 +68,9 @@ impl Default for CatalogServices {
     }
 }
 
-/// `threads::cached_agent` plus `unset_list`, as a service.
+/// A service that resolves a profile to a child: `threads::cached_agent` plus `unset_list`.
 pub(crate) type ResolveChild = dyn Fn(&Profile) -> Option<ResolvedChild>;
-/// `threads::make_adapter`, as a service.
+/// A service that makes an adapter: `threads::make_adapter`.
 pub(crate) type MakeAdapter = dyn Fn(Driver, &str) -> Box<dyn Adapter>;
 
 impl AppServices {
@@ -82,7 +82,7 @@ impl AppServices {
         self.read_within(READ_FLUSH_WAIT, job).await
     }
 
-    /// [`Self::read`] given up after `limit`.
+    /// Reads through [`Self::read`], giving up after `limit`.
     pub(crate) async fn read_within<T: Send + 'static>(
         &self,
         limit: std::time::Duration,
@@ -115,7 +115,7 @@ impl AppServices {
             .flatten()
     }
 
-    /// A durable control write.
+    /// Runs a durable control write.
     pub(crate) async fn durable<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -138,7 +138,7 @@ impl AppServices {
         })
     }
 
-    /// An ordinary write.
+    /// Runs an ordinary write.
     pub(crate) fn write(
         &self,
         what: &'static str,

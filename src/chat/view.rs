@@ -691,7 +691,7 @@ impl ChatView {
         self.replay_with(envs.iter().map(|e| (None, e)), envs.len());
     }
 
-    /// [`ChatView::replay`] of stored history that names, per envelope.
+    /// Replays stored history that names its agent, per envelope.
     #[cfg(test)]
     pub fn replay_by_agent(&self, envs: &[(Option<Driver>, Envelope)]) {
         self.replay_with(envs.iter().map(|(d, e)| (*d, e)), envs.len());

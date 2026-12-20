@@ -21,7 +21,7 @@ fn fake_ssh(dir: &Path, code: i32) -> std::path::PathBuf {
     fake_ssh_saying(dir, code, "")
 }
 
-/// [`fake_ssh`] that also writes `stderr` to its standard error, as ssh says why it failed.
+/// Builds a [`fake_ssh`] that also writes `stderr` to its standard error, as ssh does.
 fn fake_ssh_saying(dir: &Path, code: i32, stderr: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("ssh");
@@ -47,7 +47,7 @@ fn remote_session(
     remote_session_listed(adapter, store, env, cli, Rc::new(|_: &str| Ok(())))
 }
 
-/// [`remote_session`] whose machine is listed as long as `listed` says.
+/// Builds a [`remote_session`] whose machine is listed as long as `listed` says.
 fn remote_session_listed(
     adapter: Box<dyn Adapter>,
     store: &Rc<Store>,

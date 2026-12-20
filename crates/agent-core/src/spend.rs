@@ -69,7 +69,7 @@ impl DayKey {
         (Self::from_days(key.days()) == key).then_some(key)
     }
 
-    /// The day `days` after 1970-01-01.
+    /// Returns the day `days` after 1970-01-01.
     pub fn from_days(days: i64) -> Self {
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
@@ -136,7 +136,7 @@ impl DayKey {
         }
     }
 
-    /// "November 2026".
+    /// Returns the month as "November 2026".
     pub fn month_label(self) -> String {
         format!("{} {}", MONTHS[usize::from(self.month - 1)], self.year)
     }
@@ -410,7 +410,7 @@ pub fn extra_usage_text(extra: &crate::event::ExtraUsage) -> Option<String> {
     })
 }
 
-/// "950", "12.3k", "4.5M".
+/// Formats a token count as "950", "12.3k" or "4.5M".
 pub fn format_tokens(n: u64) -> String {
     let short = |value: f64, unit: &str| {
         let text = format!("{value:.1}");
@@ -442,7 +442,7 @@ impl Period {
         }
     }
 
-    /// "Last 30 days", …
+    /// Returns the span's label, such as "Last 30 days".
     pub fn span_label(self) -> &'static str {
         match self {
             Period::Day => "Last 30 days",
@@ -672,7 +672,7 @@ impl BudgetPeriod {
         }
     }
 
-    /// "today", "this month".
+    /// Returns the label: "today" or "this month".
     pub fn label(self) -> &'static str {
         match self {
             BudgetPeriod::Day => "today",

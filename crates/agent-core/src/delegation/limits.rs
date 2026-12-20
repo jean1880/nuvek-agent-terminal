@@ -127,7 +127,7 @@ fn capacity(limit: &str) -> ToolError {
     .with_detail("limit", limit)
 }
 
-/// One more open wait.
+/// Admits one more open wait, or refuses it.
 pub fn admit_wait(l: &Limits, u: &Usage) -> Result<(), ToolError> {
     if u.waits_app >= l.waits_app {
         return Err(capacity("waits_app"));

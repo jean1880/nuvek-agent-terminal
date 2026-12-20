@@ -10,7 +10,7 @@ use crate::editor_tool::EditorTools;
 const NONE_INDEX: u32 = 0;
 const CUSTOM_INDEX: u32 = PRESETS.len() as u32 + 1;
 
-/// The Command field's title.
+/// Returns the Command field's title.
 fn command_error_title(why: &str) -> String {
     format!("Command — {}", gtk4::glib::markup_escape_text(why))
 }

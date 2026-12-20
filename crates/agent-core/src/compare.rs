@@ -60,7 +60,7 @@ pub fn valid_columns(n: usize) -> bool {
     (MIN_COLUMNS..=MAX_COLUMNS).contains(&n)
 }
 
-/// `entries` split into what came before the first prompt and its turns.
+/// Splits `entries` into what came before the first prompt and its turns.
 pub fn turns(entries: &[Entry]) -> (&[Entry], Vec<&[Entry]>) {
     let first = entries
         .iter()
@@ -89,7 +89,7 @@ pub enum RowKind {
 }
 
 impl RowKind {
-    /// The row's heading.
+    /// Returns the row's heading.
     pub fn label(self) -> String {
         match self {
             Self::Earlier => "Before the first message".to_owned(),
@@ -112,7 +112,7 @@ pub struct Table<'a> {
     pub more: usize,
 }
 
-/// `columns` lined up by turn.
+/// Lines `columns` up by turn.
 pub fn table(columns: &[Vec<Entry>]) -> Table<'_> {
     let split: Vec<(&[Entry], Vec<&[Entry]>)> = columns.iter().map(|c| turns(c)).collect();
     let mut rows = Vec::new();
@@ -170,7 +170,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// A column's one-line summary.
+/// Returns a column's one-line summary.
 pub fn summary(t: &Totals) -> String {
     if *t == Totals::default() {
         return "Nothing yet".to_owned();

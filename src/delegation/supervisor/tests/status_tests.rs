@@ -81,7 +81,7 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
     });
 }
 
-/// The live agy failure.
+/// Checks that an agy child gets its task once its process has started.
 #[test]
 fn an_agy_child_gets_its_task_once_its_process_has_started() {
     in_context(async {
@@ -169,7 +169,7 @@ fn a_failed_dispatch_ends_the_run_so_list_and_cancel_agree() {
     });
 }
 
-/// `list` reports the run `cancel` checks.
+/// Checks that `list` reports the run `cancel` would target.
 #[test]
 fn list_reports_the_run_cancel_would_target() {
     in_context(async {

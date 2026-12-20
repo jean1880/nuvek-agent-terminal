@@ -349,7 +349,7 @@ pub fn group_for_picker<'a>(
         .collect()
 }
 
-/// A search's words, lower-cased.
+/// Returns a search's words, lower-cased.
 fn query_words(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }

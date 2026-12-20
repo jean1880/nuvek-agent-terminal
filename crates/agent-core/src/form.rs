@@ -334,7 +334,7 @@ fn check_format(format: TextFormat, text: &str) -> Option<String> {
     })
 }
 
-/// `YYYY-MM-DD` with a real month and a day that month can have.
+/// Returns whether `text` is `YYYY-MM-DD` with a real month and a day that month can have.
 fn is_date(text: &str) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
     let [y, m, d] = parts.as_slice() else {

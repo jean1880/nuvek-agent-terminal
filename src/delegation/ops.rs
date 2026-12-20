@@ -1480,7 +1480,7 @@ impl Supervisor {
         }
         false
     }
-    /// `target` names the subtree root.
+    /// Lists the workers under the subtree root `target`.
     async fn list_workers(&self, caller: &WorkerId, r: ListRequest) -> Result<Value, ToolError> {
         let target = r.target.clone().unwrap_or_else(|| caller.clone());
         if !self.visible(caller, &target, true) {
@@ -1934,7 +1934,7 @@ impl Supervisor {
             false
         })
     }
-    /// `request` from `caller`, ready for [`Self::accept`].
+    /// Builds the accepted operation for `request` from `caller`, ready for [`Self::accept`].
     pub(super) fn accept_request(
         &self,
         caller: &WorkerId,
@@ -2093,7 +2093,7 @@ impl Supervisor {
         }
         Ok(now)
     }
-    /// [`Self::epoch_for`], after waiting.
+    /// Waits, then returns [`Self::epoch_for`].
     pub(super) async fn settled_epoch_for(
         &self,
         worker: &WorkerId,

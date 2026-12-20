@@ -172,7 +172,7 @@ pub struct Composed {
     pub included: usize,
 }
 
-/// `text` cut to at most `max` bytes, at a character boundary.
+/// Returns `text` cut to at most `max` bytes, at a character boundary.
 fn cut(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -192,7 +192,7 @@ fn shown_path(path: &str) -> String {
         .collect()
 }
 
-/// `lines 80-82`, or `line 80`.
+/// Returns the words for a line range: `lines 80-82`, or `line 80`.
 fn range_words(start: u32, end: u32) -> String {
     if start == end {
         format!("line {start}")

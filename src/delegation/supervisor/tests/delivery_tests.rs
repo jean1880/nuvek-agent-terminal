@@ -14,7 +14,7 @@ fn dispatch(sup: &Rc<Supervisor>, op: &str) -> String {
         .dispatch_state
 }
 
-/// A message's stored row.
+/// Returns a message's stored row.
 fn message(sup: &Rc<Supervisor>, id: &str) -> agent_kit::store::delegation::MessageRow {
     sup.services
         .handle

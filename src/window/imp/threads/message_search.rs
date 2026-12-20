@@ -454,7 +454,7 @@ pub(in crate::window::imp) mod tests {
     use super::*;
     use agent_core::event::{ItemKind, ItemStatus, StreamKind, TurnState};
 
-    /// The sidebar's message search.
+    /// Returns the sidebar's message search.
     fn messages(window: &crate::window::AgentTerminalWindow) -> Rc<Sidebar> {
         window.imp().sidebar.borrow().clone().expect("a sidebar")
     }

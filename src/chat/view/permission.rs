@@ -233,7 +233,7 @@ impl Request {
         lines
     }
 
-    /// The shelf's single line.
+    /// Returns the shelf's single line.
     pub fn one_line(&self) -> String {
         if let Some(summary) = &self.summary {
             return summary.clone();

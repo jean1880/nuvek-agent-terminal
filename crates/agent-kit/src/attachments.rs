@@ -128,7 +128,7 @@ pub fn normalise(
     finish(decode(input, format)?, name, origin)
 }
 
-/// [`normalise`] for pixels the app already holds decoded.
+/// Normalises pixels the app already holds decoded, as [`normalise`] does.
 pub fn normalise_rgba(
     width: u32,
     height: u32,
@@ -412,7 +412,7 @@ impl BlobStore {
         result.map(|()| target)
     }
 
-    /// Where `r` is stored.
+    /// Returns where `r` is stored.
     pub fn path_of(&self, r: &AttachmentRef) -> Option<PathBuf> {
         r.file_name().map(|name| self.dir.join(name))
     }

@@ -93,7 +93,7 @@ fn clipped(child: &impl IsA<gtk4::Widget>) -> gtk4::Widget {
         .upcast()
 }
 
-/// One skeleton block.
+/// Builds one skeleton block.
 fn bone(width: i32, height: i32, delay: u8) -> Box {
     Box::builder()
         .width_request(width)
@@ -238,7 +238,7 @@ fn clamped(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
         .build()
 }
 
-/// The whole shell while startup is still finding the agents.
+/// Builds the whole shell while startup is still finding the agents.
 pub(super) fn shell(show_sidebar: bool, sidebar_width: Option<u32>) -> gtk4::Widget {
     load_style();
     let split = adw::OverlaySplitView::builder()

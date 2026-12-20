@@ -94,7 +94,7 @@ pub fn brand_image(driver: Driver) -> gtk4::Image {
     image
 }
 
-/// A plain label.
+/// Builds a plain label.
 pub fn label(text: &str, classes: &[&str]) -> gtk4::Label {
     let l = gtk4::Label::new(Some(text));
     l.set_xalign(0.0);
@@ -105,7 +105,7 @@ pub fn label(text: &str, classes: &[&str]) -> gtk4::Label {
     l
 }
 
-/// A label for content.
+/// Builds a label for content.
 pub fn content_label(text: &str, classes: &[&str]) -> gtk4::Label {
     let l = label(text, classes);
     l.set_selectable(true);
@@ -121,7 +121,7 @@ pub struct Collapsible {
     pub body: gtk4::Revealer,
 }
 
-/// A collapsible card.
+/// Builds a collapsible card.
 pub fn collapsible(
     icon: &str,
     title: &gtk4::Label,
@@ -272,7 +272,7 @@ fn system_link_allowed(label: &gtk4::Label, uri: &str) -> bool {
     system_link_allowed_for(remote, uri)
 }
 
-/// [`system_link_allowed`] once it is known whether the label's thread is remote.
+/// Returns [`system_link_allowed`] once it is known whether the label's thread is remote.
 fn system_link_allowed_for(remote: Option<bool>, uri: &str) -> bool {
     remote == Some(false) || agent_core::remote::remote_link_allowed(uri)
 }
@@ -712,7 +712,7 @@ impl MarkdownInner {
 
 const ROW_LABEL_TITLE: usize = 80;
 
-/// A transcript row's root.
+/// Builds a transcript row's root.
 pub(super) fn list_item(orientation: gtk4::Orientation, spacing: i32) -> gtk4::Box {
     gtk4::Box::builder()
         .orientation(orientation)
@@ -1347,7 +1347,7 @@ fn divider(text: &str, class: &str, driver: Option<Driver>) -> gtk4::Widget {
     divider_parts(text, class, driver).0
 }
 
-/// [`divider`] and its words, for a divider whose text can change.
+/// Builds [`divider`] and its words, for a divider whose text can change.
 fn divider_parts(text: &str, class: &str, driver: Option<Driver>) -> (gtk4::Widget, gtk4::Label) {
     let root = list_item(gtk4::Orientation::Horizontal, 12);
     root.add_css_class("divider");
@@ -1475,7 +1475,7 @@ impl ReasoningRow {
         }
     }
 
-    /// One widget, four states.
+    /// Updates the reasoning widget from its view state.
     fn update(&self, text: &str, view: &super::model::ReasoningView, expanded: bool) {
         use agent_core::event::ReasoningState;
         let text = text.trim();
@@ -1513,7 +1513,7 @@ impl ReasoningRow {
         (self.title.text().to_string(), self.root.is_visible())
     }
 
-    /// The paragraph labels' texts.
+    /// Returns the paragraph labels' texts.
     #[cfg(test)]
     pub(super) fn reasoning_paragraphs(&self) -> Vec<String> {
         self.paragraphs
@@ -2190,13 +2190,13 @@ impl ToolCard {
         self.diff.text.comment_button().0
     }
 
-    /// The card's diff (tests).
+    /// Returns the card's diff (tests).
     #[cfg(test)]
     pub(super) fn diff_text(&self) -> &DiffText {
         &self.diff.text
     }
 
-    /// The diff section's state.
+    /// Returns the diff section's state.
     #[cfg(test)]
     pub(super) fn diff_state(&self) -> (bool, String, String, String, Option<String>) {
         (
@@ -2218,7 +2218,7 @@ impl ToolCard {
         )
     }
 
-    /// The editor button.
+    /// Returns the editor button.
     #[cfg(test)]
     pub(super) fn editor_button(&self) -> (String, Option<String>) {
         (
@@ -2249,7 +2249,7 @@ impl ToolCard {
         self.read.button.emit_clicked();
     }
 
-    /// Clicks "View diff".
+    /// Returns whether the card shows its spinner.
     #[cfg(test)]
     pub(super) fn spinning(&self) -> bool {
         self.status.visible_child_name().as_deref() == Some("spinner")
@@ -2492,7 +2492,7 @@ pub(super) fn button_row() -> (gtk4::Box, gtk4::FlowBox) {
     (row, flow)
 }
 
-/// A card's footer: `outcome`.
+/// Builds a card's footer around `outcome`.
 pub(super) fn outcome_footer(outcome: &gtk4::Label) -> (gtk4::Box, gtk4::FlowBox) {
     let footer = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     wrapping(outcome);
@@ -2688,7 +2688,7 @@ fn head_lines(text: &str, max: usize, width: usize) -> (String, bool) {
     head_lines_in(text, max, width, "Show Raw")
 }
 
-/// [`head_lines`], naming the control.
+/// Returns the head lines of `text`, naming the control.
 fn head_lines_in(text: &str, max: usize, width: usize, rest_in: &str) -> (String, bool) {
     let total = text.lines().count();
     let keep = if total <= max {
@@ -3076,7 +3076,7 @@ impl ApprovalCard {
         }
     }
 
-    /// A Codex permission request.
+    /// Shows a Codex permission request.
     fn show_permission(&self, request: &permission::Request, pending: bool, options: &[Decision]) {
         self.places.root.set_visible(request.renderable);
         if request.renderable {
@@ -3265,7 +3265,7 @@ const PREVIEW_NONE: &str = "This option has no preview";
 const PREVIEW_MAX_LINES: usize = 200;
 const PREVIEW_MAX_CHARS: usize = 20_000;
 
-/// `preview` as the card draws it.
+/// Returns `preview` as the card draws it.
 fn shown_preview(preview: &str) -> std::borrow::Cow<'_, str> {
     let lines = preview.lines().count();
     if lines <= PREVIEW_MAX_LINES && preview.chars().count() <= PREVIEW_MAX_CHARS {
@@ -4272,7 +4272,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `card` in a scroller.
+    /// Returns `card` in a scroller.
     fn scrolled(card: &gtk4::Box) -> gtk4::ScrolledWindow {
         gtk4::ScrolledWindow::builder().child(card).build()
     }
@@ -4773,7 +4773,7 @@ pub(crate) mod tests {
         approval_buttons_wrap();
     }
 
-    /// A Codex-shaped approval.
+    /// Builds a Codex-shaped approval.
     fn codex_card(
         tool: &str,
         input: Value,
@@ -4925,7 +4925,7 @@ pub(crate) mod tests {
         reasoning_file_links_open_in_the_editor();
     }
 
-    /// `Rule::new` is a `Result`.
+    /// Checks that the rule dialog validates the pattern inline.
     fn rule_dialog_validates_the_pattern_inline() {
         let (dialog, entry, _) = rule_dialog("command_execution", "ls -la", Decision::AllowAlways);
         let enabled = |d: &adw::AlertDialog| {
@@ -5144,7 +5144,7 @@ pub(crate) mod tests {
         assert_eq!(opened, ["src/plan.rs", "/etc/passwd"]);
     }
 
-    /// From the Codex frame.
+    /// Checks that the rule dialog prefills the bare `w0` command from the Codex frame.
     fn rule_dialog_prefills_the_bare_w0_command() {
         let params = include_str!("../../../tests/fixtures/real/codex/ask-shell-decline.jsonl")
             .lines()
@@ -5302,7 +5302,7 @@ pub(crate) mod tests {
         assert!(tc.error.is_selectable());
     }
 
-    /// Widget-tree walk.
+    /// Checks that click targets hold no selectable labels.
     pub(crate) fn click_targets_hold_no_selectable_labels() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let received = events;

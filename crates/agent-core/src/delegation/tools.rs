@@ -81,7 +81,7 @@ impl ToolName {
         }
     }
 
-    /// Self-explanatory.
+    /// Returns the tool's description.
     pub fn description(self) -> &'static str {
         match self {
             ToolName::CrossAgentCapabilities => {
@@ -175,12 +175,12 @@ impl ToolName {
         }
     }
 
-    /// The input schema.
+    /// Returns the input schema.
     pub fn input_schema(self) -> Value {
         input_schema_with(self, &Limits::default())
     }
 
-    /// The output schema.
+    /// Returns the output schema.
     pub fn output_schema(self) -> Value {
         match self {
             ToolName::CrossAgentCapabilities => capabilities_output(),
@@ -495,7 +495,7 @@ fn enum_of<T: serde::Serialize>(items: &[T]) -> Value {
     json!({"type": "string", "enum": names(items)})
 }
 
-/// The same, or null.
+/// Returns a string-enum schema that also allows null.
 fn nullable_enum_of<T: serde::Serialize>(items: &[T]) -> Value {
     let mut values = names(items);
     values.push(Value::Null);
@@ -621,7 +621,7 @@ fn worker_summary() -> Value {
     })
 }
 
-/// `StateRef`, or null.
+/// Returns the schema for `StateRef`, or null.
 fn state_ref() -> Value {
     json!({"oneOf": [
         {"type": "object", "properties": {"domain": {"const": "worker"},
@@ -702,7 +702,7 @@ fn route_caveats() -> Value {
     })
 }
 
-/// `profiles[].usage`.
+/// Returns the schema for `profiles[].usage`.
 fn usage_schema() -> Value {
     json!({"type": "object", "properties": {
         "headroom": {"type": "string", "enum": ["ok", "low", "exhausted", "unknown"],
@@ -726,7 +726,7 @@ fn usage_schema() -> Value {
         "required": ["headroom", "windows", "refresh_failed", "signed_out"]})
 }
 
-/// `profiles[].models[]`.
+/// Returns the schema for `profiles[].models[]`.
 fn model_schema() -> Value {
     let tier_effort = json!({"type": ["string", "null"]});
     json!({"type": "object", "properties": {
@@ -749,7 +749,7 @@ fn model_schema() -> Value {
         "required": ["id", "efforts"]})
 }
 
-/// `effort_policy`: the tag file's effort ladder, per-tier efforts and reserved efforts.
+/// Returns the schema for `effort_policy`.
 fn effort_policy_schema() -> Value {
     let tier_effort = json!({"type": ["string", "null"]});
     json!({"type": "object", "properties": {
@@ -825,7 +825,7 @@ fn capabilities_output() -> Value {
 mod tests {
     use super::*;
 
-    /// `ALL` is hand-maintained.
+    /// Checks that `ALL` lists every tool once, in order.
     #[test]
     fn all_lists_every_tool_once_in_order() {
         use ToolName::*;
@@ -1198,7 +1198,7 @@ mod tests {
         assert!(validate(state_schema, &Value::Null, "s").is_ok());
     }
 
-    /// `show_image` answers in short lines, one per image.
+    /// Checks that `show_image` answers in short lines, one per image.
     #[test]
     fn show_image_output_is_lines_of_text() {
         let lines: Vec<String> = (0..MAX_SHOW_IMAGES)

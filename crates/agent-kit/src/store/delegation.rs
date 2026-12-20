@@ -969,7 +969,7 @@ impl Store {
         Ok(None)
     }
 
-    /// `worker`'s links to events stored in `thread` up to `through`, by event.
+    /// Returns `worker`'s links to events stored in `thread` up to `through`, by event.
     pub fn delegation_links_in(
         &self,
         worker: &str,
@@ -987,7 +987,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The worker's active run.
+    /// Returns the worker's active run.
     pub fn active_delegation_run(&self, worker: &str) -> Result<Option<RunRow>> {
         Ok(self
             .conn

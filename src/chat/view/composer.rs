@@ -150,7 +150,7 @@ pub trait ComposerHost {
     fn pop_queued_prompt(&self) -> Option<String> {
         None
     }
-    /// Enter with images staged.
+    /// Submits the input when Enter is pressed with images staged.
     fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
         if input.images.is_empty() {
             self.submit(&input.text);
@@ -159,7 +159,7 @@ pub trait ComposerHost {
             false
         }
     }
-    /// [`Self::pop_queued_prompt`] with the images it carried.
+    /// Pops the queued prompt with the images it carried.
     fn pop_queued_input(&self) -> Option<crate::chat::PromptInput> {
         self.pop_queued_prompt().map(crate::chat::PromptInput::text)
     }
@@ -466,7 +466,7 @@ impl Composer {
         self.history.borrow_mut().replace(entries);
     }
 
-    /// Send ⇄ stop.
+    /// Switches the composer between send and stop.
     pub fn set_running(&self, running: bool, stop_note: Option<&str>) {
         if running {
             self.send.set_icon_name("at-media-playback-stop-symbolic");
@@ -1318,7 +1318,7 @@ pub fn items_for(
     completion_items_with(builtins(), commands, saved, caps, trigger)
 }
 
-/// `block` as it goes into a draft between `before` and `after`.
+/// Returns `block` as it goes into a draft between `before` and `after`.
 fn block_with_separators(before: &str, block: &str, after: &str) -> String {
     let newlines = |s: &str, from_end: bool| -> usize {
         let it: Box<dyn Iterator<Item = char>> = if from_end {

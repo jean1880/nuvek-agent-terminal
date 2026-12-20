@@ -92,7 +92,7 @@ fn pieces(element: &str) -> Result<Vec<Piece<'_>>, String> {
     pieces_with(element, &PLACEHOLDERS)
 }
 
-/// [`pieces`] for a tool that has its own placeholder names.
+/// Splits as [`pieces`] does, for a tool that has its own placeholder names.
 pub(crate) fn pieces_with<'a>(
     element: &'a str,
     names: &[&'static str],

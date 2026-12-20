@@ -46,7 +46,7 @@ impl Rgb {
         Rgb(m(self.0, other.0), m(self.1, other.1), m(self.2, other.2))
     }
 
-    /// WCAG 2 relative luminance.
+    /// Returns the WCAG 2 relative luminance.
     pub fn luminance(self) -> f64 {
         let l = |c: f64| {
             if c <= 0.04045 {

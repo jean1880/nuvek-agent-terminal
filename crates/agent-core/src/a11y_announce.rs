@@ -153,7 +153,7 @@ pub const MAX_SAID: usize = 3;
 pub const MAX_TEXT: usize = 480;
 pub const MAX_HELD: usize = 16;
 
-/// Announcements made.
+/// Coalesces pending announcements into a polite text and an assertive one.
 pub fn coalesce(pending: &[Announcement]) -> (Option<String>, Option<String>) {
     let mut held = Pending::default();
     for a in pending {
@@ -183,7 +183,7 @@ impl Pending {
         }
     }
 
-    /// Holds `announcement`.
+    /// Adds `announcement` to those held.
     pub fn push(&mut self, announcement: Announcement) {
         let held = self.held(announcement.urgency);
         if held.texts.contains(&announcement.text) {
@@ -217,7 +217,7 @@ impl Pending {
     }
 }
 
-/// `texts` read one after another.
+/// Joins `texts` to be read one after another.
 fn join(texts: &[String], more: usize) -> Option<String> {
     if texts.is_empty() && more == 0 {
         return None;
@@ -251,7 +251,7 @@ fn join(texts: &[String], more: usize) -> Option<String> {
     }
 }
 
-/// `title` in quotation marks, or "A thread" when it has none.
+/// Returns `title` in quotation marks, or "A thread" when it has none.
 fn quoted(title: &str) -> String {
     let title = part(title);
     if title.is_empty() {
@@ -261,7 +261,7 @@ fn quoted(title: &str) -> String {
     }
 }
 
-/// `head`, then the first line of `detail` when there is one.
+/// Returns `head`, then the first line of `detail` when there is one.
 fn with_detail(head: &str, detail: Option<&str>) -> String {
     let detail = detail
         .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
@@ -279,12 +279,12 @@ fn with_detail(head: &str, detail: Option<&str>) -> String {
     }
 }
 
-/// `text` redacted, without hidden characters, its whitespace collapsed, cut to [`MAX_PART`].
+/// Returns `text` redacted, without hidden characters, whitespace collapsed, cut to [`MAX_PART`].
 pub fn part(text: &str) -> String {
     plain(text, MAX_PART)
 }
 
-/// `text` as one plain line a screen reader may be given.
+/// Returns `text` as one plain line a screen reader may be given.
 pub fn plain(text: &str, max: usize) -> String {
     let redacted = crate::redact::redact(text);
     let words: Vec<&str> = redacted

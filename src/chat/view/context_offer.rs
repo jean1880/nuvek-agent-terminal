@@ -7,7 +7,7 @@ use agent_core::context_meter::{ActionRow, MeterAction};
 
 use super::cards::wrapped_text;
 
-/// What the user pressed.
+/// A handler for what the user pressed.
 type PickHandler = Rc<dyn Fn(Option<MeterAction>)>;
 
 pub struct ContextOffer {
@@ -165,7 +165,7 @@ impl ContextOffer {
         self.reason.set_visible(reason.is_some());
     }
 
-    /// What the offer says.
+    /// Returns what the offer says.
     #[cfg(test)]
     pub fn shown(&self) -> Option<(String, Vec<(String, bool)>)> {
         self.is_shown().then(|| {

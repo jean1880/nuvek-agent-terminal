@@ -198,7 +198,7 @@ pub const MAX_STATUS_REASON_BYTES: usize = 256;
 pub const MAX_STATUS_PATHS: usize = 16;
 pub const MAX_STATUS_PATH_BYTES: usize = 256;
 
-/// `WorkerSummary.delegation`.
+/// The `delegation` part of `WorkerSummary`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationStatus {
     pub code: DelegationStatusCode,
@@ -242,7 +242,7 @@ pub struct ModeAdmission {
     pub child_bridge: ChildBridge,
 }
 
-/// `"parent"` or a worker handle.
+/// A target: `"parent"` or a worker handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
     Parent,
@@ -274,7 +274,7 @@ impl Target {
     }
 }
 
-/// `cross_agent_capabilities` input.
+/// The input of `cross_agent_capabilities`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilitiesRequest {
@@ -284,7 +284,7 @@ pub struct CapabilitiesRequest {
     pub refresh: bool,
 }
 
-/// `cross_agent_spawn` input.
+/// The input of `cross_agent_spawn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnRequest {
@@ -304,7 +304,7 @@ pub struct SpawnRequest {
     pub idempotency_key: IdempotencyKey,
 }
 
-/// `cross_agent_send` input.
+/// The input of `cross_agent_send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
@@ -321,7 +321,7 @@ pub struct SendRequest {
     pub idempotency_key: IdempotencyKey,
 }
 
-/// `cross_agent_read` input.
+/// The input of `cross_agent_read`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRequest {
@@ -341,7 +341,7 @@ pub struct ReadRequest {
     pub expected_authority_epoch: Option<u64>,
 }
 
-/// `cross_agent_wait` input.
+/// The input of `cross_agent_wait`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitRequest {
@@ -359,7 +359,7 @@ pub struct WaitRequest {
     pub max_bytes: Option<u32>,
 }
 
-/// `cross_agent_list` input.
+/// The input of `cross_agent_list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListRequest {
@@ -371,7 +371,7 @@ pub struct ListRequest {
     pub limit: Option<u32>,
 }
 
-/// `cross_agent_cancel` input.
+/// The input of `cross_agent_cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelRequest {
@@ -383,7 +383,7 @@ pub struct CancelRequest {
     pub idempotency_key: IdempotencyKey,
 }
 
-/// `cross_agent_close` input.
+/// The input of `cross_agent_close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloseRequest {
@@ -402,7 +402,7 @@ pub struct ImageSpec {
     pub caption: Option<String>,
 }
 
-/// `show_image` input.
+/// The input of `show_image`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShowImageRequest {
@@ -1164,14 +1164,14 @@ impl UsageInfo {
     }
 }
 
-/// `capabilities.profiles[].delivery`.
+/// The `delivery` part of `capabilities.profiles[]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliverySupport {
     pub this_run: ThisRunSupport,
     pub next_turn: bool,
 }
 
-/// `capabilities.profiles[].controls`.
+/// The `controls` part of `capabilities.profiles[]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileControls {
     pub cancel: bool,
@@ -1197,7 +1197,7 @@ pub struct ProfileCapabilities {
     pub usage: Option<UsageInfo>,
 }
 
-/// `capabilities.limits`.
+/// The `limits` part of `capabilities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityLimits {
     pub max_task_bytes: u32,
@@ -1230,7 +1230,7 @@ pub struct Omitted {
 
 pub const DELEGATION_SCOPE_SUPERVISED: &str = "supervised";
 
-/// `cross_agent_capabilities` output.
+/// The output of `cross_agent_capabilities`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesResponse {
     pub api_version: u32,
@@ -1266,7 +1266,7 @@ pub struct WorkspaceInfo {
     pub base_commit: Option<String>,
 }
 
-/// `cross_agent_spawn` output's `authority`.
+/// The `authority` part of the `cross_agent_spawn` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnAuthority {
     pub task_mode: TaskMode,
@@ -1275,7 +1275,7 @@ pub struct SpawnAuthority {
     pub depth: u8,
 }
 
-/// `cross_agent_spawn` output.
+/// The output of `cross_agent_spawn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnReceipt {
     #[serde(flatten)]
@@ -1287,7 +1287,7 @@ pub struct SpawnReceipt {
     pub authority: SpawnAuthority,
 }
 
-/// `cross_agent_send` output, frozen at acceptance.
+/// The output of `cross_agent_send`, frozen at acceptance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendReceipt {
     #[serde(flatten)]
@@ -1306,7 +1306,7 @@ pub enum CancelState {
     Stopped,
 }
 
-/// `cross_agent_cancel` output.
+/// The output of `cross_agent_cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelReceipt {
     #[serde(flatten)]
@@ -1324,7 +1324,7 @@ pub enum CloseState {
     Closed,
 }
 
-/// `cross_agent_close` output.
+/// The output of `cross_agent_close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseReceipt {
     #[serde(flatten)]
@@ -1340,7 +1340,7 @@ pub struct AckRejection {
     pub code: ErrorCode,
 }
 
-/// Read's `ack` object.
+/// The `ack` object of a read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckOutcome {
     #[serde(flatten)]
@@ -1349,7 +1349,7 @@ pub struct AckOutcome {
     pub rejected: Vec<AckRejection>,
 }
 
-/// `PageEvent.category`.
+/// The category of a `PageEvent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventCategory {
@@ -1445,7 +1445,7 @@ pub struct WorkerSummary {
     pub updated_at: String,
 }
 
-/// `cross_agent_read` output.
+/// The output of `cross_agent_read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub api_version: u32,
@@ -1458,7 +1458,7 @@ pub struct Page {
     pub ack: Option<AckOutcome>,
 }
 
-/// `cross_agent_wait` output: a page (with `ack: null`) and whether it timed out.
+/// The output of `cross_agent_wait`: a page (with `ack: null`) and whether it timed out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaitPage {
     #[serde(flatten)]
@@ -1466,7 +1466,7 @@ pub struct WaitPage {
     pub timed_out: bool,
 }
 
-/// `cross_agent_list` output.
+/// The output of `cross_agent_list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListPage {
     pub api_version: u32,
@@ -1482,7 +1482,7 @@ pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_BASE_COMMIT_BYTES: usize = 64;
 pub const MAX_LAST_ACTIVITY_BYTES: usize = 512;
 
-/// `s` cut to `max` bytes by removing its middle, marked with `…`.
+/// Shortens `s` to `max` bytes by removing its middle, marked with `…`.
 pub(crate) fn shorten_middle(s: &mut String, max: usize) {
     const MARK: &str = "…";
     if s.len() <= max {

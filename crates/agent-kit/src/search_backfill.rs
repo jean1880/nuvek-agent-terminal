@@ -17,12 +17,12 @@ pub struct Backfill {
 }
 
 impl Backfill {
-    /// Threads still to index.
+    /// Returns how many threads are still to index.
     pub fn remaining(&self) -> usize {
         self.remaining.load(Ordering::SeqCst)
     }
 
-    /// Whether it has ended.
+    /// Returns whether it has ended.
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::SeqCst)
     }
@@ -32,7 +32,7 @@ impl Backfill {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// [`Backfill::stop`], then waits at most `wait` for it to end.
+    /// Stops [`Backfill`], then waits at most `wait` for it to end.
     pub fn stop_and_wait(&self, wait: Duration) -> bool {
         self.stop();
         let started = Instant::now();
@@ -228,7 +228,7 @@ mod tests {
         assert!(writer.is_closed());
     }
 
-    /// `n` threads, each with one reply, in a file store with no writer yet.
+    /// Creates `n` threads, each with one reply, in a file store with no writer yet.
     fn threads_at(path: &std::path::Path, n: usize) -> Vec<String> {
         let store = Store::open(path).expect("open");
         (0..n)

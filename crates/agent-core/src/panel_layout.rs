@@ -324,7 +324,7 @@ pub fn height_limits(view: i32, others: i32, chrome: i32, row: i32) -> (i32, i32
     (least, most.max(least))
 }
 
-/// Holds `want` within `limits`.
+/// Clamps `want` within `limits`.
 pub fn clamp_height(want: i32, limits: (i32, i32)) -> i32 {
     want.clamp(limits.0, limits.1.max(limits.0))
 }

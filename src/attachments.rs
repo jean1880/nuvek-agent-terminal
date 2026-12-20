@@ -67,7 +67,7 @@ fn stage_blocking(source: Source) -> Result<Staged, String> {
     })
 }
 
-/// `texture`'s pixels as straight RGBA, rows packed.
+/// Returns `texture`'s pixels as straight RGBA, rows packed.
 fn texture_rgba(texture: &gdk::Texture) -> (u32, u32, Vec<u8>) {
     let width = u32::try_from(texture.width()).unwrap_or(0);
     let height = u32::try_from(texture.height()).unwrap_or(0);

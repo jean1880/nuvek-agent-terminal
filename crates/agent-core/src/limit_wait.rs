@@ -48,7 +48,7 @@ pub struct AgentSource {
 }
 
 impl AgentSource {
-    /// `driver` on its vendor.
+    /// Returns the source for `driver` on its vendor.
     pub fn vendor(driver: Driver) -> Self {
         Self {
             driver,

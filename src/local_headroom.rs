@@ -97,7 +97,7 @@ thread_local! {
 }
 
 impl LocalHeadroom {
-    /// The app-wide instance.
+    /// Returns the app-wide instance.
     pub fn shared() -> Rc<LocalHeadroom> {
         SHARED.with(Rc::clone)
     }
@@ -149,7 +149,7 @@ impl LocalHeadroom {
         changed
     }
 
-    /// The scan's clock.
+    /// Refreshes the probes whose readings are older than the account TTL.
     pub fn refresh_if_due(self: &Rc<Self>, probes: &[(String, HeadroomProbe)], now: i64) {
         self.refresh_older_than(probes, ACCOUNT_TTL, now);
     }
@@ -245,7 +245,7 @@ impl LocalHeadroom {
         self.listeners.notify();
     }
 
-    /// [`Self::refresh_older_than`], then waits.
+    /// Refreshes as [`Self::refresh_older_than`] does, then waits for it.
     pub async fn refresh_and_wait(
         self: &Rc<Self>,
         probes: &[(String, HeadroomProbe)],

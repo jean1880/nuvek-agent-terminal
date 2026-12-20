@@ -168,7 +168,7 @@ mod tests {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    /// A 1×1 PNG.
+    /// Returns a 1×1 PNG.
     fn png() -> Vec<u8> {
         agent_kit::attachments::from_base64(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",

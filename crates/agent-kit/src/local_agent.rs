@@ -469,7 +469,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// The built-ins offered now.
+    /// Returns the built-ins offered now.
     fn offered_builtins(&self) -> Vec<Tool> {
         match &self.child {
             Some(policy) => child_tools(policy, self.mode),
@@ -2646,7 +2646,7 @@ struct Shown {
     text_pending: String,
 }
 
-/// Looks at what arrived.
+/// Returns whether `command` switches off a selected MCP server that is on.
 fn restrictive_toggle(
     command: &Command,
     selected: &[agent_core::local_mcp::McpServerConfig],
@@ -2781,7 +2781,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         .create(dir)
 }
 
-/// A fresh session id.
+/// Returns a fresh session id.
 pub(crate) fn new_session_id() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};

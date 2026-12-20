@@ -196,7 +196,7 @@ fn read_path(tool: Tool, input: &Value) -> Option<&str> {
         .or((tool == Tool::Search).then_some("."))
 }
 
-/// `rel`'s component names, lowercased, as the sensitive list compares them.
+/// Returns `rel`'s component names, lowercased, as the sensitive list compares them.
 fn lowered(rel: &Path) -> Vec<String> {
     rel.components()
         .filter_map(|c| match c {
@@ -417,7 +417,7 @@ fn text<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} is required"))
 }
 
-/// [`run_judged`], judged where the call's path leads now.
+/// Runs like [`run_judged`], judged where the call's path leads now.
 pub fn run(
     tool: Tool,
     input: &Value,
@@ -498,7 +498,7 @@ fn read_open(fd: OwnedFd, shown: &Path, max: u64) -> Result<String, String> {
     read_open_bytes(fd, shown, max).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// [`read_open`]'s bytes, as they are.
+/// Reads [`read_open`]'s bytes as they are.
 fn read_open_bytes(fd: OwnedFd, shown: &Path, max: u64) -> Result<Vec<u8>, String> {
     let file = std::fs::File::from(fd);
     let meta = file
@@ -1370,7 +1370,7 @@ mod tests {
         )
     }
 
-    /// [`run`] with no Stop, and no write outside approved.
+    /// Runs like [`run`] with no Stop, and no write outside approved.
     fn go(tool: Tool, input: &Value, cwd: &Path) -> Result<String, String> {
         run(tool, input, &ws(cwd), false, &AtomicBool::new(false))
     }

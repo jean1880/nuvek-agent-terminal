@@ -103,7 +103,7 @@ impl ForkLink {
         Some(link)
     }
 
-    /// The link as stored.
+    /// Returns the link as stored.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }

@@ -233,7 +233,7 @@ fn main() -> glib::ExitCode {
     exit_code
 }
 
-/// The application's terminal windows.
+/// Returns the application's terminal windows.
 fn windows(app: &adw::Application) -> impl Iterator<Item = AgentTerminalWindow> {
     app.windows()
         .into_iter()

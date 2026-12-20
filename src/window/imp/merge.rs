@@ -328,7 +328,7 @@ pub(super) fn merge_dialog_with(
     )
 }
 
-/// [`merge_dialog`] with full follow-up action support.
+/// Builds [`merge_dialog`] with full follow-up action support.
 pub(super) fn merge_dialog_full(
     plan: &MergePlan,
     tabs: &TabLines,

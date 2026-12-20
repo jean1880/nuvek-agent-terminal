@@ -383,7 +383,7 @@ impl Default for Activity {
     }
 }
 
-/// `text` on one line, cut to `max` characters with `…`.
+/// Returns `text` on one line, cut to `max` characters with `…`.
 pub fn summary(text: &str, max: usize) -> String {
     let mut line = String::new();
     let mut chars = 0;
@@ -1666,7 +1666,7 @@ fn take_lane(used: &mut Vec<bool>) -> usize {
     }
 }
 
-/// Fuzzing entry over text.
+/// Folds `text` into an activity, as the fuzzing entry.
 pub fn fold_lines(text: &str) -> Activity {
     let envs: Vec<(Option<String>, Envelope, Option<u64>)> = text
         .lines()

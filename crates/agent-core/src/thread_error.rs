@@ -36,7 +36,7 @@ impl ErrorMark {
         }
     }
 
-    /// What went wrong.
+    /// Returns what went wrong.
     pub fn reason(&self) -> Option<String> {
         let text = match (&self.turn, &self.exit) {
             (Some(error), _) if !error.trim().is_empty() => format!("Turn failed: {error}"),

@@ -73,7 +73,7 @@ impl Capability {
     }
 }
 
-/// `caps` sorted with no duplicates: the one stored and compared form.
+/// Returns `caps` sorted with no duplicates: the one stored and compared form.
 pub fn normalize_capabilities(mut caps: Vec<Capability>) -> Vec<Capability> {
     caps.sort();
     caps.dedup();

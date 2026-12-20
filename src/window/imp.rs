@@ -485,7 +485,7 @@ fn restorable(tab: &TabState) -> bool {
     restorable_page(tab.chat.is_some(), tab.remote.as_ref())
 }
 
-/// [`restorable`] from what decides it: not a thread, and not on another machine.
+/// Returns whether a page is restorable: not a thread, and not on another machine.
 fn restorable_page(is_thread: bool, remote: Option<&RemoteTab>) -> bool {
     !is_thread && remote.is_none()
 }
@@ -1577,7 +1577,7 @@ impl AgentTerminalWindow {
         self.tabs.borrow().iter().find(|t| &t.page == page).map(f)
     }
 
-    /// [`Self::with_page_tab`], mutably.
+    /// Calls `f` on the page's tab, mutably.
     fn with_page_tab_mut<R>(
         &self,
         page: &adw::TabPage,
@@ -6563,7 +6563,7 @@ impl AgentTerminalWindow {
         Some(self.changes_overlaid_at(width, threads_beside))
     }
 
-    /// [`changes_overlaid`] with the panels' widths as the user left them.
+    /// Returns [`changes_overlaid`] with the panels' widths as the user left them.
     fn changes_overlaid_at(&self, width: i32, threads_beside: bool) -> bool {
         changes_overlaid(
             width,
@@ -7891,7 +7891,7 @@ impl AgentTerminalWindow {
         true
     }
 
-    /// [`Self::continue_in`] for the tab with `key`, from a notification.
+    /// Continues the tab with `key` in `target`, from a notification.
     pub fn continue_tab_in(&self, key: u64, target: &str) -> bool {
         if !self.show_tab(key) {
             return false;

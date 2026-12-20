@@ -93,7 +93,7 @@ pub fn find_transcript(store: &str, session_id: &str) -> Option<std::path::PathB
     Some(transcript)
 }
 
-/// [`find_session_dir`] for either store format.
+/// Finds a session folder as [`find_session_dir`] does, for either store format.
 pub fn find_session_dir_in(format: SessionFormat, store: &str, session_id: &str) -> Option<String> {
     match format {
         SessionFormat::Jsonl => find_session_dir(store, session_id),
@@ -120,7 +120,7 @@ pub fn find_session_dir_in(format: SessionFormat, store: &str, session_id: &str)
     }
 }
 
-/// [`list_sessions`] for either store format.
+/// Lists sessions as [`list_sessions`] does, for either store format.
 pub fn list_sessions_in(
     format: SessionFormat,
     store: &str,

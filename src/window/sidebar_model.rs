@@ -234,7 +234,7 @@ pub struct RowTag {
     pub colour: Option<TagColour>,
 }
 
-/// `tags` with their colours from `colours`, in the order given.
+/// Returns `tags` with their colours from `colours`, in the order given.
 pub fn row_tags(
     tags: &[String],
     colours: &std::collections::BTreeMap<String, TagColour>,
@@ -272,7 +272,7 @@ pub fn with_tag_term(current: &str, tag: &str) -> String {
     }
 }
 
-/// The Tags dialog's rows.
+/// Returns the Tags dialog's rows.
 pub fn tag_choices(known: &[(String, usize)], current: &[String]) -> Vec<(String, bool)> {
     let mut names: Vec<String> = known.iter().map(|(t, _)| t.clone()).collect();
     names.extend(current.iter().cloned());
@@ -330,7 +330,7 @@ pub enum MessageSearch {
     Found(usize),
 }
 
-/// "1 thread", "3 threads".
+/// Returns "1 thread", "3 threads" for a count.
 fn threads_count(n: usize) -> String {
     match n {
         1 => "1 thread".to_owned(),
@@ -651,7 +651,7 @@ fn row_matches(row: &SidebarRow, text: &str, tags: &[String]) -> bool {
             .all(|want| row.tags.iter().any(|t| t.name == *want))
 }
 
-/// Rows matching `query`.
+/// Returns the rows matching `query`.
 pub fn group_rows(
     rows: Vec<SidebarRow>,
     query: &SearchQuery,
@@ -782,7 +782,7 @@ impl SidebarSections {
     }
 }
 
-/// The sidebar's three sections.
+/// Builds the sidebar's three sections.
 pub fn sidebar_sections(
     rows: Vec<SidebarRow>,
     query: &SearchQuery,
@@ -836,7 +836,7 @@ impl FolderGroup {
     }
 }
 
-/// The folder dialog's filter.
+/// Returns whether `title` passes the folder dialog's filter `text`.
 pub fn title_matches(title: &str, text: &str) -> bool {
     text.is_empty() || display_title(title).to_lowercase().contains(text)
 }
@@ -1009,7 +1009,7 @@ pub fn resume_as(driver: Option<Driver>, session_id: &str) -> ResumeAs {
     }
 }
 
-/// The store's provider-thread model.
+/// Returns the store's provider-thread model.
 pub fn stored_model(model: Option<&str>) -> Option<String> {
     model
         .filter(|m| !m.is_empty() && *m != "default")
@@ -1044,7 +1044,7 @@ pub fn safe_handoff_target(
 
 pub use agent_core::limit_wait::limit_over;
 
-/// The wait banner's title.
+/// Returns the wait banner's title.
 pub fn limit_wait_text(driver: Driver, clock: Option<&str>) -> String {
     let label = driver.info().label;
     match clock {
@@ -1104,7 +1104,7 @@ pub enum ThreadAction {
 const SEP: char = '\u{1f}';
 
 impl ThreadAction {
-    /// `kind SEP thread [SEP driver SEP model SEP effort]`.
+    /// Encodes the value as `kind SEP thread [SEP driver SEP model SEP effort]`.
     pub fn encode(&self) -> String {
         let simple = |kind: &str, thread: &str| format!("{kind}{SEP}{thread}");
         let full = |kind: &str,
@@ -1157,7 +1157,7 @@ impl ThreadAction {
         }
     }
 
-    /// The inverse of [`Self::encode`].
+    /// Decodes what [`Self::encode`] wrote.
     pub fn decode(text: &str) -> Option<Self> {
         let mut parts = text.split(SEP);
         let kind = parts.next()?;
@@ -1289,7 +1289,7 @@ fn model_choice(
     (Some(model.model_id_for(effort)), effort.map(str::to_owned))
 }
 
-/// An agent's submenu.
+/// Builds an agent's submenu.
 fn agent_entries(
     agent: &MenuAgent,
     enabled: bool,
@@ -1890,7 +1890,7 @@ mod tests {
         assert!(!needs_attention(&row("n", "/w", 1), None, false));
     }
 
-    /// Folder groups start collapsed.
+    /// Checks that folder groups start collapsed but keep the shown thread.
     #[test]
     fn folder_groups_start_collapsed_but_keep_the_shown_thread() {
         let groups = group_rows(
@@ -3159,7 +3159,7 @@ mod tests {
         assert_eq!(display_title("Fix the build"), "Fix the build");
     }
 
-    /// The 2026-10-11 sequence.
+    /// Checks that only an answer ends a rate limit.
     #[test]
     fn only_an_answer_ends_a_rate_limit() {
         use agent_core::event::{Event, ItemKind, TurnState, Usage};

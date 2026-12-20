@@ -145,7 +145,7 @@ impl<R> InFlight<R> {
         }
     }
 
-    /// Registers `done`.
+    /// Registers `done` to run when the probe in flight for `target` finishes.
     pub fn join(&self, target: &ProbeTarget, done: impl FnOnce(&R) + 'static) -> bool {
         let mut running = self.running.borrow_mut();
         match running.as_mut() {

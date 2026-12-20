@@ -182,7 +182,7 @@ pub struct WorkingTree {
     pub note: Option<String>,
 }
 
-/// [`crate::git::git_raw`], trimmed to [`MAX_GIT_LINES`] for the brief.
+/// Runs git as [`crate::git::git_raw`] does, trimmed to [`MAX_GIT_LINES`] for the brief.
 fn git(dir: &str, args: &[&str]) -> Result<String, String> {
     let stdout = crate::git::git_raw(Path::new(dir), args, &[], GIT_TIMEOUT_SECS)?;
     let text = String::from_utf8_lossy(&stdout);
@@ -346,7 +346,7 @@ pub fn handoff_prompt(from: &str, brief: &Path) -> String {
     )
 }
 
-/// Where briefs are kept.
+/// Returns where briefs are kept.
 pub fn briefs_dir_checked(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_state_home.filter(|s| Path::new(s).is_absolute()) {
         Some(state) => PathBuf::from(state),
@@ -462,7 +462,7 @@ fn prune_briefs(dir: &Path, older_than: std::time::Duration) {
     }
 }
 
-/// A file-name-safe stem.
+/// Returns a file-name-safe stem.
 pub fn brief_stem(unix_secs: u64, from: &str, to: &str) -> String {
     let safe = |s: &str| -> String {
         s.chars()

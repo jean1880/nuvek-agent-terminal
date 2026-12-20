@@ -43,7 +43,7 @@ impl UserEntry {
     }
 }
 
-/// An empty user file.
+/// Returns an empty user file.
 pub fn new_document() -> Value {
     json!({"version": VERSION, "models": []})
 }

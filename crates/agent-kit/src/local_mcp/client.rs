@@ -478,7 +478,7 @@ impl Session {
             .map_err(|_| "MCP runtime is busy or unavailable.")?;
         Ok(receiver)
     }
-    /// Reads current state only.
+    /// Reads the current state only.
     pub fn status(&self) -> Result<std::sync::mpsc::Receiver<serde_json::Value>, String> {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
         self.tx

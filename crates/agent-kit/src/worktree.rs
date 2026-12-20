@@ -143,7 +143,7 @@ pub fn check_new_branch(repo: &Path, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The commit `base` names.
+/// Returns the commit `base` names.
 pub fn resolve_base(repo: &Path, base: &str) -> Result<String, String> {
     precheck_name(base, "base")?;
     let out = git_output(
@@ -333,7 +333,7 @@ pub fn removal_blocker(info: &WorktreeInfo) -> Option<String> {
     }
 }
 
-/// Whether any of `dirs`.
+/// Returns whether any of `dirs` is inside `root`.
 pub fn any_inside(dirs: &[PathBuf], root: &Path) -> bool {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let root = canonical(root);
@@ -403,7 +403,7 @@ pub struct ForkWorktree {
     pub from_head: Vec<String>,
 }
 
-/// Refuses `baseline`.
+/// Refuses a baseline whose HEAD differs from the plan's.
 fn snapshot_of_plan(baseline: &crate::git::ForkBaseline, plan: &ForkPlan) -> Result<(), String> {
     if baseline.head.as_deref() == Some(plan.head.as_str()) {
         Ok(())
@@ -570,7 +570,7 @@ mod tests {
         );
     }
 
-    /// `<tmp>/work/main` with a commit and work in progress of every kind.
+    /// Creates `<tmp>/work/main` with a commit and work in progress of every kind.
     fn repo_with_work() -> Option<(tempfile::TempDir, PathBuf)> {
         use crate::test_support::{git as sh, git_or_skip, init_repo_at};
         use std::fs;
@@ -976,7 +976,7 @@ mod tests {
         use crate::test_support::{git as sh, git_or_skip, init_repo_at};
         use std::fs;
 
-        /// `<tmp>/work/main` with one commit.
+        /// Creates `<tmp>/work/main` with one commit.
         fn new_repo() -> Option<(tempfile::TempDir, PathBuf)> {
             if !git_or_skip() {
                 return None;

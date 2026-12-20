@@ -52,7 +52,7 @@ impl ApprovalGate for TestGate {
     }
 }
 
-/// For a Plan child.
+/// Returns the gate for a Plan child.
 fn plan_gate() -> Rc<TestGate> {
     const READS: &[&str] = &["Read", "Glob", "Grep", "LS", "view_file", "list_dir"];
     TestGate::new(
@@ -293,7 +293,7 @@ fn codex_child(mode: Mode, gate: Rc<TestGate>, prepare: impl FnOnce(&Path)) -> C
     codex_child_with(mode, gate, prepare, None)
 }
 
-/// [`codex_child`], running its commands sandboxed when `sandboxed` is given.
+/// Builds a [`codex_child`], running its commands sandboxed when `sandboxed` is given.
 fn codex_child_with(
     mode: Mode,
     gate: Rc<TestGate>,
@@ -348,7 +348,7 @@ fn claude_child(
     claude_child_running(ctx, dir, mode, gate, "cat > \"$D/stdin.log\"", publish)
 }
 
-/// [`claude_child`], whose process runs the shell text `body`.
+/// Builds a [`claude_child`] whose process runs the shell text `body`.
 fn claude_child_running(
     ctx: &glib::MainContext,
     dir: &Path,
@@ -572,7 +572,7 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
     });
 }
 
-/// Delegated input is refused.
+/// Checks that delegated input that cannot be written now is refused and never queued.
 #[test]
 fn delegated_input_that_cannot_be_written_now_is_refused_and_never_queued() {
     in_loop(|ctx| {
@@ -691,7 +691,7 @@ fn a_refused_strict_steer_starts_no_new_turn() {
     });
 }
 
-/// The gate judges first.
+/// Checks that the gate runs before an Always rule.
 #[test]
 fn the_gate_runs_before_an_always_rule() {
     in_loop(|ctx| {
@@ -834,7 +834,7 @@ done"#;
     });
 }
 
-/// An `Allow` verdict.
+/// Checks that an `Allow` verdict is answered without a card or a rule.
 #[test]
 fn an_allow_verdict_is_answered_without_a_card_or_a_rule() {
     in_loop(|ctx| {
@@ -1227,7 +1227,7 @@ fn held_agy(
     (session, seen)
 }
 
-/// A start torn down.
+/// Checks that a torn-down start keeps its message and a user stop drops it.
 #[test]
 fn a_torn_down_start_keeps_its_message_and_a_user_stop_drops_it() {
     in_loop(|ctx| {
@@ -1723,7 +1723,7 @@ fn a_refused_launch_releases_its_binding_and_a_spawned_one_keeps_it() {
     });
 }
 
-/// `launch_spec`: the binding staged for the next generation is taken once: its argv tail.
+/// Checks that the staged binding is used once and inherited credentials are stripped.
 #[test]
 fn the_staged_binding_is_used_once_and_inherited_credentials_are_stripped() {
     in_loop(|ctx| {
@@ -1917,7 +1917,7 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
     });
 }
 
-/// A delegation root's switch.
+/// Checks that a rebind around a root's switch lets the switch start the new agent.
 #[test]
 fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
     use agent_kit::store_writer::StoreWriter;

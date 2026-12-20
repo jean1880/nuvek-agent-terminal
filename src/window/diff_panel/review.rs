@@ -75,7 +75,7 @@ pub(super) struct Review {
     discard_button: glib::WeakRef<gtk4::Button>,
 }
 
-/// `1 comment`, `3 comments`.
+/// Returns the words for a count: `1 comment`, `3 comments`.
 pub(crate) fn count_words(n: usize) -> String {
     if n == 1 {
         "1 comment".to_owned()
@@ -352,7 +352,7 @@ impl Review {
         persist(thread, drafts);
     }
 
-    /// The drafts, in order.
+    /// Returns the drafts, in order.
     pub(super) fn drafts(&self) -> Vec<ReviewDraft> {
         self.entries
             .borrow()
@@ -361,7 +361,7 @@ impl Review {
             .collect()
     }
 
-    /// After any change.
+    /// Runs after any change to the drafts.
     fn changed(&self) {
         self.notice.borrow_mut().take();
         self.sort();
@@ -1047,7 +1047,7 @@ impl Review {
             .collect()
     }
 
-    /// `path`'s built view.
+    /// Returns `path`'s built view.
     #[cfg(test)]
     pub(super) fn view_of(&self, path: &str) -> Option<gtk4::TextView> {
         self.files

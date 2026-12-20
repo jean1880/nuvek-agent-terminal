@@ -638,7 +638,7 @@ pub fn parse_ref_listing(stdout: &[u8]) -> Vec<RefEntry> {
         .collect()
 }
 
-/// Every ref under [`REF_ROOT`].
+/// Lists every ref under [`REF_ROOT`].
 pub fn list_refs(repo: &RepoInfo) -> Result<Vec<RefEntry>, String> {
     let stdout = git_raw(
         &repo.toplevel,

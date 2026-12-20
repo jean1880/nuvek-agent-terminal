@@ -12,7 +12,7 @@ use super::model::{Body, SubagentSummary, Transcript};
 use super::panels::{follow_dialog, padded, popover_list, scrolled};
 use super::transcript::CHILD_CAP;
 
-/// `running`, `done · 12 steps`.
+/// Returns the status text, such as `running` or `done · 12 steps`.
 pub fn status_text(s: &SubagentSummary) -> String {
     let state = s.state_label();
     match s.steps {

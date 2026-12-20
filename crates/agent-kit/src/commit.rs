@@ -60,7 +60,7 @@ pub fn in_progress_op(git_dir: &Path) -> Option<InProgress> {
     })
 }
 
-/// The operation `dir`'s repository.
+/// Returns the operation in progress in `dir`'s repository.
 pub fn in_progress(dir: &Path) -> Result<Option<InProgress>, String> {
     Ok(crate::git::discover(dir)?.and_then(|repo| in_progress_op(&repo.git_dir)))
 }

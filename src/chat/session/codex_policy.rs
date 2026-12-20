@@ -205,7 +205,7 @@ fn card_writes(entries: &[Value]) -> (Vec<PathBuf>, bool) {
     (covered, false)
 }
 
-/// [`judge_check`] for a thread in Ask mode with no earlier session grants.
+/// Judges like [`judge_check`], for a thread in Ask mode with no earlier session grants.
 #[cfg(test)]
 pub(super) fn judge(input: &Value, workspace: &Path, homes: &ChildHomes) -> Verdict {
     judge_check(&Check {

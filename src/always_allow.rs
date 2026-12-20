@@ -105,7 +105,7 @@ fn login_shells() -> &'static [PathBuf] {
     })
 }
 
-/// [`login_shells`] for a passwd shell.
+/// Returns the trusted login shells for the passwd shell `shell`.
 fn trusted_login_shells(shell: &Path) -> Vec<PathBuf> {
     let posix = |p: &Path| {
         p.is_absolute()
@@ -130,7 +130,7 @@ pub fn unwrap_shell_wrapper(command: &str) -> Option<String> {
     unwrap_shell_wrapper_with(command, login_shells())
 }
 
-/// [`unwrap_shell_wrapper`] with `login` as the account's login shells.
+/// Unwraps a shell wrapper, taking `login` as the account's login shells.
 fn unwrap_shell_wrapper_with(command: &str, login: &[PathBuf]) -> Option<String> {
     let tokens = simple_command_tokens(command)?;
     let body = strict_wrapper_body_with(&tokens, login)?;
@@ -143,7 +143,7 @@ pub fn command_tokens(command: &str) -> Option<Vec<String>> {
     command_tokens_with(command, login_shells())
 }
 
-/// [`command_tokens`] with `login` as the account's login shells.
+/// Returns a command's tokens, taking `login` as the account's login shells.
 fn command_tokens_with(command: &str, login: &[PathBuf]) -> Option<Vec<String>> {
     let tokens = simple_command_tokens(command)?;
     if !is_wrapped(&tokens) {
@@ -553,7 +553,7 @@ fn folder_identity(folder: &Path) -> Option<[u64; 2]> {
     meta.is_dir().then(|| [meta.dev(), meta.ino()])
 }
 
-/// The folder opened.
+/// Opens the folder and returns its handle.
 fn open_folder(folder: &Path) -> Option<([u64; 2], FolderHandle)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let identity = folder_identity(folder)?;
@@ -761,7 +761,7 @@ pub fn rememberable_argv(argv: &[String]) -> bool {
             .is_some_and(|sub| GIT_SAFE.contains(&sub.as_str()))
 }
 
-/// [`rememberable_argv`] of a command line.
+/// Returns whether a command line can be remembered, by [`rememberable_argv`].
 #[cfg(test)]
 pub fn rememberable_command(command: &str) -> bool {
     command_tokens(command).is_some_and(|argv| rememberable_argv(&argv))
@@ -970,7 +970,7 @@ impl Context<'_> {
         canonical_or_raw(&self.workspace.to_string_lossy())
     }
 
-    /// `path` made absolute against the call's working directory.
+    /// Makes `path` absolute against the call's working directory.
     fn absolute(&self, path: &str) -> Option<PathBuf> {
         let p = Path::new(path);
         if p.is_absolute() {
@@ -1481,7 +1481,7 @@ impl Rule {
             && self.target == other.target
     }
 
-    /// The rule's subject alone.
+    /// Returns the rule's subject alone.
     pub fn detail(&self) -> String {
         match &self.target {
             Target::Argv { argv, prefix } => {
@@ -1502,7 +1502,7 @@ impl Rule {
         }
     }
 
-    /// What Settings shows.
+    /// Returns the text Settings shows for the rule.
     pub fn summary(&self) -> String {
         let ws = if self.workspace == "*" {
             "[Global] "
@@ -1536,7 +1536,7 @@ pub fn kept_with_warnings(rule: &Rule, warnings: &[String]) -> Option<String> {
     })
 }
 
-/// Whether "Allow for session".
+/// Returns whether "Allow for session" is offered.
 pub fn offerable(action: &Action, ctx: &Context) -> bool {
     if has_secret(&action.text()) {
         return false;
@@ -1572,7 +1572,7 @@ pub fn decide(
     decide_as_shown(action, custom, scope, ctx, shown.as_deref())
 }
 
-/// [`decide`] for an answer to a card.
+/// Decides an answer to a card as the card showed it.
 pub fn decide_as_shown(
     action: Option<&Action>,
     custom: Option<Rule>,
@@ -1620,7 +1620,7 @@ pub fn set_saved_rules_enabled(on: bool) {
     SAVED_RULES_ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// [`set_saved_rules_enabled`]'s value.
+/// Returns whether saved rules are enabled.
 pub fn saved_rules_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_POLICY.with(std::cell::Cell::get) {
@@ -1634,7 +1634,7 @@ pub fn set_confirm_rule_modification(on: bool) {
     CONFIRM_RULE_MODIFICATION.store(on, Ordering::Relaxed);
 }
 
-/// [`set_confirm_rule_modification`]'s value.
+/// Returns whether modifying a rule asks for confirmation.
 pub fn confirm_rule_modification() -> bool {
     CONFIRM_RULE_MODIFICATION.load(Ordering::Relaxed)
 }
@@ -1742,12 +1742,12 @@ impl AlwaysRules {
         Ok((Self { rules: file.rules }, Some(bytes)))
     }
 
-    /// The rules on disk.
+    /// Opens the rules on disk.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::read(path).map(|(rules, _)| rules)
     }
 
-    /// [`Self::open`] for display.
+    /// Loads the rules on disk for display.
     pub fn load(path: &Path) -> Self {
         Self::open(path).unwrap_or_default()
     }
@@ -1785,7 +1785,7 @@ impl AlwaysRules {
         Self::remember_while(path, rule, &|| true)
     }
 
-    /// [`Self::remember`] only if `enabled` still holds once the store lock is taken, right.
+    /// Remembers a rule only if `enabled` still holds once the store lock is taken.
     pub fn remember_while(
         path: &Path,
         rule: Rule,
@@ -1826,7 +1826,7 @@ impl AlwaysRules {
         true
     }
 
-    /// Any rule allows `action`.
+    /// Returns whether any rule allows `action`.
     pub fn matches_any(&self, action: &Action, ctx: &Context) -> bool {
         let probe = ctx.probe(action);
         self.rules
@@ -1853,7 +1853,7 @@ impl AlwaysRules {
         self.import_all(home, sources, codex, true)
     }
 
-    /// [`Self::import_agent_permissions`].
+    /// Imports the permissions of every agent into the rules.
     fn import_all(
         &mut self,
         home: Option<&Path>,
@@ -2010,7 +2010,7 @@ impl AlwaysRules {
         }
     }
 
-    /// Rules export may write.
+    /// Returns the rules an export may write.
     fn exportable(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter(|r| {
             r.workspace == "*" && matches!(r.target, Target::Argv { .. } | Target::Mcp { .. })
@@ -2117,7 +2117,7 @@ impl AlwaysRules {
         })
     }
 
-    /// One imported entry.
+    /// Imports one entry.
     fn import_one(&mut self, origin: &str, tool: &str, pattern: &str) -> Imported {
         let rule = Rule::parse("*", tool, pattern).and_then(|mut rule| {
             rule.origin = origin.to_owned();
@@ -2304,7 +2304,7 @@ impl CodexTarget {
         Ok(out)
     }
 
-    /// The folder `<codex_home>/rules`.
+    /// Returns the folder `<codex_home>/rules`.
     pub fn rules_dir(&self) -> PathBuf {
         self.home.join("rules")
     }
@@ -2371,7 +2371,7 @@ impl CodexTarget {
     }
 }
 
-/// `path` with the home folder shown as `~`.
+/// Returns `path` with the home folder shown as `~`.
 fn tilde(path: &Path) -> String {
     match home_dir(None) {
         Some(home) => agent_kit::paths::tilde(path, &home),
@@ -2537,7 +2537,7 @@ fn login_shell(uid: u32) -> Option<String> {
     passwd_field(uid, |pw| pw.pw_shell)
 }
 
-/// Where a `.rules` entry.
+/// Resolves the link of a `.rules` entry to where it leads.
 fn follow_rules_link(path: &Path, dir: bool) -> Result<PathBuf, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let own =
@@ -2582,7 +2582,7 @@ fn follow_rules_link(path: &Path, dir: bool) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// `file`'s text, read.
+/// Reads `file`'s text, up to `cap` bytes.
 fn read_bounded(file: &Path, cap: u64, owner_checked: bool) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -2800,7 +2800,7 @@ impl Exported {
     }
 }
 
-/// The export confirmation's text.
+/// Returns the export confirmation's text.
 pub fn export_warning(codex: Option<(&CodexTarget, &CodexPlan)>) -> String {
     let Some((target, plan)) = codex else {
         return EXPORT_WARNING.to_owned();
@@ -2891,7 +2891,7 @@ impl AlwaysRules {
         }
     }
 
-    /// [`Self::import_codex_rules_with`], Codex's own check included.
+    /// Imports Codex's rules, Codex's own check included.
     #[cfg(test)]
     fn import_codex_rules(&mut self, target: &CodexTarget) -> Imported {
         self.import_codex_rules_with(target, true)
@@ -3149,7 +3149,7 @@ pub const EXPORT_WARNING: &str = "Export writes your global rules into permissio
     Claude's and Antigravity's own settings files. There they are standing grants that \
     agent-terminal does not manage: removing a rule here does not remove it there.";
 
-/// A TOML basic string.
+/// Returns `s` as a TOML basic string.
 fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -3352,13 +3352,13 @@ pub fn saved_allow(
     }
 }
 
-/// `$XDG_STATE_HOME/agent-terminal/approval-rules.json`.
+/// Returns `$XDG_STATE_HOME/agent-terminal/approval-rules.json`.
 pub fn default_path(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     agent_kit::store::default_path(xdg_state_home, home)
         .and_then(|db| db.parent().map(|dir| dir.join(FILE_NAME)))
 }
 
-/// [`default_path`] from this process's environment.
+/// Returns [`default_path`] from this process's environment.
 pub fn path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -3468,7 +3468,7 @@ mod tests {
         assert!(!rule.matches(&revised, &local));
     }
 
-    /// `Rule::new(..)` then [`Rule::complete`], in one step.
+    /// An extension that builds a rule and completes it in one step.
     trait CompleteExt {
         fn complete(self, ctx: &Context) -> Result<Rule, String>;
     }
@@ -3840,7 +3840,7 @@ mod tests {
         }
     }
 
-    /// These run code.
+    /// Checks that runners and wrappers are kept Always with a warning.
     #[test]
     fn runners_and_wrappers_are_kept_always_with_a_warning() {
         let c = ctx("codex", Path::new("/w"), Some("/w"));
@@ -4533,7 +4533,7 @@ mod tests {
         assert_eq!(dialog_prefill("NoSuchTool", &serde_json::json!({})), "");
     }
 
-    /// Through the shared re-check.
+    /// Checks that Always for edits and MCP goes through the shared re-check.
     #[test]
     fn always_for_edits_and_mcp_goes_through_decide() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4753,7 +4753,7 @@ mod tests {
             .is_err());
     }
 
-    /// The exact #310 payloads.
+    /// Checks that the reported payloads never auto-match.
     #[test]
     fn issue_310_payloads_never_auto_match() {
         let tmp = tempfile::tempdir().expect("tmp");

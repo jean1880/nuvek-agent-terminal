@@ -7,7 +7,7 @@ use agent_core::adapter::Driver;
 use crate::agent_proc::AgentEnv;
 use crate::probe::{ListenerSet, ProbeTarget, ProbeTargets};
 
-/// How an agent stands.
+/// An agent's availability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
     Detecting,

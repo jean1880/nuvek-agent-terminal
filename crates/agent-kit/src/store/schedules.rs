@@ -300,7 +300,7 @@ impl Store {
         self.query_schedules(&sql, params![])
     }
 
-    /// Schedules attached to `thread_id`.
+    /// Returns the schedules attached to `thread_id`.
     pub fn schedules_for_thread(&self, thread_id: &str) -> Result<Vec<ScheduleRecord>> {
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM schedules

@@ -129,7 +129,7 @@ fn bounded(s: &str, max: usize, ok: impl Fn(u8) -> bool) -> Result<(), IdError> 
 checked_string!(Cursor, |s| bounded(s, MAX_CURSOR_BYTES, |b| (0x21..0x7f)
     .contains(&b)));
 impl Cursor {
-    /// A cursor `page::encode_cursor` built.
+    /// Wraps a cursor that `page::encode_cursor` built.
     pub(crate) fn from_encoded(s: String) -> Self {
         Self(s)
     }

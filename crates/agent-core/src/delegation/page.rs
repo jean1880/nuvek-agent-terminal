@@ -54,7 +54,7 @@ pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
     fnv1a_128(&buf).to_be_bytes()
 }
 
-/// The cursor for `p`.
+/// Returns the cursor for `p`.
 pub fn encode_cursor(p: &CursorPayload) -> Cursor {
     let root = p.root.as_str().as_bytes();
     let mut buf = Vec::with_capacity(2 + root.len() + 32);
@@ -92,7 +92,7 @@ fn parse_cursor(c: &Cursor) -> Option<CursorPayload> {
     })
 }
 
-/// `InvalidArgument`.
+/// Decodes a cursor, refusing it with `InvalidArgument` when it does not fit.
 pub fn decode_cursor(
     c: &Cursor,
     f: &PageFilter,
@@ -123,7 +123,7 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    /// `json = len(json(v))`.
+    /// Returns the reservation for `v`, sized as `json = len(json(v))`.
     pub fn unit(v: &Value) -> Reservation {
         let Ok(json) = serde_json::to_string(v) else {
             return Reservation {
@@ -149,7 +149,7 @@ impl Reservation {
     }
 }
 
-/// Step 1, reservation.
+/// Reserves units within the budget, as step 1 of paging.
 pub fn reserve(
     envelope: Reservation,
     snapshot_json: usize,

@@ -15,7 +15,7 @@ fn slow(old: Driver) -> Slow {
     slow_with(old, |_, _| {})
 }
 
-/// [`slow`] on a thread `seed` fills first.
+/// Builds a [`slow`] setup on a thread that `seed` fills first.
 fn slow_with(old: Driver, seed: impl FnOnce(&Store, &ThreadId)) -> Slow {
     let tmp = tempfile::tempdir().expect("tmp");
     let path = tmp.path().join("threads.sqlite");

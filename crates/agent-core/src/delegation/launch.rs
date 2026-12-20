@@ -862,7 +862,7 @@ impl DelegationBinding {
         )
     }
 
-    /// The Claude `--mcp-config` overlay.
+    /// Returns the Claude `--mcp-config` overlay.
     pub fn claude_overlay(&self, app_pid: u32) -> Value {
         self.claude_child_overlay(app_pid, &ChildMcpGrants::default())
     }

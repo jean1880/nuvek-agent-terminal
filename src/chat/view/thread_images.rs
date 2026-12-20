@@ -62,14 +62,14 @@ impl StoredContext {
 }
 
 impl ThreadImages {
-    /// The last list read.
+    /// Returns the last list read.
     fn fresh(&self) -> Option<Rc<[ThreadImage]>> {
         let list = self.list.borrow();
         let (events, images) = list.as_ref()?;
         (*events == self.events.get()).then(|| images.clone())
     }
 
-    /// `list` without the dismissed images.
+    /// Returns `list` without the dismissed images.
     fn shown(&self, list: &[ThreadImage]) -> Rc<[ThreadImage]> {
         image_dismissal::visible(list, &self.dismissed.borrow()).into()
     }
@@ -156,7 +156,7 @@ impl ChatView {
 }
 
 impl Inner {
-    /// The images dialog.
+    /// Returns the images dialog.
     pub(super) fn images_dialog(&self) -> Option<adw::Dialog> {
         self.images.dialog.upgrade()
     }

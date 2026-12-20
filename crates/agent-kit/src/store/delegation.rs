@@ -14,11 +14,13 @@
 //! is stored exactly as given). Free-text columns (names, bodies, reasons, activity) are masked
 //! again here with [`redact`], which leaves already-masked text as it is.
 
+use crate::session_worktrees::WorkerInput;
 use agent_core::adapter::Driver;
 use agent_core::delegation::authority::TaskMode;
 use agent_core::delegation::ids::{AuthorityEpoch, WorkerId};
 use agent_core::delegation::operation::OperationKind;
 use agent_core::delegation::wire::Delivery;
+use agent_core::event::Envelope;
 use agent_core::redact::redact;
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -905,6 +907,39 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// A thread's newest `max_events_per_thread` events and, when it is a delegation root, every
+    /// worker of its tree with the newest events of each supervised worker's backing thread, in one read.
+    pub fn session_worktree_inputs(
+        &self,
+        thread: &str,
+        max_events_per_thread: usize,
+    ) -> Result<(Vec<WorkerInput>, Vec<Envelope>)> {
+        let scope = self.scope(rusqlite::TransactionBehavior::Deferred)?;
+        let newest = |id: &str| -> Result<Vec<Envelope>> {
+            let after = self.tail_after(id, max_events_per_thread)?;
+            Ok(self
+                .events(id, after, max_events_per_thread)?
+                .into_iter()
+                .map(|(_, envelope)| envelope)
+                .collect())
+        };
+        let mut events = newest(thread)?;
+        let mut workers = Vec::new();
+        if let Some(root) = self.delegation_root_of_thread(thread)? {
+            for worker in self.delegation_workers_of_root(&root.id)? {
+                if let Some(backing) = &worker.backing_thread_id {
+                    events.extend(newest(backing)?);
+                }
+                workers.push(WorkerInput {
+                    name: worker.name,
+                    workspace_json: worker.workspace_json,
+                });
+            }
+        }
+        scope.commit()?;
+        Ok((workers, events))
+    }
+
     /// Whether `thread` is the hidden backing thread of a supervised child.
     pub fn is_hidden_child_thread(&self, thread: &str) -> Result<bool> {
         Ok(self.conn.query_row(
@@ -1486,6 +1521,53 @@ mod tests {
     fn is_constraint(e: &StoreError) -> bool {
         matches!(e, StoreError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
             if f.code == rusqlite::ErrorCode::ConstraintViolation)
+    }
+
+    #[test]
+    fn session_worktree_inputs_gather_a_roots_workers_and_backing_events() {
+        use agent_core::event::{Envelope, ItemKind};
+        let tree = tree();
+        let item = |id: &str| {
+            Envelope::item_started(
+                id,
+                ItemKind::Command,
+                "Bash",
+                Some(serde_json::json!({})),
+                None,
+            )
+        };
+        for n in 0..4 {
+            tree.s
+                .append_event(&tree.root_thread, None, &item(&format!("r{n}")))
+                .unwrap();
+        }
+        tree.s
+            .append_event(&tree.child_thread, None, &item("child"))
+            .unwrap();
+        let mut native = worker("w_native", "ro", Some("w_roroot"), "native", 1);
+        native.workspace_json = "{\"kind\":\"isolated_worktree\",\"path\":\"/x\"}".into();
+        tree.s.insert_delegation_worker(&native).unwrap();
+        let (workers, events) = tree
+            .s
+            .session_worktree_inputs(&tree.root_thread, 2)
+            .unwrap();
+        let names: Vec<_> = workers.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["worker w_roroot", "worker w_child", "worker w_native"]
+        );
+        assert_eq!(workers[2].workspace_json, native.workspace_json);
+        let ids: Vec<_> = events.iter().filter_map(|e| e.item.as_deref()).collect();
+        assert_eq!(ids, ["r2", "r3", "child"]);
+
+        let (workers, events) = tree
+            .s
+            .session_worktree_inputs(&tree.child_thread, 10)
+            .unwrap();
+        assert!(workers.is_empty());
+        assert_eq!(events.len(), 1);
+        let (workers, events) = tree.s.session_worktree_inputs("missing", 10).unwrap();
+        assert!(workers.is_empty() && events.is_empty());
     }
 
     #[test]

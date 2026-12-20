@@ -575,6 +575,10 @@ pub struct QuestionOption {
     pub label: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// What choosing this option would show: a mockup, a code sample or an outline, as plain
+    /// monospace text. Stored events from builds that did not read it load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Normalised turn usage: input includes cache reads and writes, output includes reasoning.
@@ -821,6 +825,48 @@ pub enum AgentCommandKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored question from a build that did not read previews loads with none, and an option
+    /// with none writes no `preview` key, so such a build can still read what a newer one stored.
+    #[test]
+    fn a_stored_option_without_a_preview_loads_with_none() {
+        let old = r#"{"label":"A","description":"first"}"#;
+        let opt: QuestionOption = serde_json::from_str(old).expect("old option");
+        assert_eq!(opt.preview, None);
+        assert_eq!(opt.description.as_deref(), Some("first"));
+        let bare: QuestionOption = serde_json::from_str(r#"{"label":"B"}"#).expect("bare");
+        assert_eq!((bare.description, bare.preview), (None, None));
+
+        let json = serde_json::to_string(&QuestionOption {
+            label: "A".into(),
+            description: None,
+            preview: None,
+        })
+        .expect("json");
+        assert!(!json.contains("preview"), "{json}");
+        let shown = QuestionOption {
+            label: "A".into(),
+            description: None,
+            preview: Some("┌──┐\n└──┘".into()),
+        };
+        let round: QuestionOption =
+            serde_json::from_str(&serde_json::to_string(&shown).expect("json")).expect("back");
+        assert_eq!(round, shown);
+    }
+
+    /// A stored `Answer` command from before annotations reads as having none.
+    #[test]
+    fn an_answer_command_without_annotations_loads_with_none() {
+        let old = r#"{"type":"answer","request":"r1","answers":{"Q?":"A"}}"#;
+        let command: crate::adapter::Command = serde_json::from_str(old).expect("old command");
+        assert!(matches!(
+            command,
+            crate::adapter::Command::Answer {
+                annotations: None,
+                ..
+            }
+        ));
+    }
 
     /// `WorkerState::ALL` and `WorkerOrigin::ALL` are hand-maintained: `next` has no wildcard, so
     /// a new variant does not compile until it is walked, and the walk must equal `ALL`.

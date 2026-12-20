@@ -1837,7 +1837,8 @@ mod tests {
         assert!(matches!(
             a.encode(Command::Answer {
                 request: "r".into(),
-                answers: Value::Null
+                answers: Value::Null,
+                annotations: None
             }),
             Err(AdapterError::Unsupported(_))
         ));

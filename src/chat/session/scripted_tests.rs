@@ -315,7 +315,7 @@ fn scripted_pending_cancel_question_and_retry_do_not_accept_stale_answers() {
         assert_eq!(fixture.pending().as_deref(), Some(question.as_str()));
         // The view marks a submitted question before calling its backend (ChatView::act).
         fixture.model.borrow_mut().mark_questions_sent(&question);
-        session.answer_questions(&question, json!({"Continue?": "Yes"}));
+        session.answer_questions(&question, json!({"Continue?": "Yes"}), None);
         fixture.wait_finished(ctx);
         assert!(fixture
             .incoming()
@@ -798,9 +798,9 @@ fn scripted_an_accepted_answer_moves_the_question_card_to_answered() {
         fixture.model.borrow_mut().mark_questions_sent(&question);
         assert_eq!(state(&question), Some(QuestionState::Sent));
         // An answer the adapter refuses (no such question) resolves nothing.
-        session.answer_questions("no-such-question", json!({"Continue?": "Yes"}));
+        session.answer_questions("no-such-question", json!({"Continue?": "Yes"}), None);
         assert_eq!(state(&question), Some(QuestionState::Sent));
-        session.answer_questions(&question, json!({"Continue?": "Yes"}));
+        session.answer_questions(&question, json!({"Continue?": "Yes"}), None);
         assert_eq!(state(&question), Some(QuestionState::Answered));
         assert!(fixture
             .seen

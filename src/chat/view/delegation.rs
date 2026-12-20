@@ -1592,7 +1592,11 @@ impl Inner {
                     },
                 )
             }
-            RowEvent::Answer { request, answers } => {
+            RowEvent::Answer {
+                request,
+                answers,
+                annotations,
+            } => {
                 let Some(native) = native(&request) else {
                     self.worker_notice("This question belongs to a previous worker run.");
                     return;
@@ -1603,6 +1607,7 @@ impl Inner {
                         scope: scope.clone(),
                         request: native,
                         answers,
+                        annotations,
                     },
                 )
             }
@@ -2387,7 +2392,7 @@ pub(crate) mod tests {
         fn respond_approval(&self, _: &str, _: Decision) {
             self.root_answers.set(self.root_answers.get() + 1);
         }
-        fn answer_questions(&self, _: &str, _: serde_json::Value) {
+        fn answer_questions(&self, _: &str, _: serde_json::Value, _: Option<serde_json::Value>) {
             self.root_answers.set(self.root_answers.get() + 1);
         }
         fn switch(&self, _: Driver, _: Option<String>, _: Option<String>) {}
@@ -2416,7 +2421,13 @@ pub(crate) mod tests {
             fn send_prompt(&self, _: &str) {}
             fn interrupt(&self) {}
             fn respond_approval(&self, _: &str, _: Decision) {}
-            fn answer_questions(&self, _: &str, _: serde_json::Value) {}
+            fn answer_questions(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+                _: Option<serde_json::Value>,
+            ) {
+            }
             fn switch(&self, _: Driver, _: Option<String>, _: Option<String>) {}
             fn reload_session(&self) {}
             fn set_mode(&self, _: agent_core::adapter::Mode) {}

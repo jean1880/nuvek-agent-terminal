@@ -7647,12 +7647,18 @@ impl ChatBackend for ChatSession {
             .respond_approval_with_rule(request, decision, custom_rule);
     }
 
-    fn answer_questions(&self, request: &str, answers: serde_json::Value) {
+    fn answer_questions(
+        &self,
+        request: &str,
+        answers: serde_json::Value,
+        annotations: Option<serde_json::Value>,
+    ) {
         // No agent acknowledges an answer: once the adapter has accepted and written it,
         // the card is resolved here, or it would sit at "Sending…" for good.
         if self.inner.command(Command::Answer {
             request: request.to_owned(),
             answers,
+            annotations,
         }) {
             self.inner
                 .emit(Envelope::new(Event::QuestionResolved { answered: true }).request(request));
@@ -11701,6 +11707,7 @@ pub(crate) mod tests {
                         options: vec![agent_core::event::QuestionOption {
                             label: leak.clone(),
                             description: Some(leak.clone()),
+                            preview: Some(leak.clone()),
                         }],
                         multi_select: false,
                     }],

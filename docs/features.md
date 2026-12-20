@@ -175,6 +175,12 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 - **Pending approvals stay within reach.** A panel above the composer keeps approval
   controls available while you scroll, with extra choices in a popover when the
   agent supports them. Pending questions offer a jump back to their answer card.
+- **Questions say how to answer them.** A question that takes one answer has round marks and
+  says "Choose one"; one that takes several has tick boxes and says "Choose any". When Claude
+  attaches a preview to an option (a mockup, an outline, some code), the card shows it beside
+  the options, or below them in a narrow window, and it follows the option you move to. Each
+  question has an optional note; Claude receives your note and the preview of the option you
+  chose with your answer.
 - **Talk while it works.** A message sent while a turn is running goes straight into that
   turn for Claude and Codex. For Antigravity (and for slash commands) it is queued instead,
   pinned at the bottom of the transcript, and goes out when the turn ends. `Up` in an empty

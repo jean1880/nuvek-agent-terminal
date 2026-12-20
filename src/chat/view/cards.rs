@@ -37,6 +37,8 @@ pub enum RowEvent {
     Answer {
         request: String,
         answers: Value,
+        /// `{question: {"preview"?, "notes"?}}` for the questions that have either; `None` otherwise.
+        annotations: Option<Value>,
     },
     /// A form card was submitted (`content` is what the form's check returned) or declined.
     Form {
@@ -3431,6 +3433,181 @@ pub(super) fn option_content(text: &str, description: Option<&str>) -> gtk4::Box
     inner
 }
 
+/// The hint under a single-choice question and under a multiple-choice one. The two differ in
+/// words as well as in the mark on each option, so the kind never rests on colour or shape alone.
+pub(super) const CHOOSE_ONE: &str = "Choose one";
+pub(super) const CHOOSE_ANY: &str = "Choose any";
+
+/// One answer option of a question: a toggle that reads to assistive technology as a radio
+/// button (single choice) or a check box (multiple choice), with its checked state kept in step
+/// by [`set_choice_checked`].
+fn choice_button(multi: bool) -> gtk4::ToggleButton {
+    let role = if multi {
+        gtk4::AccessibleRole::Checkbox
+    } else {
+        gtk4::AccessibleRole::Radio
+    };
+    let b = gtk4::ToggleButton::builder().accessible_role(role).build();
+    b.add_css_class("option-button");
+    b.update_state(&[gtk4::accessible::State::Checked(
+        gtk4::AccessibleTristate::False,
+    )]);
+    b
+}
+
+/// The mark in front of an option: a ring with a dot for one choice, a square with a tick for
+/// any number. Drawn by the style sheet and the bundled tick, never by a system icon; hidden
+/// from assistive technology, since the option's role and state say it.
+fn choice_indicator(multi: bool) -> gtk4::Box {
+    let mark = gtk4::Box::builder()
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .valign(gtk4::Align::Start)
+        .halign(gtk4::Align::Center)
+        .build();
+    mark.add_css_class("choice-indicator");
+    mark.add_css_class(if multi {
+        "choice-check"
+    } else {
+        "choice-radio"
+    });
+    let inner: gtk4::Widget = if multi {
+        gtk4::Image::builder()
+            .icon_name("at-object-select-symbolic")
+            .pixel_size(12)
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build()
+            .upcast()
+    } else {
+        let dot = gtk4::Box::builder()
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build();
+        dot.add_css_class("choice-dot");
+        dot.upcast()
+    };
+    inner.set_visible(false);
+    mark.append(&inner);
+    mark
+}
+
+/// Brings an option's mark and accessible checked state to what its toggle says.
+fn set_choice_checked(b: &gtk4::ToggleButton, indicator: &gtk4::Box) {
+    let on = b.is_active();
+    if let Some(inner) = indicator.first_child() {
+        inner.set_visible(on);
+    }
+    if on {
+        indicator.add_css_class("checked");
+    } else {
+        indicator.remove_css_class("checked");
+    }
+    b.update_state(&[gtk4::accessible::State::Checked(if on {
+        gtk4::AccessibleTristate::True
+    } else {
+        gtk4::AccessibleTristate::False
+    })]);
+}
+
+/// The longest note a question takes, in characters.
+const NOTE_MAX_CHARS: i32 = 2000;
+
+/// What the preview area shows when no option is in view, and for an option that has none.
+const PREVIEW_IDLE: &str = "Move to an option to see its preview";
+const PREVIEW_NONE: &str = "This option has no preview";
+
+/// The most of a preview the card draws: past it the label would be costly to measure. The
+/// answer still gives the agent its whole preview back.
+const PREVIEW_MAX_LINES: usize = 200;
+const PREVIEW_MAX_CHARS: usize = 20_000;
+
+/// `preview` as the card draws it: at most `PREVIEW_MAX_LINES` lines and `PREVIEW_MAX_CHARS`
+/// characters, cut at a line where it can be, and saying so when it was cut.
+fn shown_preview(preview: &str) -> std::borrow::Cow<'_, str> {
+    let lines = preview.lines().count();
+    if lines <= PREVIEW_MAX_LINES && preview.chars().count() <= PREVIEW_MAX_CHARS {
+        return preview.into();
+    }
+    let mut kept = String::new();
+    let mut taken = 0;
+    for line in preview.lines().take(PREVIEW_MAX_LINES) {
+        let room = PREVIEW_MAX_CHARS.saturating_sub(kept.chars().count());
+        if line.chars().count() + 1 > room {
+            kept.extend(line.chars().take(room));
+            taken += 1;
+            break;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+        taken += 1;
+    }
+    let rest = lines.saturating_sub(taken);
+    if !kept.ends_with('\n') {
+        kept.push('\n');
+    }
+    kept.push_str(&match rest {
+        0 => "… (the rest of this line is not shown)".to_owned(),
+        1 => "… (1 more line not shown)".to_owned(),
+        n => format!("… ({n} more lines not shown)"),
+    });
+    kept.into()
+}
+
+/// The area that shows the preview of the option the keyboard is on, else the chosen one's.
+/// Monospace and not wrapped, so a mockup keeps its columns: it scrolls instead. The text is the
+/// agent's: set as plain text, never as markup, so nothing in it can act as a link or style.
+#[derive(Clone)]
+struct OptionPreview {
+    scroll: gtk4::ScrolledWindow,
+    text: gtk4::Label,
+}
+
+impl OptionPreview {
+    fn new() -> Self {
+        let text = gtk4::Label::builder()
+            .xalign(0.0)
+            .yalign(0.0)
+            .use_markup(false)
+            .selectable(false)
+            .build();
+        text.add_css_class("option-preview-text");
+        let scroll = gtk4::ScrolledWindow::builder()
+            .child(&text)
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .min_content_width(200)
+            .max_content_height(260)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .accessible_role(gtk4::AccessibleRole::Region)
+            .valign(gtk4::Align::Start)
+            .build();
+        scroll.add_css_class("option-preview");
+        Self { scroll, text }
+    }
+
+    /// Shows `option`'s preview, or says there is none (`None`: no option in view).
+    fn show(&self, option: Option<&agent_core::event::QuestionOption>) {
+        let (text, name, empty) = match option {
+            Some(o) => match &o.preview {
+                Some(p) => (shown_preview(p), format!("Preview of {}", o.label), false),
+                None => (
+                    PREVIEW_NONE.into(),
+                    format!("Preview of {}: none", o.label),
+                    true,
+                ),
+            },
+            None => (PREVIEW_IDLE.into(), "Option preview".to_owned(), true),
+        };
+        self.text.set_text(&text);
+        if empty {
+            self.text.add_css_class("empty");
+        } else {
+            self.text.remove_css_class("empty");
+        }
+        self.scroll
+            .update_property(&[gtk4::accessible::Property::Label(&name)]);
+    }
+}
+
 pub struct QuestionCardWidget {
     root: gtk4::Box,
     submit: gtk4::Button,
@@ -3453,6 +3630,9 @@ impl QuestionCardWidget {
         submit.add_css_class("pill");
         submit.set_sensitive(false);
 
+        let questions: Rc<Vec<agent_core::event::Question>> = Rc::new(card.questions.clone());
+        let notes: Rc<RefCell<Vec<gtk4::Entry>>> = Rc::new(RefCell::new(Vec::new()));
+
         let options = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
         for (qi, q) in card.questions.iter().enumerate() {
             let qbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -3462,18 +3642,58 @@ impl QuestionCardWidget {
             let text = content_label(&q.question, &["question-text"]);
             wrapping(&text);
             qbox.append(&text);
-            if q.multi_select {
-                qbox.append(&label("Choose any", &["question-hint"]));
-            }
+            qbox.append(&label(
+                if q.multi_select {
+                    CHOOSE_ANY
+                } else {
+                    CHOOSE_ONE
+                },
+                &["question-hint"],
+            ));
+            // Only a question with a preview on some option has a preview area: one without
+            // looks as it always did.
+            let preview = q
+                .options
+                .iter()
+                .any(|o| o.preview.is_some())
+                .then(OptionPreview::new);
+            // The option the keyboard is on; its preview shows, else the chosen one's.
+            let focused: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+            let refresh: Rc<dyn Fn()> = {
+                let (preview, focused, selected, questions) = (
+                    preview.clone(),
+                    focused.clone(),
+                    selected.clone(),
+                    questions.clone(),
+                );
+                Rc::new(move || {
+                    let Some(preview) = &preview else { return };
+                    let shown = focused
+                        .get()
+                        .or_else(|| selected.borrow().get(qi).and_then(|p| p.last().copied()));
+                    preview.show(shown.and_then(|o| questions[qi].options.get(o)));
+                })
+            };
+            refresh();
             let flow = chip_flow(4);
             let mut group: Option<gtk4::ToggleButton> = None;
             for (oi, opt) in q.options.iter().enumerate() {
-                let b = gtk4::ToggleButton::new();
-                b.add_css_class("option-button");
-                b.set_child(Some(&option_content(
-                    &opt.label,
-                    opt.description.as_deref(),
-                )));
+                let b = choice_button(q.multi_select);
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                let indicator = choice_indicator(q.multi_select);
+                row.append(&indicator);
+                row.append(&option_content(&opt.label, opt.description.as_deref()));
+                b.set_child(Some(&row));
+                if opt.preview.is_some() {
+                    b.update_property(&[gtk4::accessible::Property::Description(
+                        "Has a preview, shown with the options",
+                    )]);
+                }
+                b.connect_toggled(glib::clone!(
+                    #[weak]
+                    indicator,
+                    move |b| set_choice_checked(b, &indicator)
+                ));
                 if !q.multi_select {
                     if let Some(first) = &group {
                         b.set_group(Some(first));
@@ -3481,8 +3701,29 @@ impl QuestionCardWidget {
                         group = Some(b.clone());
                     }
                 }
+                if preview.is_some() {
+                    let keys = gtk4::EventControllerFocus::new();
+                    keys.connect_enter({
+                        let (focused, refresh) = (focused.clone(), refresh.clone());
+                        move |_| {
+                            focused.set(Some(oi));
+                            refresh();
+                        }
+                    });
+                    keys.connect_leave({
+                        let (focused, refresh) = (focused.clone(), refresh.clone());
+                        move |_| {
+                            if focused.get() == Some(oi) {
+                                focused.set(None);
+                            }
+                            refresh();
+                        }
+                    });
+                    b.add_controller(keys);
+                }
                 let selected = selected.clone();
-                let questions = card.questions.clone();
+                let questions = questions.clone();
+                let refresh = refresh.clone();
                 let multi = q.multi_select;
                 b.connect_toggled(glib::clone!(
                     #[weak]
@@ -3503,6 +3744,7 @@ impl QuestionCardWidget {
                                 }
                             }
                         }
+                        refresh();
                         submit.set_sensitive(
                             payload::answers(&questions, &selected.borrow()).is_some(),
                         );
@@ -3510,7 +3752,32 @@ impl QuestionCardWidget {
                 ));
                 flow.insert(&b, -1);
             }
-            qbox.append(&flow);
+            match &preview {
+                Some(p) => qbox.append(&super::beside::BesideBox::new(&flow, &p.scroll)),
+                None => qbox.append(&flow),
+            }
+            let note = gtk4::Entry::builder()
+                .placeholder_text("Add a note (optional)")
+                .max_length(NOTE_MAX_CHARS)
+                .hexpand(true)
+                .build();
+            note.add_css_class("question-note");
+            note.update_property(&[gtk4::accessible::Property::Label(&format!(
+                "Note for: {}",
+                q.question
+            ))]);
+            // Enter in the note sends the answers once they are complete.
+            note.connect_activate(glib::clone!(
+                #[weak]
+                submit,
+                move |_| {
+                    if submit.is_sensitive() {
+                        submit.emit_clicked();
+                    }
+                }
+            ));
+            notes.borrow_mut().push(note.clone());
+            qbox.append(&note);
             options.append(&qbox);
         }
         root.append(&options);
@@ -3526,12 +3793,14 @@ impl QuestionCardWidget {
 
         let sink = sink.clone();
         let request = card.request.clone();
-        let questions = card.questions.clone();
         submit.connect_clicked(move |_| {
             if let Some(answers) = payload::answers(&questions, &selected.borrow()) {
+                let notes: Vec<String> = notes.borrow().iter().map(|e| e.text().into()).collect();
+                let annotations = payload::annotations(&questions, &selected.borrow(), &notes);
                 sink(RowEvent::Answer {
                     request: request.clone(),
                     answers,
+                    annotations,
                 });
             }
         });
@@ -4254,6 +4523,240 @@ pub(crate) mod tests {
         sliding.set_reveal_child(true);
         sliding.set_reveal_child(false);
         assert_eq!(child.is_visible(), sliding.is_child_revealed());
+    }
+
+    /// A question with a previewed first option, an unpreviewed second one, and a second
+    /// question whose options have none.
+    fn previewed_card() -> super::super::model::QuestionCard {
+        use agent_core::event::{Question, QuestionOption};
+        let option = |label: &str, preview: Option<&str>| QuestionOption {
+            label: label.into(),
+            description: None,
+            preview: preview.map(str::to_owned),
+        };
+        super::super::model::QuestionCard {
+            request: "ask".into(),
+            questions: vec![
+                Question {
+                    id: "q0".into(),
+                    header: "Layout".into(),
+                    question: "How should it be laid out?".into(),
+                    options: vec![
+                        option("By epic", Some("EPIC import\n  T-101  read the header")),
+                        option("By size", Some("[1] T-301  remember the folder")),
+                        option("Free form", None),
+                    ],
+                    multi_select: false,
+                },
+                Question {
+                    id: "q1".into(),
+                    header: "Review".into(),
+                    question: "When is it reviewed?".into(),
+                    options: vec![option("Each epic", None), option("At the end", None)],
+                    multi_select: false,
+                },
+            ],
+            state: QuestionState::Pending,
+        }
+    }
+
+    /// `card` in a scroller, so a card taller than the test display never asks the window for more
+    /// height than it can have.
+    fn scrolled(card: &gtk4::Box) -> gtk4::ScrolledWindow {
+        gtk4::ScrolledWindow::builder().child(card).build()
+    }
+
+    #[test]
+    fn a_preview_is_drawn_whole_up_to_its_cap_and_says_what_it_cut() {
+        let short = "a\nb\nc";
+        assert_eq!(shown_preview(short), short);
+
+        let long: String = (0..250).map(|i| format!("line {i}\n")).collect();
+        let shown = shown_preview(&long);
+        assert_eq!(shown.lines().count(), PREVIEW_MAX_LINES + 1);
+        assert!(shown.starts_with("line 0\n"));
+        assert!(shown.contains("line 199\n"));
+        assert!(shown.ends_with("… (50 more lines not shown)"), "{shown}");
+
+        let wide = "x".repeat(PREVIEW_MAX_CHARS + 10);
+        let shown = shown_preview(&wide);
+        assert!(shown.chars().count() < PREVIEW_MAX_CHARS + 60);
+        assert!(shown.ends_with("… (the rest of this line is not shown)"));
+
+        let one_more: String = (0..=PREVIEW_MAX_LINES).map(|i| format!("{i}\n")).collect();
+        assert!(shown_preview(&one_more).ends_with("… (1 more line not shown)"));
+    }
+
+    fn preview_text(root: &gtk4::Widget) -> String {
+        crate::testutil::find_all_by_class::<gtk4::Label>(root, "option-preview-text")
+            .first()
+            .map(|l| l.text().to_string())
+            .expect("a preview")
+    }
+
+    /// The previewed question's toggles, then the other question's.
+    fn toggles_of(root: &gtk4::Widget) -> Vec<gtk4::ToggleButton> {
+        crate::testutil::find_all_by_class(root, "option-button")
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_question_cards_preview_follows_the_keyboard_and_the_selection() {
+        let ctx = crate::testutil::native_init();
+        let sink: RowSink = Rc::new(|_| {});
+        let widget = QuestionCardWidget::new(&previewed_card(), &sink);
+        let window = gtk4::Window::new();
+        window.set_default_size(1000, 400);
+        window.set_child(Some(&scrolled(&widget.root)));
+        window.present();
+        crate::testutil::settle(&ctx);
+        let root: gtk4::Widget = widget.root.clone().upcast();
+        let toggles = toggles_of(&root);
+        assert_eq!(toggles.len(), 5);
+        // A screen reader reads the preview itself, not only the region's name.
+        let text: gtk4::Label =
+            crate::testutil::find_all_by_class(&root, "option-preview-text").remove(0);
+        assert!(!matches!(
+            text.accessible_role(),
+            gtk4::AccessibleRole::Presentation | gtk4::AccessibleRole::None
+        ));
+
+        // Only the question with a preview has a preview area.
+        assert_eq!(
+            crate::testutil::find_all_by_class::<gtk4::ScrolledWindow>(&root, "option-preview")
+                .len(),
+            1
+        );
+        assert_eq!(preview_text(&root), PREVIEW_IDLE);
+
+        // Moving the keyboard between options changes what is shown.
+        toggles[0].grab_focus();
+        crate::testutil::settle(&ctx);
+        assert_eq!(preview_text(&root), "EPIC import\n  T-101  read the header");
+        toggles[1].grab_focus();
+        crate::testutil::settle(&ctx);
+        assert_eq!(preview_text(&root), "[1] T-301  remember the folder");
+        toggles[2].grab_focus();
+        crate::testutil::settle(&ctx);
+        assert_eq!(preview_text(&root), PREVIEW_NONE);
+
+        // With the keyboard elsewhere, the chosen option's preview stays.
+        toggles[1].emit_clicked();
+        toggles[3].grab_focus();
+        crate::testutil::settle(&ctx);
+        assert_eq!(preview_text(&root), "[1] T-301  remember the folder");
+
+        // It is a labelled region, and its text is plain: nothing in it is markup.
+        let area: gtk4::ScrolledWindow =
+            crate::testutil::find_all_by_class::<gtk4::ScrolledWindow>(&root, "option-preview")
+                .remove(0);
+        assert_eq!(area.accessible_role(), gtk4::AccessibleRole::Region);
+        let text = crate::testutil::find_all_by_class::<gtk4::Label>(&root, "option-preview-text")
+            .remove(0);
+        assert!(!text.uses_markup() && !text.is_selectable());
+
+        window.destroy();
+        crate::testutil::settle(&ctx);
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_question_cards_preview_sits_beside_the_options_or_below_them() {
+        let ctx = crate::testutil::native_init();
+        let sink: RowSink = Rc::new(|_| {});
+        let widget = QuestionCardWidget::new(&previewed_card(), &sink);
+        let window = gtk4::Window::new();
+        window.set_default_size(1000, 400);
+        window.set_child(Some(&scrolled(&widget.root)));
+        window.present();
+        let root: gtk4::Widget = widget.root.clone().upcast();
+        let area: gtk4::ScrolledWindow =
+            crate::testutil::find_all_by_class::<gtk4::ScrolledWindow>(&root, "option-preview")
+                .remove(0);
+        let beside: super::super::beside::BesideBox = area
+            .parent()
+            .and_downcast()
+            .expect("the preview sits in a beside box");
+        let flow = crate::testutil::find_all::<gtk4::FlowBox>(beside.upcast_ref::<gtk4::Widget>())
+            .remove(0);
+        for (width, want_beside) in [(1100, true), (420, false), (1100, true)] {
+            window.set_default_size(width, 400);
+            crate::testutil::settle(&ctx);
+            assert!(
+                crate::testutil::pump_until(&ctx, 5, || beside.is_beside_now() == want_beside),
+                "{width}px: beside is {}",
+                beside.is_beside_now()
+            );
+            // Never wider than the window, and below means under the options, not over them.
+            let bounds = area.compute_bounds(&window).expect("bounds");
+            assert!(
+                bounds.x() + bounds.width() <= width as f32 + 1.0,
+                "{width}px"
+            );
+            if !want_beside {
+                let flow_bounds = flow.compute_bounds(&window).expect("flow bounds");
+                assert!(bounds.y() >= flow_bounds.y() + flow_bounds.height() - 0.5);
+            }
+            crate::testutil::capture_window(&window, &format!("question-preview-{width}"));
+        }
+        window.destroy();
+        crate::testutil::settle(&ctx);
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_question_cards_answer_carries_the_chosen_preview_and_the_note() {
+        let ctx = crate::testutil::native_init();
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let sink: RowSink = {
+            let sent = sent.clone();
+            Rc::new(move |event| sent.borrow_mut().push(event))
+        };
+        let widget = QuestionCardWidget::new(&previewed_card(), &sink);
+        let window = gtk4::Window::new();
+        window.set_default_size(1000, 400);
+        window.set_child(Some(&scrolled(&widget.root)));
+        window.present();
+        crate::testutil::settle(&ctx);
+        let root: gtk4::Widget = widget.root.clone().upcast();
+        let toggles = toggles_of(&root);
+        let notes = crate::testutil::find_all_by_class::<gtk4::Entry>(&root, "question-note");
+        assert_eq!(notes.len(), 2, "a note for each question");
+        let answers = |sent: &Rc<RefCell<Vec<RowEvent>>>| match sent.borrow_mut().pop() {
+            Some(RowEvent::Answer {
+                answers,
+                annotations,
+                ..
+            }) => (answers, annotations),
+            _ => panic!("no answer was sent"),
+        };
+
+        // The chosen option has a preview, and the user wrote a note.
+        toggles[0].emit_clicked();
+        toggles[4].emit_clicked();
+        notes[0].set_text("  short please ");
+        widget.submit.emit_clicked();
+        let (given, annotations) = answers(&sent);
+        assert_eq!(
+            given,
+            serde_json::json!({"How should it be laid out?": "By epic", "When is it reviewed?": "At the end"})
+        );
+        assert_eq!(
+            annotations,
+            Some(serde_json::json!({"How should it be laid out?": {
+                "preview": "EPIC import\n  T-101  read the header",
+                "notes": "short please"
+            }}))
+        );
+
+        // No preview on the chosen options and no note: no annotations at all.
+        notes[0].set_text("");
+        toggles[2].emit_clicked();
+        widget.submit.emit_clicked();
+        assert_eq!(answers(&sent).1, None);
+
+        window.destroy();
+        crate::testutil::settle(&ctx);
     }
 
     #[test]

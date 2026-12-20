@@ -115,6 +115,7 @@ pub fn extract_or_why(text: &str) -> Result<Question, Skip> {
             .map(|label| QuestionOption {
                 label,
                 description: None,
+                preview: None,
             })
             .collect(),
         multi_select: false,

@@ -231,10 +231,12 @@ fn native_ux_matrix() {
                         QuestionOption {
                             label: "o".repeat(300),
                             description: Some("d".repeat(300)),
+                            preview: None,
                         },
                         QuestionOption {
                             label: "Short".into(),
                             description: None,
+                            preview: None,
                         },
                     ],
                     multi_select: false,
@@ -527,10 +529,12 @@ fn native_click_matrix() {
                 QuestionOption {
                     label: "First".into(),
                     description: Some("The quick one".into()),
+                    preview: None,
                 },
                 QuestionOption {
                     label: "Second".into(),
                     description: None,
+                    preview: None,
                 },
             ],
             multi_select: false,
@@ -1084,6 +1088,7 @@ fn native_quick_reply_chips_fill_the_composer_and_send_nothing() {
                         .map(|o| QuestionOption {
                             label: (*o).into(),
                             description: None,
+                            preview: None,
                         })
                         .collect(),
                     multi_select: false,
@@ -1640,4 +1645,133 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         view.set_text_scale(1.0);
         window.destroy();
     }
+}
+
+/// A question card's options tell one choice from many by more than colour: a hint in words, a
+/// round mark against a square one, and a radio or check box role with its checked state.
+fn kinds_of_question() -> Vec<Envelope> {
+    let options = |labels: &[&str]| {
+        labels
+            .iter()
+            .map(|l| QuestionOption {
+                label: (*l).to_owned(),
+                description: None,
+                preview: None,
+            })
+            .collect()
+    };
+    vec![Envelope::new(Event::QuestionRequested {
+        source: Default::default(),
+        questions: vec![
+            Question {
+                id: "one".into(),
+                header: "Approach".into(),
+                question: "Which approach?".into(),
+                options: options(&["First", "Second"]),
+                multi_select: false,
+            },
+            Question {
+                id: "many".into(),
+                header: "Coverage".into(),
+                question: "Which writers?".into(),
+                options: options(&["Save", "Migrate", "Export"]),
+                multi_select: true,
+            },
+        ],
+    })
+    .request("kinds")]
+}
+
+/// A focused option's preview shows in the styled transcript, beside the options in a wide
+/// window and below them in a narrow one, with no GTK warning.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_a_question_preview_shows_in_the_transcript_at_both_widths() {
+    let ctx = crate::testutil::native_init();
+    let preview =
+        "Backlog outline\n  Epic A\n    T-1  Load the store   [3]\n    T-2  Save drafts      [5]";
+    let mut history = kinds_of_question();
+    if let Event::QuestionRequested { questions, .. } = &mut history[0].event {
+        questions[0].options[0].preview = Some(preview.into());
+    }
+    for width in [900, 420] {
+        let warnings = crate::testutil::GtkWarningCapture::start();
+        let (window, view) = shown_view(width, &history, &ctx);
+        let first: gtk4::ToggleButton =
+            crate::testutil::find_all_by_class(view.upcast_ref(), "option-button").remove(0);
+        first.grab_focus();
+        settle(&ctx);
+        let shown: Vec<String> = crate::testutil::find_all::<gtk4::Label>(view.upcast_ref())
+            .iter()
+            .filter(|l| l.is_mapped())
+            .map(|l| l.text().to_string())
+            .collect();
+        assert!(shown.iter().any(|t| t == preview), "{width}px: {shown:?}");
+        crate::testutil::capture_window(&window, &format!("question-preview-styled-{width}"));
+        assert_eq!(warnings.take(), Vec::<String>::new(), "{width}px");
+        window.destroy();
+        settle(&ctx);
+    }
+}
+
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_question_options_read_as_radio_or_check_boxes() {
+    let ctx = crate::testutil::native_init();
+    let warnings = crate::testutil::GtkWarningCapture::start();
+    let (window, view) = shown_view(900, &kinds_of_question(), &ctx);
+    let toggles: Vec<gtk4::ToggleButton> =
+        crate::testutil::find_all_by_class(view.upcast_ref(), "option-button");
+    assert_eq!(toggles.len(), 5);
+    let (single, multi) = toggles.split_at(2);
+
+    let hints: Vec<String> =
+        crate::testutil::find_all_by_class::<gtk4::Label>(view.upcast_ref(), "question-hint")
+            .iter()
+            .map(|l| l.text().to_string())
+            .collect();
+    assert_eq!(hints, ["Choose one", "Choose any"]);
+
+    for b in single {
+        assert_eq!(b.accessible_role(), gtk4::AccessibleRole::Radio);
+    }
+    for b in multi {
+        assert_eq!(b.accessible_role(), gtk4::AccessibleRole::Checkbox);
+    }
+    let shape = |b: &gtk4::ToggleButton, class: &str| {
+        !crate::testutil::find_all_by_class::<gtk4::Box>(b.upcast_ref(), class).is_empty()
+    };
+    assert!(single.iter().all(|b| shape(b, "choice-radio")));
+    assert!(multi.iter().all(|b| shape(b, "choice-check")));
+
+    let send: gtk4::Button = crate::testutil::find_all::<gtk4::Button>(view.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Send answers"))
+        .expect("the send button");
+    assert!(!send.is_sensitive());
+    let checked = |b: &gtk4::ToggleButton| shape(b, "checked");
+
+    // One choice: choosing another undoes the first.
+    single[0].emit_clicked();
+    assert!(single[0].is_active() && checked(&single[0]));
+    single[1].emit_clicked();
+    assert!(single[1].is_active() && checked(&single[1]));
+    assert!(!single[0].is_active() && !checked(&single[0]));
+    assert!(!send.is_sensitive(), "the second question is unanswered");
+
+    // Any number: each one on its own.
+    multi[0].emit_clicked();
+    multi[2].emit_clicked();
+    assert!(multi[0].is_active() && multi[2].is_active() && !multi[1].is_active());
+    assert!(checked(&multi[0]) && checked(&multi[2]) && !checked(&multi[1]));
+    assert!(send.is_sensitive());
+    crate::testutil::settle(&ctx);
+    crate::testutil::capture_window(&window, "question-kinds");
+    multi[0].emit_clicked();
+    multi[2].emit_clicked();
+    assert!(!send.is_sensitive(), "nothing is chosen for the second");
+
+    assert_eq!(warnings.take(), Vec::<String>::new());
+    window.destroy();
+    settle(&ctx);
 }

@@ -1345,9 +1345,14 @@ impl ChatBackend for SessionSlot {
             s.respond_approval_with_rule(request, decision, custom_rule);
         }
     }
-    fn answer_questions(&self, request: &str, answers: serde_json::Value) {
+    fn answer_questions(
+        &self,
+        request: &str,
+        answers: serde_json::Value,
+        annotations: Option<serde_json::Value>,
+    ) {
         if let Some(s) = self.get() {
-            s.answer_questions(request, answers);
+            s.answer_questions(request, answers, annotations);
         }
     }
     fn respond_form(

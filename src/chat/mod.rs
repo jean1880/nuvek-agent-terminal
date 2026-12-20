@@ -172,7 +172,12 @@ pub trait ChatBackend {
         let _ = custom_rule;
         self.respond_approval(request, decision);
     }
-    fn answer_questions(&self, request: &str, answers: serde_json::Value);
+    fn answer_questions(
+        &self,
+        request: &str,
+        answers: serde_json::Value,
+        annotations: Option<serde_json::Value>,
+    );
     /// Answers a form ([`agent_core::event::Event::FormRequested`]). `content` is what
     /// [`agent_core::form::answer`] returned, for an accepted field form only. Returns whether
     /// the adapter accepted the answer; `false` (refused, or no session) leaves the card to
@@ -279,6 +284,7 @@ pub enum WorkerAction {
         scope: agent_core::delegation::scope::Scope,
         request: String,
         answers: serde_json::Value,
+        annotations: Option<serde_json::Value>,
     },
     Form {
         scope: agent_core::delegation::scope::Scope,

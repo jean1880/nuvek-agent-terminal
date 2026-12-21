@@ -35,7 +35,7 @@ jobs:
         run: rustup component add rustfmt clippy
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.150
       # Restored and saved apart, so a failed run still leaves its build for the next one
       # (`actions/cache` saves only after a successful job).
       - name: Restore the build cache

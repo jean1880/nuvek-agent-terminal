@@ -38,7 +38,7 @@ jobs:
         run: rustup component add llvm-tools-preview
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-nextest@0.9.149,cargo-llvm-cov@0.9.1
+          tool: cargo-nextest@0.9.150,cargo-llvm-cov@0.9.1
       # The cached target/ is only for the compiler that built it. Test binaries built by another
       # rustc have other file names, are left beside the new ones by `llvm-cov clean --workspace`,
       # and are counted in the report as code that never ran. So the key, and every key it may

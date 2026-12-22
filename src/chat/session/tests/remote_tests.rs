@@ -505,6 +505,7 @@ fn images_steered_into_a_remote_codex_turn_are_refused() {
             &PromptInput {
                 text: "look".into(),
                 images: vec![staged('a')],
+                typed: false,
             },
         );
         assert!(has(&seen, |e| matches!(
@@ -742,5 +743,22 @@ fn codex_there_takes_no_images_and_a_viewed_file_is_never_read_here() {
             Event::Notice { text } if text == REMOTE_TOOL_IMAGE
         )));
         assert!(!has(&seen, |e| matches!(e, Event::Attachments { .. })));
+    });
+}
+
+#[test]
+fn a_remote_thread_runs_no_shell_line_on_this_machine() {
+    in_loop(|_| {
+        let store = Rc::new(Store::open_in_memory().expect("store"));
+        let log: Log = Rc::default();
+        let adapter = FakeAdapter::boxed(Driver::Claude, &log);
+        let (session, seen) = remote_session(adapter, &store, LaunchEnv::default(), "claude");
+        let before = seen.borrow().len();
+        let why = session.run_shell_line("true").expect_err("refused");
+        assert!(why.contains("terminal"), "{why}");
+        assert!(!session.shell_line_running());
+        assert_eq!(seen.borrow().len(), before);
+        assert!(log.borrow().is_empty());
+        session.shutdown(false);
     });
 }

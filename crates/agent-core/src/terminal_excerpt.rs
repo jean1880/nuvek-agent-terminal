@@ -144,23 +144,35 @@ fn opens_pem_block(head: &str) -> bool {
     }
 }
 
+/// How much text was dropped before the text an excerpt is made from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Earlier {
+    pub lines: usize,
+    pub chars: usize,
+}
+
 /// Formats `raw` as a fenced, redacted, size-capped block, or `None` when blank.
 pub fn format_excerpt(raw: &str, source: Source, caps: Caps) -> Option<Excerpt> {
-    let label = source.label();
+    let excerpt = excerpt_body(raw, Earlier::default(), caps)?;
+    Some(Excerpt {
+        text: format!("{}\n{}", source.label(), fenced(&excerpt.text)),
+        ..excerpt
+    })
+}
+
+/// Redacts `raw`, then caps it and says what was cut, or `None` when blank.
+pub fn excerpt_body(raw: &str, earlier: Earlier, caps: Caps) -> Option<Excerpt> {
     let Bounded {
         kept,
         lines: dropped,
         chars: dropped_chars,
         cut: raw_cut,
     } = bound_raw(raw, caps);
+    let dropped = dropped + earlier.lines;
+    let dropped_chars = dropped_chars + earlier.chars;
     if kept.is_empty() && raw_cut.is_some() {
         return Some(Excerpt {
-            text: format!(
-                "{label}\n{}",
-                fenced(&format!(
-                    "[... {dropped_chars} earlier characters omitted ...]"
-                ))
-            ),
+            text: format!("[... {dropped_chars} earlier characters omitted ...]"),
             lines: 0,
             truncated: true,
             trimmed_by: Some(Trim::Chars),
@@ -198,11 +210,11 @@ pub fn format_excerpt(raw: &str, source: Source, caps: Caps) -> Option<Excerpt> 
     }
     let masked = masked_in_kept(&clean, &redacted, total - start, &body);
     let omitted = start + dropped;
-    let truncated = omitted > 0 || cut_line || raw_cut.is_some();
+    let truncated = omitted > 0 || dropped_chars > 0 || cut_line || raw_cut.is_some();
     if raw_cut == Some(Trim::Chars) {
         trim = Some(Trim::Chars);
     } else if truncated && trim.is_none() {
-        trim = raw_cut;
+        trim = raw_cut.or(Some(Trim::Chars));
     }
     let lines = body.lines().count();
     if omitted > 0 {
@@ -213,7 +225,7 @@ pub fn format_excerpt(raw: &str, source: Source, caps: Caps) -> Option<Excerpt> 
         body = format!("[... start of the text omitted ...]\n{body}");
     }
     Some(Excerpt {
-        text: format!("{label}\n{}", fenced(&body)),
+        text: body,
         lines,
         truncated,
         trimmed_by: trim,

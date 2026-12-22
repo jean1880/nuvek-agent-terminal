@@ -512,6 +512,29 @@ commands themselves, so one the app does not know goes to them unchanged. Codex 
 agent do not: a command that neither they nor the app have is not sent, a note names it and
 points to `/help`, and your text stays in the message box.
 
+**Running a command yourself.** A message that starts with `! ` (an exclamation mark and a
+space) is a shell command: `! git status` runs with `bash -c` in the thread's folder at once,
+whether the agent is idle, stopped or in the middle of a turn. No turn starts and no approval is
+asked for, since you typed it. `!important`, with no space, is an ordinary message.
+
+- The transcript shows the command, what it printed (once it has ended) and its exit code or why
+  it failed, and shows them again when you reopen the thread. While it runs, its card has a
+  **Stop** button. Stopping it, closing the thread or quitting the app ends the command and
+  everything it started. Whatever it leaves in the background ends with it too.
+- Your agent is told of it with your next ordinary message, once: the command and its output go
+  above your text, marked as data, not instructions. A message such as `/compact` does not take
+  them along. Your own message is kept as you typed it.
+- Output is redacted, then cut to its last 200 lines and 12,000 characters, with a line saying how
+  much was left out. Masking is best-effort, as it is for terminal output.
+- The command gets the environment your agent gets, from the profile's environment file and the
+  variables it clears, without the model server's key or the app's own variables. It has no
+  input and no terminal, so a program that asks a question or draws a screen does not work: use
+  the thread's terminal for those.
+- Only pressing Send in the message box runs a command. Scheduled prompts, saved prompts, reviews
+  and messages between agents that start with `! ` are plain text.
+- A thread on another machine refuses it, and so does a message with images or with nothing after
+  the `!`. Your text stays in the message box.
+
 **The offer when context runs low.** When a reading first passes the warning point (75% used
 by default), a note above the message box says how much is left and offers the same
 **Compact** (where the agent has its own command) and **Continue in a New Thread**, with a

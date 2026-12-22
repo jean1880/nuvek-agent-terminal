@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use agent_core::adapter::{Driver, Mode};
 use agent_core::attachment::AttachmentRef;
@@ -151,7 +151,7 @@ pub fn reasoning_view(
 
 /// Returns the agent a command card launches, read from its input.
 pub(super) fn shell_launch(tool: &Tool) -> Option<agent_core::agent_command::AgentCommand> {
-    if tool.kind != ItemKind::Command {
+    if tool.kind != ItemKind::Command || tool.user_run {
         return None;
     }
     let parsed;
@@ -244,6 +244,14 @@ pub struct Tool {
     pub status: ToolStatus,
     pub reported_model: Option<String>,
     pub images: Vec<AttachmentRef>,
+    pub user_run: bool,
+}
+
+impl Tool {
+    /// Returns whether the agent is running this tool.
+    fn agent_running(&self) -> bool {
+        self.status == ToolStatus::Running && !self.user_run
+    }
 }
 
 impl Tool {
@@ -835,6 +843,7 @@ struct Places {
 #[derive(Debug, Default)]
 pub struct Transcript {
     cuts: HashMap<ItemId, Cut>,
+    shell_lines: HashSet<ItemId>,
     items: HashMap<ItemId, Item>,
     order: Vec<ItemId>,
     places: RefCell<Places>,
@@ -1374,8 +1383,7 @@ impl Transcript {
             for id in self.order.iter().rev() {
                 match self.items.get(id).map(|item| &item.body) {
                     Some(Body::Tool(tool))
-                        if tool.status == ToolStatus::Running
-                            && tool.kind != ItemKind::Subagent =>
+                        if tool.agent_running() && tool.kind != ItemKind::Subagent =>
                     {
                         return Activity::Tool {
                             title: tool.title.clone(),
@@ -1544,6 +1552,7 @@ impl Transcript {
                 error: None,
                 status,
                 reported_model: None,
+                user_run: false,
             };
             self.cuts.remove(&id);
             if let Some(item) = self.items.get_mut(&id) {
@@ -1866,7 +1875,7 @@ impl Transcript {
             .iter()
             .filter(|(_, item)| match &item.body {
                 Body::Assistant { streaming, .. } | Body::Reasoning { streaming, .. } => *streaming,
-                Body::Tool(t) => t.status == ToolStatus::Running,
+                Body::Tool(t) => t.agent_running(),
                 _ => false,
             })
             .map(|(id, _)| id.clone())
@@ -2297,6 +2306,7 @@ impl Transcript {
                 if *kind == ItemKind::UserMessage {
                     out.extend(self.dismiss_quick_replies());
                 }
+                let user_run = self.shell_lines.contains(&id);
                 let body = match kind {
                     ItemKind::UserMessage => {
                         let queued = title == "queued"
@@ -2335,6 +2345,7 @@ impl Transcript {
                         status: ToolStatus::Running,
                         reported_model: None,
                         images: Vec::new(),
+                        user_run,
                     }),
                 };
                 if matches!(kind, ItemKind::AssistantMessage | ItemKind::Reasoning) {
@@ -2347,6 +2358,7 @@ impl Transcript {
                 }
                 out.push(Change::Added(self.insert(id, body, parent.clone())));
             }
+            Event::ShellLine { .. } => self.shell_lines.extend(env.item.clone()),
             Event::SubagentModel { model } => {
                 let Some(id) = env.item.clone() else {
                     return out;
@@ -2422,7 +2434,9 @@ impl Transcript {
                                 cut_output(error, &mut None);
                             }
                         }
-                        if t.status == ToolStatus::Failed && t.kind != ItemKind::Subagent {
+                        if t.user_run
+                            || t.status == ToolStatus::Failed && t.kind != ItemKind::Subagent
+                        {
                             item.expanded = true;
                         }
                     }
@@ -3310,6 +3324,40 @@ mod tests {
             status,
             output: Some(output.to_owned()),
             error: (status == ItemStatus::Failed).then(|| output.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_command_the_user_ran_outlives_the_turn_and_opens_when_done() {
+        let status = |t: &Transcript, id: &str| match &t.get(id).expect(id).body {
+            Body::Tool(tool) => tool.status,
+            other => panic!("{other:?}"),
+        };
+        for finishes in [true, false] {
+            let mut t = Transcript::new();
+            let mark = Event::ShellLine { sent: false };
+            t.apply(&ev(Event::TurnStarted { model: None }), Driver::Claude);
+            t.apply(&ev(mark).item("mine"), Driver::Claude);
+            for id in ["mine", "agents"] {
+                let input = Some(json!({"command": "make"}));
+                let start = tool_start(ItemKind::Command, "Shell", input);
+                t.apply(&ev(start).item(id), Driver::Claude);
+            }
+            let stopped = Envelope::turn_completed(TurnState::Interrupted, None);
+            t.apply(&stopped, Driver::Claude);
+            assert_eq!(status(&t, "mine"), ToolStatus::Running);
+            assert_eq!(status(&t, "agents"), ToolStatus::Interrupted);
+            assert!(!t.get("mine").expect("item").expanded);
+            if finishes {
+                let end =
+                    Envelope::item_completed("mine", ItemStatus::Completed, Some("built"), None);
+                t.apply(&end, Driver::Claude);
+                assert_eq!(status(&t, "mine"), ToolStatus::Completed);
+                assert!(t.get("mine").expect("item").expanded);
+            } else {
+                assert!(t.settle_stale(), "the app died while it ran");
+                assert_eq!(status(&t, "mine"), ToolStatus::Interrupted);
+            }
         }
     }
 

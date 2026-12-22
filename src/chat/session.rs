@@ -16,6 +16,7 @@ use agent_core::handoff_budget::{
     select_history, HistoricalMessage, Role, DEFAULT_HANDOFF_TOKEN_CAP,
 };
 use agent_core::line_split::MAX_AGENT_LINE_BYTES;
+use agent_core::shell_line::{message_with_results, ShellResult};
 use agent_core::transition::{
     decide_transition, plan_selection, ModelSelection, SessionState, Transition,
 };
@@ -31,11 +32,13 @@ mod limit;
 mod lock;
 mod reply_questions;
 mod scheduled;
+mod shell_line;
 mod surroundings;
 
 pub(crate) use limit::OwnTurnOutcome;
 pub(crate) use lock::set_agent_lock_enabled;
 pub(crate) use scheduled::ScheduledOutcome;
+pub(crate) use shell_line::{without_items, REMOTE as SHELL_LINE_REMOTE};
 use surroundings::{AgentLink, Surroundings};
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
@@ -281,6 +284,7 @@ struct Inner {
     unspawned_binding: Cell<Option<u64>>,
     carrying_task: Cell<bool>,
     carried_unsent: RefCell<Vec<QueuedPrompt>>,
+    shell: shell_line::ShellLines,
     switch_reading: Cell<bool>,
     switch_serial: Cell<u64>,
     switch_to: Cell<Option<Driver>>,
@@ -465,6 +469,8 @@ struct QueuedPrompt {
     images: Vec<PromptImage>,
     stored: bool,
     for_switch: bool,
+    typed: bool,
+    shell: Vec<ShellResult>,
 }
 
 struct Sent {
@@ -947,6 +953,7 @@ impl ChatSession {
             unspawned_binding: Cell::new(None),
             carrying_task: Cell::new(false),
             carried_unsent: RefCell::new(Vec::new()),
+            shell: Default::default(),
             switch_reading: Cell::new(false),
             switch_serial: Cell::new(0),
             switch_to: Cell::new(None),
@@ -1250,6 +1257,7 @@ impl ChatSession {
 
     pub fn shutdown(&self, keep_read: bool) {
         let closed_before = self.inner.closing.replace(true);
+        let ended_line = self.inner.close_shell_lines();
         let runs = self.inner.state.borrow().alive
             || self.inner.proc.borrow().is_some()
             || self.inner.starting.borrow().is_some();
@@ -1257,7 +1265,7 @@ impl ChatSession {
             self.inner.stop_current();
         }
         let told = !closed_before && self.inner.tell_unsent_at_close();
-        if !runs && !told {
+        if !runs && !told && !ended_line {
             return;
         }
         if keep_read {
@@ -1580,6 +1588,7 @@ impl Inner {
                     self.set_model(m);
                 }
                 self.state.borrow_mut().running_turn = true;
+                self.shell_turn_started();
                 if self.handoff_in_flight.get() && self.handoff_turn.get() == HandoffTurn::Waiting {
                     self.handoff_turn.set(HandoffTurn::Open { answered: false });
                 }
@@ -1601,6 +1610,7 @@ impl Inner {
                 *self.active_schedule.borrow_mut() = None;
                 self.last_enriched_step.set(None);
                 *self.native_turn.borrow_mut() = None;
+                self.shell_turn_ended(*state);
                 if let Some(hooks) = &self.hooks {
                     hooks.turn(
                         ProcessGeneration(self.process_generation.get()),
@@ -1825,6 +1835,7 @@ impl Inner {
             .store
             .read(|s| s.transcript_messages(&self.thread))
             .and_then(|r| r)?;
+        let messages = without_items(messages, &self.unsent_shell_items());
         Ok(build_handoff(&messages, &self.handoff_source(from)))
     }
 
@@ -1846,9 +1857,10 @@ impl Inner {
         };
         let thread = self.thread.clone();
         let source = self.handoff_source(from);
+        let unsent = self.unsent_shell_items();
         let read = writer.call("read the thread to hand it on", move |s| {
             s.transcript_messages(&thread)
-                .map(|messages| build_handoff(&messages, &source))
+                .map(|messages| build_handoff(&without_items(messages, &unsent), &source))
         });
         let serial = self.switch_serial.get().wrapping_add(1);
         self.switch_serial.set(serial);
@@ -2393,14 +2405,18 @@ impl Inner {
 
     /// Writes what a start held to its process, and keeps the messages the adapter still holds.
     fn flush_start_writes(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
-        if self.generation.get() == generation {
-            if self.adapter.borrow().queued_prompts() > 0 {
-                self.unwritten.borrow_mut().extend(prompts);
-            }
-            if let Some(proc) = self.proc.borrow().as_ref().filter(|p| p.is_alive()) {
-                for line in &writes {
-                    proc.write_line(line);
-                }
+        if self.generation.get() != generation {
+            self.give_back_prompts_shell(prompts);
+            return;
+        }
+        if self.adapter.borrow().queued_prompts() > 0 {
+            self.unwritten.borrow_mut().extend(prompts);
+        } else {
+            self.prompts_delivered(prompts);
+        }
+        if let Some(proc) = self.proc.borrow().as_ref().filter(|p| p.is_alive()) {
+            for line in &writes {
+                proc.write_line(line);
             }
         }
     }
@@ -2859,7 +2875,8 @@ impl Inner {
             let refused = self.unwritten.take();
             self.keep_unsent_prompts(refused);
         } else if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
-            self.unwritten.borrow_mut().clear();
+            let written = self.unwritten.take();
+            self.prompts_delivered(written);
         }
     }
 
@@ -3699,7 +3716,9 @@ impl Inner {
         let program = self.open.borrow().program.clone();
         crate::claude_probe::note_thinking_refused(&program);
         let waiting = self.starting.borrow_mut().take().map(|held| held.prompts);
+        let shell = self.shell.in_flight.take();
         self.finish_process(code, true, None);
+        *self.shell.in_flight.borrow_mut() = shell;
         let id = format!("thinking-unavailable-{}", self.generation.get());
         for env in [
             Envelope::new(Event::ItemStarted {
@@ -3726,11 +3745,15 @@ impl Inner {
             if !self.dispatch_in_flight(&sent.text, sent.handoff.clone(), &sent.images) {
                 all_sent = false;
                 self.held_retries.borrow_mut().push_back(sent);
+                let shell = self.shell.in_flight.take();
+                self.mark_shell_sent(shell);
             }
         }
-        if all_sent {
-            for queued in waiting.into_iter().flatten() {
+        for queued in waiting.into_iter().flatten() {
+            if all_sent {
                 self.note_unspawned_prompt(queued);
+            } else {
+                self.mark_shell_sent(queued.shell);
             }
         }
         true
@@ -3790,6 +3813,7 @@ impl Inner {
         for env in envelopes {
             self.emit(env);
         }
+        self.shell_process_ended();
         self.codex_shown.borrow_mut().clear();
         self.open_approvals.borrow_mut().clear();
         self.cards_shown.borrow_mut().clear();
@@ -4118,9 +4142,12 @@ impl Inner {
                         None => false,
                     };
                     if !interrupted && self.starting.borrow().is_some() {
-                        if let Some(pending) = self.starting.borrow_mut().as_mut() {
-                            pending.prompts.clear();
-                        }
+                        let dropped = self
+                            .starting
+                            .borrow_mut()
+                            .as_mut()
+                            .map(|pending| std::mem::take(&mut pending.prompts));
+                        self.give_back_prompts_shell(dropped.unwrap_or_default());
                         self.stop_current();
                     }
                 }
@@ -4286,6 +4313,8 @@ impl Inner {
             images: input.images.clone(),
             stored: false,
             for_switch: self.switch_reading.get(),
+            typed: input.typed,
+            shell: Vec::new(),
         });
     }
 
@@ -4344,29 +4373,31 @@ impl Inner {
             })
             .item(item.clone()),
         );
-        let queued = QueuedPrompt {
+        let mut queued = QueuedPrompt {
             item_id: item,
             text: text.to_owned(),
             images: input.images.clone(),
             stored,
             for_switch: false,
+            typed: input.typed,
+            shell: Vec::new(),
         };
         if self.root_prompt_allowed() {
+            queued.shell = self.take_shell(input.typed, text);
+            let sent = message_with_results(&queued.shell, text);
             let accepted = self.command(Command::Steer {
                 attachments: input.wire(),
-                text: text.to_owned(),
+                text: sent.clone(),
             });
             if accepted {
-                self.remember_pre_init_prompt(text, None, &input.images);
+                self.remember_pre_init_prompt(&sent, None, &input.images);
                 self.note_unspawned_prompt(queued);
                 return;
             }
         }
+        queued.for_switch = self.switch_reading.get();
         self.deliver(&user_message_started(&queued.item_id, true, &input.images));
-        self.queued_prompts.borrow_mut().push_back(QueuedPrompt {
-            for_switch: self.switch_reading.get(),
-            ..queued
-        });
+        self.queued_prompts.borrow_mut().push_back(queued);
     }
 
     fn send_prompt(self: &Rc<Self>, text: &str) {
@@ -4443,9 +4474,11 @@ impl Inner {
             .item(item.clone()),
         );
 
+        let shell = self.take_shell(input.typed, text);
+        let sent = message_with_results(&shell, text);
         let sent = match &handoff {
-            Some(h) => provider_message_with_handoff(&h.summary, &h.fence, text),
-            None => text.to_owned(),
+            Some(h) => provider_message_with_handoff(&h.summary, &h.fence, &sent),
+            None => sent,
         };
         let queued = QueuedPrompt {
             item_id: item,
@@ -4453,6 +4486,8 @@ impl Inner {
             images: input.images.clone(),
             stored,
             for_switch: false,
+            typed: input.typed,
+            shell,
         };
         let accepted = self.dispatch_in_flight(&sent, handoff, &input.images);
         if accepted {
@@ -4462,12 +4497,20 @@ impl Inner {
         }
     }
 
-    /// Keeps an accepted message that no process was sent yet.
+    /// Keeps an accepted message that no process was sent yet, and notes the results of a sent one.
     fn note_unspawned_prompt(&self, queued: QueuedPrompt) {
         if let Some(pending) = self.starting.borrow_mut().as_mut() {
             pending.prompts.push(queued);
-        } else if self.adapter.borrow().queued_prompts() > 0 {
+            return;
+        }
+        if self.adapter.borrow().queued_prompts() > 0 {
             self.unwritten.borrow_mut().push(queued);
+            return;
+        }
+        if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
+            self.prompts_delivered(vec![queued]);
+        } else {
+            self.give_back_shell(queued.shell);
         }
     }
 
@@ -4580,8 +4623,8 @@ impl Inner {
         }
         let accepted = self.command(Command::Prompt {
             attachments: PromptInput {
-                text: String::new(),
                 images: images.to_vec(),
+                ..PromptInput::default()
             }
             .wire(),
             text: sent.to_owned(),
@@ -4705,13 +4748,17 @@ impl Inner {
             } else {
                 self.pending_handoff.borrow().clone()
             };
-            let sent = match &handoff {
-                Some(h) => provider_message_with_handoff(&h.summary, &h.fence, &queued.text),
-                None => queued.text.clone(),
-            };
-            let queued = QueuedPrompt {
+            let mut queued = QueuedPrompt {
                 stored: true,
                 ..queued
+            };
+            queued
+                .shell
+                .extend(self.take_shell(queued.typed, &queued.text));
+            let sent = message_with_results(&queued.shell, &queued.text);
+            let sent = match &handoff {
+                Some(h) => provider_message_with_handoff(&h.summary, &h.fence, &sent),
+                None => sent,
             };
             let accepted = self.dispatch_in_flight(&sent, handoff, &queued.images);
             if !accepted {
@@ -4779,11 +4826,13 @@ impl Inner {
         if self.switch_marked() == 0 {
             self.switch_held.set(false);
         }
+        self.give_back_shell(queued.shell);
         Some((
             queued.item_id,
             PromptInput {
                 text: queued.text,
                 images: queued.images,
+                typed: false,
             },
         ))
     }
@@ -5512,7 +5561,9 @@ impl Inner {
             return;
         }
         let carried = self.carried_unsent.take();
-        if !continued {
+        if continued {
+            self.give_back_prompts_shell(carried);
+        } else {
             self.keep_unsent_prompts(carried);
         }
     }
@@ -5532,7 +5583,8 @@ impl Inner {
 
     /// The replacement started: the task it carried, held messages included, is its own now.
     fn confirm_carried(&self) {
-        self.carried_unsent.borrow_mut().clear();
+        let carried = self.carried_unsent.take();
+        self.give_back_prompts_shell(carried);
     }
 
     /// Moves the thread to a new agent process carrying its history as a handoff.
@@ -7124,6 +7176,14 @@ impl ChatBackend for ChatSession {
         self.inner.steer_input(input);
     }
 
+    fn run_shell_line(&self, command: &str) -> Result<(), String> {
+        self.inner.run_shell_line(command)
+    }
+
+    fn stop_shell_line(&self, item: &str) {
+        self.inner.stop_shell_line(item);
+    }
+
     fn pop_queued_input(&self) -> Option<(String, PromptInput)> {
         self.inner.pop_queued_input()
     }
@@ -7289,6 +7349,7 @@ pub(crate) mod tests {
     mod remote_tests;
     mod replay_tests;
     mod scheduled_tests;
+    mod shell_line_tests;
     mod simulator;
     mod switch_tests;
     mod teardown_tests;
@@ -10228,6 +10289,7 @@ pub(crate) mod tests {
             session.queue_input(&PromptInput {
                 text: "with an image".into(),
                 images: vec![staged('a')],
+                typed: false,
             });
             session.queue_prompt("plain after");
             for _ in 0..2 {
@@ -10624,6 +10686,7 @@ pub(crate) mod tests {
             session.send_input(&PromptInput {
                 text: "what is this?".into(),
                 images: vec![staged('a')],
+                typed: false,
             });
             let sent: Vec<_> = log
                 .borrow()
@@ -10653,6 +10716,7 @@ pub(crate) mod tests {
             session.queue_input(&PromptInput {
                 text: "and this".into(),
                 images: vec![staged('b'), staged('c')],
+                typed: false,
             });
             let (_, back) = session.pop_queued_input().expect("queued");
             assert_eq!(back.text, "and this");

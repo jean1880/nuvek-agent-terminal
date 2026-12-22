@@ -782,6 +782,10 @@ impl Composer {
             host.notify("A command can't carry images");
             return;
         }
+        if !images.is_empty() && agent_core::shell_line::parse(trimmed).is_some() {
+            host.notify("A line that starts with ! can't carry images");
+            return;
+        }
         let owned = trimmed.to_owned();
         if !owned.is_empty() {
             self.history.borrow_mut().record(&owned);
@@ -789,6 +793,7 @@ impl Composer {
         let input = crate::chat::PromptInput {
             text: owned,
             images,
+            typed: true,
         };
         if input.images.is_empty() {
             self.clear();
@@ -1490,6 +1495,7 @@ pub(super) mod tests {
         composer.submit();
         assert_eq!(*host.submitted.borrow(), ["draft", "/nope now"]);
         assert_eq!(composer.text(), " /nope now ", "a refused one stays");
+        assert!(host.all_typed.get(), "a sent message is marked as typed");
         composer.dispose();
     }
 
@@ -1506,6 +1512,7 @@ pub(super) mod tests {
     struct Host {
         running: Cell<bool>,
         refuse: Cell<bool>,
+        all_typed: Cell<bool>,
         interrupts: Cell<usize>,
         submitted: RefCell<Vec<String>>,
         saved: RefCell<Option<(String, String)>>,
@@ -1519,6 +1526,7 @@ pub(super) mod tests {
         }
         fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
             self.submit(&input.text);
+            self.all_typed.set(input.typed);
             !self.refuse.get()
         }
         fn interrupt(&self) {

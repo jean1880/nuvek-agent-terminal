@@ -59,6 +59,7 @@ use agent_core::context_meter::{ContextState, ContextWarning, MeterAction, WarnL
 use agent_core::event::Event;
 use agent_core::event::{BackgroundTask, BackgroundTaskKind, Envelope, PlanStep, StepStatus};
 use agent_core::saved_prompts;
+use agent_core::shell_line::{self, ShellLine};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 
@@ -1801,8 +1802,34 @@ impl Inner {
         self.composer.grab_focus();
     }
 
+    /// Runs a shell line from the composer, or says why not and returns false.
+    fn submit_shell_line(&self, line: ShellLine<'_>, images: bool) -> bool {
+        let ShellLine::Run(command) = line else {
+            self.notify("Type a command after ! to run it in this thread's folder");
+            return false;
+        };
+        if images {
+            self.notify("A line that starts with ! can't carry images");
+            return false;
+        }
+        match self.backend.run_shell_line(command) {
+            Ok(()) => {
+                self.transcript.scroll_to_end();
+                true
+            }
+            Err(why) => {
+                if let Some(me) = self.view().and_then(|v| v.inner()) {
+                    let changes = me.model.borrow_mut().push_notice(why, Tone::Warning);
+                    me.handle(changes);
+                }
+                false
+            }
+        }
+    }
+
     fn row_event(self: &Rc<Self>, e: RowEvent) {
         match e {
+            RowEvent::StopShellLine { id } => self.backend.stop_shell_line(&id),
             RowEvent::Toggle { id, expanded } => {
                 self.model.borrow_mut().set_expanded(&id, expanded);
                 self.transcript.updated(&self.model.borrow(), &id);
@@ -2167,7 +2194,9 @@ fn help_text(caps: &agent_core::caps::Capabilities, agent: &str) -> String {
     }
     s.push_str(
         "\nKeys\n  Enter sends · Shift+Enter adds a line · Esc stops the running turn\n  \
-         / commands · @ files · $ skills · ↑↓ and Tab in the list",
+         / commands · @ files · $ skills · ↑↓ and Tab in the list\n\nShell\n  \
+         ! and a space, then a command: runs it with bash in this thread's folder at once, with \
+         no approval. Your agent sees the command and its output with your next message.",
     );
     s
 }
@@ -2186,6 +2215,9 @@ impl ComposerHost for Inner {
     }
 
     fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
+        if let Some(line) = shell_line::parse(&input.text).filter(|_| input.typed) {
+            return self.submit_shell_line(line, !input.images.is_empty());
+        }
         let status = self.backend.status();
         if !input.images.is_empty() {
             if let Some(why) = image_refusal(&status) {
@@ -2237,11 +2269,11 @@ impl ComposerHost for Inner {
             self.refresh_subagents(&[]);
         }
         if status.running_turn && status.capabilities.live_input {
-            self.backend.steer_prompt(text);
+            self.backend.steer_input(&input);
         } else if status.running_turn {
-            self.backend.queue_prompt(text);
+            self.backend.queue_input(&input);
         } else {
-            self.backend.send_prompt(text);
+            self.backend.send_input(&input);
         }
         if let Some(me) = self.view().and_then(|v| v.inner()) {
             me.refresh_status();
@@ -2610,6 +2642,7 @@ pub(crate) mod tests {
             },
             Body::new_reasoning(),
             Body::Tool(model::Tool {
+                user_run: false,
                 kind: agent_core::event::ItemKind::Command,
                 native: "command_execution".into(),
                 driver: None,
@@ -3743,6 +3776,9 @@ pub(crate) mod tests {
         pub(super) source: RefCell<Option<String>>,
         pub(super) lifecycle: Cell<crate::chat::Lifecycle>,
         pub(super) ended: Cell<usize>,
+        pub(super) shell: RefCell<Vec<String>>,
+        pub(super) refuse_shell: Cell<bool>,
+        pub(super) stopped: RefCell<Vec<String>>,
     }
 
     impl StubBackend {
@@ -3767,6 +3803,9 @@ pub(crate) mod tests {
                 source: RefCell::new(None),
                 lifecycle: Cell::default(),
                 ended: Cell::new(0),
+                shell: RefCell::default(),
+                refuse_shell: Cell::new(false),
+                stopped: RefCell::default(),
             })
         }
 
@@ -3817,6 +3856,16 @@ pub(crate) mod tests {
         }
         fn lifecycle(&self) -> crate::chat::Lifecycle {
             self.lifecycle.get()
+        }
+        fn run_shell_line(&self, command: &str) -> Result<(), String> {
+            if self.refuse_shell.get() {
+                return Err("refused here".to_owned());
+            }
+            self.shell.borrow_mut().push(command.to_owned());
+            Ok(())
+        }
+        fn stop_shell_line(&self, item: &str) {
+            self.stopped.borrow_mut().push(item.to_owned());
         }
         fn respond_approval(&self, request: &str, decision: Decision) {
             self.approvals
@@ -4245,6 +4294,98 @@ pub(crate) mod tests {
                 "{driver:?}"
             );
         }
+    }
+
+    /// Checks which messages run as a shell line, and what a refused one leaves.
+    fn only_a_typed_shell_line_runs() {
+        use crate::chat::PromptInput;
+        for running in [false, true] {
+            let backend = StubBackend::new(Driver::Codex);
+            backend.status.borrow_mut().running_turn = running;
+            let view = ChatView::new(backend.clone());
+            let inner = view.inner().expect("inner");
+            assert!(inner.submit_input(PromptInput::typed("! git status")));
+            assert_eq!(*backend.shell.borrow(), ["git status"]);
+            assert!(backend.routes.borrow().is_empty(), "no turn");
+
+            assert!(!inner.submit_input(PromptInput::typed("!")));
+            let with_image = PromptInput {
+                images: vec![crate::chat::PromptImage {
+                    meta: agent_core::attachment::AttachmentRef {
+                        id: "a".repeat(64),
+                        kind: agent_core::attachment::AttachmentKind::Image,
+                        mime: "image/png".into(),
+                        width: 1,
+                        height: 1,
+                        bytes: 1,
+                        name: None,
+                        origin: agent_core::attachment::Origin::User,
+                    },
+                    path: "/a.png".into(),
+                    data_base64: "".into(),
+                }],
+                ..PromptInput::typed("! ls")
+            };
+            assert!(!inner.submit_input(with_image));
+            backend.refuse_shell.set(true);
+            assert!(!inner.submit_input(PromptInput::typed("! ls")));
+            assert_eq!(notices(&view), ["refused here"]);
+            assert_eq!(backend.shell.borrow().len(), 1);
+            assert!(backend.routes.borrow().is_empty());
+            backend.refuse_shell.set(false);
+
+            assert!(inner.submit_input(PromptInput::typed("!important")));
+            ComposerHost::submit(&*inner, "! touch x");
+            assert!(inner.submit_input(PromptInput::text("! touch x")));
+            let sent = backend.sent.borrow().clone();
+            assert_eq!(sent, ["!important", "! touch x", "! touch x"]);
+            assert_eq!(backend.shell.borrow().len(), 1, "only the typed one ran");
+        }
+    }
+
+    /// Checks the Stop button of a command the user ran, and its card after it.
+    fn a_shell_line_card_stops_and_shows_its_end() {
+        use agent_core::event::{ItemKind, ItemStatus, TurnState};
+        let backend = StubBackend::new(Driver::Claude);
+        let view = ChatView::new(backend.clone());
+        let start = |id: &str| {
+            let input = agent_core::shell_line::item_input("make");
+            Envelope::item_started(id, ItemKind::Command, "Shell", Some(input), None)
+        };
+        view.apply(&Envelope::new(Event::ShellLine { sent: false }).item("mine"));
+        view.apply(&start("mine"));
+        view.apply(&start("agents"));
+        let press = |id: &str| {
+            let inner = view.inner().expect("inner");
+            inner
+                .transcript
+                .with_row(id, |row| match row {
+                    cards::Row::Tool(card) => card.click_stop(),
+                    _ => panic!("not a tool card"),
+                })
+                .expect("a row")
+        };
+        let painted = || {
+            let context = glib::MainContext::default();
+            let inner = view.inner().expect("inner");
+            assert!(pump_until(&context, || !inner.flush_queued.get()));
+        };
+        assert!(!press("agents"), "an agent's command has no Stop");
+        assert!(press("mine"));
+        assert_eq!(*backend.stopped.borrow(), ["mine"]);
+        view.apply(&Envelope::turn_completed(TurnState::Completed, None));
+        painted();
+        assert!(press("mine"), "a turn's end does not end it");
+        view.apply(&Envelope::item_completed(
+            "mine",
+            ItemStatus::Completed,
+            Some("built"),
+            None,
+        ));
+        painted();
+        assert!(!press("mine"), "it is over");
+        let inner = view.inner().expect("inner");
+        assert!(inner.model.borrow().get("mine").expect("item").expanded);
     }
 
     /// Checks that the low-context offer warns once and acts only on a click.
@@ -5823,6 +5964,8 @@ pub(crate) mod tests {
         thinking_strip_follows_the_turn();
         context_offer_warns_once_and_acts_only_on_click();
         slash_messages_go_to_the_right_place();
+        only_a_typed_shell_line_runs();
+        a_shell_line_card_stops_and_shows_its_end();
         follow::tests::a_followed_scroller_tracks_its_end_until_the_user_scrolls_up();
         composer::tests::stop_preserves_a_draft_and_completions_stay_in_the_field();
         panels::tests::changing_effort_does_not_switch_until_row_activation();

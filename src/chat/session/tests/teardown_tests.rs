@@ -157,6 +157,8 @@ fn plant_unspawned(
             images: Vec::new(),
             stored,
             for_switch: false,
+            typed: false,
+            shell: Vec::new(),
         }],
     });
 }

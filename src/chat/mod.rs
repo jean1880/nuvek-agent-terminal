@@ -23,6 +23,7 @@ pub struct PromptImage {
 pub struct PromptInput {
     pub text: String,
     pub images: Vec<PromptImage>,
+    pub typed: bool,
 }
 
 impl PromptInput {
@@ -31,6 +32,15 @@ impl PromptInput {
         Self {
             text: text.into(),
             images: Vec::new(),
+            typed: false,
+        }
+    }
+
+    /// Creates an input of text the user just sent from the composer.
+    pub fn typed(text: impl Into<String>) -> Self {
+        Self {
+            typed: true,
+            ..Self::text(text)
         }
     }
 
@@ -135,6 +145,12 @@ pub trait ChatBackend {
             self.steer_prompt(&input.text);
         }
     }
+    /// Runs a command the user typed in the thread's folder, or says why not.
+    fn run_shell_line(&self, _command: &str) -> Result<(), String> {
+        Err("Commands cannot be run in this thread.".to_owned())
+    }
+    /// Stops a running shell line and all it started.
+    fn stop_shell_line(&self, _item: &str) {}
     fn interrupt(&self);
     /// Ends the agent process that did not answer a Stop.
     fn end_unanswered(&self) {}

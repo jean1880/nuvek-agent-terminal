@@ -88,6 +88,7 @@ fn a_message_that_cannot_be_sent_waits_and_can_be_taken_back() {
             let input = PromptInput {
                 text: "one".into(),
                 images: vec![staged('a')],
+                typed: false,
             };
             replay.session.send_input(&input);
             if stopped {

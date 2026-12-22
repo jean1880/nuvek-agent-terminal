@@ -111,7 +111,12 @@ fn rebind_thread(
     target: Driver,
     model: Option<&str>,
 ) -> agent_kit::store::Result<crate::chat::session::Handoff> {
-    let messages = store.transcript_messages(thread)?;
+    let events = store.events(thread, None, usize::MAX)?;
+    let unsent = agent_core::shell_line::unsent_results(events.iter().map(|(_, env)| env))
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    let messages = crate::chat::session::without_items(store.transcript_messages(thread)?, &unsent);
     let handoff = build_handoff(&messages, &format!("{} thread {thread}", from.info().label));
     store.atomically(|s| {
         let pt = s.add_provider_thread(thread, target.info().key, model.unwrap_or("default"))?;
@@ -779,10 +784,15 @@ impl ChatTab {
         self.approval || self.child_asks.any()
     }
 
+    /// Returns whether a command the user ran here is still running.
+    fn shell_line_running(&self) -> bool {
+        self.slot.get().is_some_and(|s| s.shell_line_running())
+    }
+
     /// Returns what closing this thread's page would lose.
     pub(super) fn closing_loses(&self) -> Option<CloseReasons> {
         close_reasons(
-            self.busy(),
+            self.busy() || self.shell_line_running(),
             unsent_message(
                 self.view.as_ref().is_some_and(ChatView::has_draft)
                     || self.pending_prompt.is_some(),
@@ -842,6 +852,7 @@ pub(super) struct ChatTab {
     pending_handoff: bool,
     pub(super) profile_id: Option<String>,
     stored_handoff: Option<crate::chat::session::Handoff>,
+    stored_shell: Vec<agent_core::shell_line::ShellResult>,
     chosen_mode: Option<Mode>,
     pending_effort: Option<String>,
     pub(super) pending_switch: Option<(Driver, Option<String>, Option<String>)>,
@@ -888,7 +899,9 @@ impl ChatTab {
 
     /// Returns whether a merge into this thread's checkout must wait.
     pub(super) fn holds_merge(&self) -> bool {
-        self.holds_work() || self.slot.get().is_some_and(|s| s.lifecycle().starting)
+        self.holds_work()
+            || self.shell_line_running()
+            || self.slot.get().is_some_and(|s| s.lifecycle().starting)
     }
 
     /// Returns where this thread's agent process is, for its sidebar row.
@@ -915,6 +928,8 @@ impl ChatTab {
             && self.pending_switch.is_none()
             && !self.rebinding
             && !self.view.as_ref().is_some_and(ChatView::has_draft)
+            && self.stored_shell.is_empty()
+            && !self.slot.get().is_some_and(|s| s.holds_shell_lines())
     }
 }
 
@@ -1158,6 +1173,23 @@ impl ChatBackend for SessionSlot {
     }
     fn steer_input(&self, input: &crate::chat::PromptInput) {
         self.queue_input(input);
+    }
+    fn run_shell_line(&self, command: &str) -> Result<(), String> {
+        if self.remote {
+            return Err(crate::chat::session::SHELL_LINE_REMOTE.to_owned());
+        }
+        match self.get() {
+            Some(s) => s.run_shell_line(command),
+            None => Err(format!(
+                "{} is not running for this thread yet, so the command was not run.",
+                self.driver.get().info().label
+            )),
+        }
+    }
+    fn stop_shell_line(&self, item: &str) {
+        if let Some(s) = self.get() {
+            s.stop_shell_line(item);
+        }
     }
     fn interrupt(&self) {
         self.switch_serial
@@ -6106,6 +6138,7 @@ impl AgentTerminalWindow {
                 pending_handoff: false,
                 profile_id: None,
                 stored_handoff: None,
+                stored_shell: Vec::new(),
                 chosen_mode: None,
                 pending_effort: None,
                 pending_switch: None,
@@ -6476,6 +6509,8 @@ impl AgentTerminalWindow {
             }
             chat.stored_handoff =
                 crate::chat::session::undelivered_handoff(history.iter().map(|(_, env)| env));
+            chat.stored_shell =
+                agent_core::shell_line::unsent_results(history.iter().map(|(_, env)| env));
             chat.chosen_mode =
                 crate::chat::session::chosen_mode(history.iter().map(|(_, env)| env));
         });
@@ -6843,6 +6878,10 @@ impl AgentTerminalWindow {
         if let Some(stored) = stored {
             session.restore_handoff(stored);
         }
+        let shell = self
+            .with_page_chat_mut(page, |chat| std::mem::take(&mut chat.stored_shell))
+            .unwrap_or_default();
+        session.restore_shell_results(shell);
         if let Some((driver, model, effort)) = switch {
             delegation::switch(&slot, driver, model, effort, None);
         }
@@ -11777,6 +11816,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_switch_of_an_unstarted_thread_leaves_an_untold_shell_line_to_the_next_message() {
+        use agent_core::event::{ItemKind, ItemStatus};
+        let store = Store::open_in_memory().unwrap();
+        let thread = store.create_thread("/workspace", Some("history")).unwrap();
+        store
+            .append_user_message(&thread, None, "the task")
+            .unwrap();
+        for (id, sent) in [("told", true), ("untold", false)] {
+            let input = Some(agent_core::shell_line::item_input(id));
+            let mut events = vec![
+                Envelope::new(Event::ShellLine { sent: false }).item(id),
+                Envelope::item_started(id, ItemKind::Command, "Shell", input, None),
+                Envelope::item_completed(id, ItemStatus::Completed, Some("printed"), None),
+            ];
+            if sent {
+                events.push(Envelope::new(Event::ShellLine { sent }).item(id));
+            }
+            for env in &events {
+                store.append_event(&thread, None, env).unwrap();
+            }
+        }
+        let handoff = rebind_thread(&store, &thread, Driver::Claude, Driver::Codex, None).unwrap();
+        assert!(handoff.summary.contains("Run told"), "{}", handoff.summary);
+        assert!(!handoff.summary.contains("untold"), "{}", handoff.summary);
+        let events = store.events(&thread, None, 100).unwrap();
+        let owed = agent_core::shell_line::unsent_results(events.iter().map(|(_, e)| e));
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].id, "untold");
+    }
+
+    #[test]
     fn the_switch_warning_names_the_agent_and_promises_other_threads_are_untouched() {
         let (heading, body) = switch_warning("Fix the build", Driver::Agy);
         assert_eq!(heading, "Stop the Running Work and Switch to Antigravity?");
@@ -13543,10 +13613,16 @@ pub(super) mod tests {
         assert_eq!(codex.status().driver, Driver::Codex);
         assert!(codex.status().capabilities.live_approvals);
         assert!(codex.status().capabilities.image_input);
+        let refused = codex.run_shell_line("true").unwrap_err();
+        assert!(refused.contains("not running for this thread"), "{refused}");
         let remote = SessionSlot {
             remote: true,
             ..codex
         };
+        assert_eq!(
+            remote.run_shell_line("true").unwrap_err(),
+            crate::chat::session::SHELL_LINE_REMOTE
+        );
         let status = remote.status();
         assert!(status.remote);
         assert!(!status.capabilities.image_input);

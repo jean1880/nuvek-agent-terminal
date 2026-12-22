@@ -118,6 +118,7 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
         | Event::ContentDelta { .. }
         | Event::ContentSnapshot { .. }
         | Event::ItemCompleted { .. }
+        | Event::ShellLine { .. }
         | Event::Attachments { .. }
         | Event::ToolImage { .. }
         | Event::Reasoning { .. }

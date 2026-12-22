@@ -693,6 +693,51 @@ impl AgentEnv {
         std::env::var(name).ok()
     }
 
+    /// The environment for a command the user runs, without the app's and the model server's secrets.
+    pub fn for_user_shell(&self, model: Option<&str>, key_env: Option<&str>) -> Self {
+        use agent_core::provider::{bind_thread_model, CLAUDE_KEY_VAR};
+        let mut forced: std::collections::BTreeSet<String> =
+            agent_core::delegation::env::STRIP_ON_SPAWN
+                .into_iter()
+                .chain([CLAUDE_KEY_VAR])
+                .chain(key_env)
+                .map(str::to_owned)
+                .collect();
+        let named = |name: &str| name == CLAUDE_KEY_VAR || Some(name) == key_env;
+        let keys: Vec<String> = self
+            .env
+            .iter()
+            .filter(|(name, _)| named(name))
+            .map(|(_, value)| value.clone())
+            .chain(key_env.and_then(|name| std::env::var(name).ok()))
+            .filter(|key| !key.trim().is_empty())
+            .collect();
+        let inherited = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        forced.extend(
+            inherited
+                .filter(|(_, value)| keys.contains(value))
+                .map(|(name, _)| name),
+        );
+        let mut env = self.env.clone();
+        bind_thread_model(&mut env, model);
+        let path = crate::utils::known_shell_path().map(|p| ("PATH".to_owned(), p.to_owned()));
+        let env: Vec<(String, String)> = path
+            .into_iter()
+            .chain(exported(&env).map(|(k, v)| (k.clone(), v.clone())))
+            .filter(|(name, value)| !forced.contains(name) && !keys.contains(value))
+            .collect();
+        let unset = self
+            .unset
+            .iter()
+            .filter(|name| !env.iter().any(|(set, _)| set == *name))
+            .cloned()
+            .chain(forced)
+            .collect();
+        Self { env, unset }
+    }
+
     fn apply(&self, launcher: &gio::SubprocessLauncher) {
         launcher.set_environ(&lines(&child_environ(&self.env, &self.unset)));
     }
@@ -1470,6 +1515,50 @@ mod tests {
         );
         assert!(ok, "{out}");
         assert_eq!(out.trim(), "same");
+    }
+
+    #[test]
+    fn a_users_shell_gets_the_profile_but_no_server_key_by_name_or_value() {
+        use agent_core::provider::{CLAUDE_KEY_VAR, THREAD_MODEL};
+        std::env::set_var("AT_SHELL_SERVER_KEY", "k-123");
+        std::env::set_var("AT_SHELL_SAME_KEY", "k-123");
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let env = AgentEnv {
+            env: vec![
+                pair("AT_SHELL_PROFILE", "yes"),
+                pair("AT_SHELL_MODEL", THREAD_MODEL),
+                pair(CLAUDE_KEY_VAR, "k-456"),
+                pair("AT_SHELL_COPY", "k-456"),
+                pair("AT_SHELL_RESET", "again"),
+                pair("AGENT_TERMINAL_APPROVAL_SOCKET", "/run/s"),
+            ],
+            unset: vec!["AT_SHELL_CLEARED".into(), "AT_SHELL_RESET".into()],
+        }
+        .for_user_shell(Some("m1"), Some("AT_SHELL_SERVER_KEY"));
+        let set = |name: &str| {
+            let found = env.env.iter().find(|(k, _)| k == name);
+            found.map(|(_, v)| v.as_str())
+        };
+        assert_eq!(set("AT_SHELL_PROFILE"), Some("yes"));
+        assert_eq!(set("AT_SHELL_MODEL"), Some("m1"));
+        assert_eq!(set("AT_SHELL_RESET"), Some("again"));
+        assert!(!env.unset.contains(&"AT_SHELL_RESET".to_owned()));
+        for name in [
+            CLAUDE_KEY_VAR,
+            "AT_SHELL_COPY",
+            "AGENT_TERMINAL_APPROVAL_SOCKET",
+        ] {
+            assert_eq!(set(name), None, "{name}");
+        }
+        let stripped = agent_core::delegation::env::STRIP_ON_SPAWN.into_iter();
+        for name in stripped.chain([
+            "AT_SHELL_SERVER_KEY",
+            "AT_SHELL_SAME_KEY",
+            "AT_SHELL_CLEARED",
+            CLAUDE_KEY_VAR,
+        ]) {
+            assert!(env.unset.contains(&name.to_owned()), "{name}");
+        }
     }
 
     /// Checks that an unbound thread-model placeholder is never exported.

@@ -237,6 +237,8 @@ fn a_stop_that_drops_a_switch_continuation_never_sends_what_it_carried() {
                 images: Vec::new(),
                 stored: true,
                 for_switch: false,
+                typed: false,
+                shell: Vec::new(),
             });
         s.session.inner.rebinding.set(true);
         s.session.inner.arm_switch_continuation(7, Driver::Claude);
@@ -354,6 +356,8 @@ fn messages_given_back_behind_a_held_one_are_said_to_be_held() {
             images: Vec::new(),
             stored: true,
             for_switch,
+            typed: false,
+            shell: Vec::new(),
         };
         s.session
             .inner

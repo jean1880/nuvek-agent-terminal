@@ -45,6 +45,9 @@ pub enum RowEvent {
     },
     DismissQuickReplies,
     StopQuickReplies,
+    StopShellLine {
+        id: String,
+    },
     ShowChanges,
     LoadDiff {
         id: String,
@@ -1560,6 +1563,7 @@ pub struct ToolCard {
     headed: Box<RefCell<Option<Headed>>>,
     diff: FileDiffUi,
     read: ReadOpenUi,
+    stop: StopUi,
 }
 
 /// The parts of a call its card's header is read from.
@@ -1657,6 +1661,36 @@ fn refresh_read_open(
     button.update_property(&[gtk4::accessible::Property::Label(&format!(
         "Open {place} in the editor"
     ))]);
+}
+
+/// The Stop button of a command the user ran.
+struct StopUi {
+    bar: gtk4::Box,
+    #[cfg_attr(not(test), allow(dead_code))]
+    button: gtk4::Button,
+}
+
+impl StopUi {
+    fn new(id: &str, sink: &RowSink) -> Self {
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        bar.add_css_class("diff-bar");
+        bar.set_visible(false);
+        let button = gtk4::Button::new();
+        button.add_css_class("flat");
+        button.add_css_class("diff-open");
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        row.append(&gtk4::Image::from_icon_name(
+            "at-media-playback-stop-symbolic",
+        ));
+        row.append(&label("Stop", &[]));
+        button.set_child(Some(&row));
+        button.set_tooltip_text(Some("Stop this command and all it started"));
+        button.update_property(&[gtk4::accessible::Property::Label("Stop this command")]);
+        bar.append(&button);
+        let (sink, id) = (sink.clone(), id.to_owned());
+        button.connect_clicked(move |_| sink(RowEvent::StopShellLine { id: id.clone() }));
+        Self { bar, button }
+    }
 }
 
 /// The diff part of a file-change card.
@@ -1874,6 +1908,8 @@ impl ToolCard {
         root.append(&diff.revealer);
         let read = ReadOpenUi::new(sink);
         root.append(&read.bar);
+        let stop = StopUi::new(id, sink);
+        root.append(&stop.bar);
         header.update_relation(&[gtk4::accessible::Relation::Controls(&[diff
             .revealer
             .upcast_ref()])]);
@@ -1987,6 +2023,7 @@ impl ToolCard {
             last_status: Cell::new(None),
             diff,
             read,
+            stop,
         }
     }
 
@@ -2249,6 +2286,16 @@ impl ToolCard {
         self.read.button.emit_clicked();
     }
 
+    /// Clicks Stop if the card offers it.
+    #[cfg(test)]
+    pub(super) fn click_stop(&self) -> bool {
+        let shown = self.stop.bar.is_visible();
+        if shown {
+            self.stop.button.emit_clicked();
+        }
+        shown
+    }
+
     /// Returns whether the card shows its spinner.
     #[cfg(test)]
     pub(super) fn spinning(&self) -> bool {
@@ -2378,6 +2425,8 @@ impl ToolCard {
             });
             has_input
         });
+        let stoppable = tool.user_run && tool.status == ToolStatus::Running;
+        self.stop.bar.set_visible(stoppable);
         let has_output = !tool.output.trim().is_empty();
         let has_error = tool.error.as_ref().is_some_and(|e| !e.trim().is_empty());
         if item.expanded {
@@ -4132,6 +4181,7 @@ pub(crate) mod tests {
 
     fn tool(title: &str, status: super::super::model::ToolStatus) -> Body {
         Body::Tool(super::super::model::Tool {
+            user_run: false,
             kind: agent_core::event::ItemKind::Command,
             native: "command_execution".into(),
             driver: None,
@@ -4644,6 +4694,7 @@ pub(crate) mod tests {
         let mut item = Item {
             id: "run".into(),
             body: Body::Tool(super::super::model::Tool {
+                user_run: false,
                 images: Vec::new(),
                 kind: ItemKind::Command,
                 native: "Bash".into(),
@@ -4742,6 +4793,7 @@ pub(crate) mod tests {
         let item = Item {
             id: "long".into(),
             body: Body::Tool(super::super::model::Tool {
+                user_run: false,
                 images: Vec::new(),
                 kind: ItemKind::Command,
                 native: "Bash".into(),
@@ -4806,6 +4858,7 @@ pub(crate) mod tests {
         let item = Item {
             id: "edit".into(),
             body: Body::Tool(super::super::model::Tool {
+                user_run: false,
                 images: Vec::new(),
                 kind: ItemKind::FileChange,
                 native: "file_change".into(),

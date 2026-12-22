@@ -973,3 +973,22 @@ fn a_change_marks_only_the_rows_it_touches() {
     );
     assert_eq!(touched(&a, since), [0], "the step's phase");
 }
+
+#[test]
+fn a_command_the_user_ran_is_no_step_of_the_agent() {
+    let mut a = Activity::new();
+    prompt(&mut a, "u1", "go");
+    let before = kinds(&a);
+    let bash = |id: &str| started(id, ItemKind::Command, "Shell", json!({"command": "false"}));
+    a.apply_root(
+        &Envelope::new(Event::ShellLine { sent: false }).item("mine"),
+        Some(2),
+    );
+    a.apply_root(&bash("mine"), Some(2));
+    a.apply_root(&done("mine", ItemStatus::Failed), Some(3));
+    assert!(a.steps.is_empty());
+    assert_eq!(a.tracks[MAIN].failures, 0);
+    assert_eq!(kinds(&a), before);
+    a.apply_root(&bash("agents"), Some(4));
+    assert_eq!(a.steps.len(), 1);
+}

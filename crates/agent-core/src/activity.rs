@@ -790,6 +790,11 @@ impl Activity {
                     self.item_completed(stream, id, *status, output.as_deref(), at);
                 }
             }
+            Event::ShellLine { sent: false } => {
+                if let Some(id) = env.item.clone() {
+                    self.remember(stream, id, ItemRef::Other);
+                }
+            }
             Event::TurnStarted { .. } => self.turn_started(stream, at),
             Event::TurnCompleted { state, .. } => self.turn_completed(stream, *state, at),
             Event::SessionExited { code, expected } if stream != MAIN => {

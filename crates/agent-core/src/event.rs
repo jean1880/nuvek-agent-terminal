@@ -209,6 +209,9 @@ pub enum Event {
         #[serde(default)]
         error: Option<String>,
     },
+    ShellLine {
+        sent: bool,
+    },
     Attachments {
         refs: Vec<crate::attachment::AttachmentRef>,
     },
@@ -1051,7 +1054,8 @@ mod tests {
             model: "claude-sonnet-5-5".into(),
         })
         .item("toolu_agent");
-        for env in [message, linked, model] {
+        let shell = Envelope::new(Event::ShellLine { sent: true }).item("shell-1");
+        for env in [message, linked, model, shell] {
             let json = serde_json::to_string(&env).expect("ser");
             let back: Envelope = serde_json::from_str(&json).expect("de");
             assert_eq!(back, env);

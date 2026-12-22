@@ -1538,6 +1538,16 @@ Architectural mandates, standards, and workflows for this codebase.
   `thread/compact/start` and says the text was not used.
   `slash_messages_go_to_the_right_place` and
   `a_compact_typed_during_a_turn_runs_when_it_ends_and_is_never_steered` prove it.
+- **Only the composer runs a shell line** (`! <command>`, `agent_core::shell_line`): the view
+  parses it, and only when `PromptInput::typed` is set, which only `Composer::submit` does. The
+  session's send path never parses it. `agent_kit::shell_run` runs `bash -c` in its own process
+  group and ends the group on stop, thread close and quit; `AgentEnv::for_user_shell` gives it the
+  agent's environment without `STRIP_ON_SPAWN` and the model server's key, by name and by value.
+  It is stored as a Command item after an `Event::ShellLine` mark, redacted before it is cut. The
+  result rides on the next typed message (`chat/session/shell_line.rs`) and stays owed until a
+  turn starts with it (`ShellLine { sent: true }`), so every path that drops, holds or returns a
+  prompt must give back its `QueuedPrompt::shell`. `shell_line_tests`, `shell_run::tests` and
+  `only_a_typed_shell_line_runs` prove it.
 - **The low-context offer only offers, once per crossing, and keeps nothing**: when a live
   reading first passes `context_warning` (Settings → General → Threads: 60, 75 or 90% used,
   or never; any other stored value loads as 75), the view shows a note above the composer

@@ -531,6 +531,7 @@ impl Inner {
             | RowEvent::QuickReply { .. }
             | RowEvent::DismissQuickReplies
             | RowEvent::StopQuickReplies
+            | RowEvent::StopShellLine { .. }
             | RowEvent::ShowChanges
             | RowEvent::ReviewComment(_) => {}
         }

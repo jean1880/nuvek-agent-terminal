@@ -291,6 +291,8 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::attachment::PromptAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
     DelegatedSteer {
         text: String,
@@ -346,6 +348,7 @@ impl Command {
         Command::Steer {
             text: text.into(),
             attachments: Vec::new(),
+            tag: None,
         }
     }
 
@@ -458,6 +461,10 @@ pub trait Adapter {
     /// Returns how many accepted prompts wait for backend startup, unwritten.
     fn queued_prompts(&self) -> usize {
         0
+    }
+    /// Returns whether a tagged steer is answered with a `ControlResult` once its fate is known.
+    fn confirms_steer(&self) -> bool {
+        false
     }
     /// Discards prompts waiting for backend startup.
     fn discard_queued_prompts(&mut self) {}

@@ -1541,11 +1541,16 @@ Architectural mandates, standards, and workflows for this codebase.
 - **Only the composer runs a shell line** (`! <command>`, `agent_core::shell_line`): the view
   parses it, and only when `PromptInput::typed` is set, which only `Composer::submit` does. The
   session's send path never parses it. `agent_kit::shell_run` runs `bash -c` in its own process
-  group and ends the group on stop, thread close and quit; `AgentEnv::for_user_shell` gives it the
+  group and ends the group on stop, thread close and quit: the closing window waits for it as it
+  does for agents (`ShellWatch`), and `kill_all` at shutdown only kills, never waits.
+  `AgentEnv::for_user_shell` gives it the
   agent's environment without `STRIP_ON_SPAWN` and the model server's key, by name and by value.
-  It is stored as a Command item after an `Event::ShellLine` mark, redacted before it is cut. The
+  It is stored as a Command item after an `Event::ShellLine` mark, redacted before it is cut;
+  `OutputTail`, which bounds the raw output, never keeps the rest of a line or a PEM block whose
+  start it dropped. The
   result rides on the next typed message (`chat/session/shell_line.rs`) and stays owed until a
-  turn starts with it (`ShellLine { sent: true }`), so every path that drops, holds or returns a
+  turn starts with it (`ShellLine { sent: true }`), or for a steer until the agent answers its tag
+  (`Adapter::confirms_steer`, Codex) or the turn completes, so every path that drops, holds or returns a
   prompt must give back its `QueuedPrompt::shell`. `shell_line_tests`, `shell_run::tests` and
   `only_a_typed_shell_line_runs` prove it.
 - **The low-context offer only offers, once per crossing, and keeps nothing**: when a live

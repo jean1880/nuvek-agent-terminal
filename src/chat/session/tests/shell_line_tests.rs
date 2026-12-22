@@ -269,6 +269,89 @@ fn a_steer_carries_a_result_and_a_refused_one_keeps_it_for_the_queue() {
     }
 }
 
+/// Starts a turn and steers it with the result of a line that prints `kept`.
+fn steer_a_result(ctx: &glib::MainContext, confirm_steer: bool) -> (Bench, Option<String>) {
+    let log: Log = Rc::default();
+    let adapter = Box::new(FakeAdapter {
+        open_turn: true,
+        write_commands: true,
+        confirm_steer,
+        ..*FakeAdapter::unboxed(Driver::Claude, &log)
+    });
+    let b = Bench::on(adapter, log, LaunchEnv::default());
+    b.session.send_input(&typed("first"));
+    b.session
+        .inner
+        .emit(Envelope::new(Event::TurnStarted { model: None }));
+    b.run(ctx, "echo kept");
+    b.session.steer_input(&typed("look"));
+    let tag = b.log.borrow().iter().find_map(|c| match c {
+        Command::Steer { text, tag, .. } => {
+            assert!(text.contains("\nkept\n"), "{text}");
+            Some(tag.clone())
+        }
+        _ => None,
+    });
+    let tag = tag.expect("steered");
+    (b, tag)
+}
+
+#[test]
+fn a_steered_result_is_owed_until_the_agent_answers_for_it() {
+    #[derive(Debug, PartialEq)]
+    enum Fate {
+        Taken,
+        Refused,
+        Died,
+    }
+    for fate in [Fate::Taken, Fate::Refused, Fate::Died] {
+        in_loop(|ctx| {
+            let (b, tag) = steer_a_result(ctx, true);
+            let tag = tag.expect("the agent is asked to answer");
+            turn_completed(&b.session, TurnState::Completed);
+            assert_eq!(unsent_results(&b.events()).len(), 1, "no answer yet");
+            assert_eq!(b.session.inner.unsent_shell_items().len(), 1);
+            let inner = &b.session.inner;
+            let answer = |error: Option<String>| {
+                inner.emit(Envelope::new(Event::ControlResult { ok: None, error }).request(&*tag));
+            };
+            match fate {
+                Fate::Taken => answer(None),
+                Fate::Refused => answer(Some("no turn".to_owned())),
+                Fate::Died => inner.on_exit(inner.generation.get(), Some(1)),
+            }
+            let owed = usize::from(fate != Fate::Taken);
+            assert_eq!(
+                unsent_results(&b.events()).len(),
+                owed,
+                "{fate:?}, reopened"
+            );
+            assert_eq!(b.session.inner.unsent_shell_items().len(), owed);
+            b.session.send_input(&typed("next"));
+            assert_eq!(b.told("kept"), owed, "{fate:?}");
+            b.turn(TurnState::Completed);
+            b.session.send_input(&typed("and then"));
+            assert_eq!(b.told("kept"), owed, "{fate:?}, only once more");
+            assert!(unsent_results(&b.events()).is_empty());
+            b.session.shutdown(false);
+        });
+    }
+}
+
+#[test]
+fn a_steered_result_an_interrupted_turn_may_have_missed_is_told_again() {
+    in_loop(|ctx| {
+        let (b, tag) = steer_a_result(ctx, false);
+        assert_eq!(tag, None, "this agent never answers");
+        assert_eq!(unsent_results(&b.events()).len(), 1);
+        turn_completed(&b.session, TurnState::Interrupted);
+        assert_eq!(unsent_results(&b.events()).len(), 1);
+        b.session.send_input(&typed("next"));
+        assert_eq!(b.told("kept"), 1);
+        b.session.shutdown(false);
+    });
+}
+
 #[test]
 fn text_the_app_sends_never_runs_and_never_carries_a_result() {
     in_loop(|ctx| {
@@ -437,6 +520,29 @@ fn closing_the_thread_ends_a_line_and_late_output_changes_nothing() {
 }
 
 #[test]
+fn a_closed_threads_line_is_followed_until_it_is_dead() {
+    use crate::agent_proc::StopPhase;
+    in_loop(|ctx| {
+        let b = Bench::new();
+        let up = gate(b.dir.path());
+        b.start("trap '' TERM; echo $$ > gate; while :; do sleep 600; done");
+        let leader = up();
+        let watch = b.session.shell_watches().pop().expect("a watch");
+        let phases: Rc<RefCell<Vec<StopPhase>>> = Rc::default();
+        let (seen, followed) = (phases.clone(), watch.clone());
+        watch.connect_changed(move || seen.borrow_mut().push(followed.phase()));
+        b.session.shutdown(false);
+        assert!(b.session.shell_watches().is_empty());
+        assert_eq!(watch.phase(), StopPhase::Stopping);
+        assert!(!gone(&leader));
+        watch.kill_now();
+        assert!(pump_until(ctx, WAIT, || watch.phase() == StopPhase::Exited));
+        assert!(gone(&leader));
+        assert_eq!(*phases.borrow(), [StopPhase::Killing, StopPhase::Exited]);
+    });
+}
+
+#[test]
 fn a_reopened_thread_still_owes_its_results_until_a_turn_takes_them() {
     in_loop(|ctx| {
         let b = Bench::new();
@@ -509,7 +615,10 @@ fn a_secret_is_masked_before_it_is_stored_shown_or_sent() {
         let stored = serde_json::to_string(&b.events()).expect("json");
         let shown = serde_json::to_string(&*b.seen.borrow()).expect("json");
         for place in [&stored, &shown, &b.sent()[0]] {
-            assert!(place.contains("key ") && !place.contains(&secret), "{place}");
+            assert!(
+                place.contains("key ") && !place.contains(&secret),
+                "{place}"
+            );
         }
         b.session.shutdown(false);
     });

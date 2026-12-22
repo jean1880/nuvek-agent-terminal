@@ -9,18 +9,51 @@ use tracing::{debug, error, info, warn};
 
 use super::AgentTerminalWindow;
 use crate::agent_proc::{ExitWatch, StopPhase};
+use crate::chat::session::ShellWatch;
 
 pub(super) const SHOW_AFTER: Duration = Duration::from_millis(150);
 pub(super) const QUIT_NOW_AFTER: Duration = Duration::from_millis(1500);
 pub(super) const CLOSE_CAP: Duration = Duration::from_secs(5);
 pub(super) const SAVE_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const SHELL: &str = "Shell";
 const TITLE_CHARS: usize = 40;
 
-/// One agent the window waits for.
+/// Follows what the window waits for: an agent, or a command the user ran.
+#[derive(Clone)]
+pub(super) enum StopWatch {
+    Agent(ExitWatch),
+    Shell(ShellWatch),
+}
+
+impl StopWatch {
+    pub(super) fn phase(&self) -> StopPhase {
+        match self {
+            Self::Agent(watch) => watch.phase(),
+            Self::Shell(watch) => watch.phase(),
+        }
+    }
+
+    /// Calls `f` after every later change of phase.
+    fn connect_changed(&self, f: impl Fn() + 'static) {
+        match self {
+            Self::Agent(watch) => watch.connect_phase(move |_| f()),
+            Self::Shell(watch) => watch.connect_changed(f),
+        }
+    }
+
+    fn kill_now(&self) {
+        match self {
+            Self::Agent(watch) => watch.kill_now(),
+            Self::Shell(watch) => watch.kill_now(),
+        }
+    }
+}
+
+/// One agent or shell line the window waits for.
 pub(super) struct StopTarget {
     pub(super) agent: String,
     pub(super) title: String,
-    pub(super) watch: ExitWatch,
+    pub(super) watch: StopWatch,
 }
 
 /// Builds the step line for agents in the given phases.
@@ -33,16 +66,21 @@ pub(super) fn step_line(targets: &[(&str, &str, StopPhase)]) -> String {
         .iter()
         .filter(|(_, _, phase)| *phase == StopPhase::Killing)
         .collect();
+    let several = if waiting.iter().any(|(agent, _, _)| *agent == SHELL) {
+        "processes"
+    } else {
+        "agents"
+    };
     match (waiting.as_slice(), killing.as_slice()) {
         ([], _) => "Closing…".to_owned(),
         (_, [(agent, _, _)]) => format!("{agent} is not responding, stopping it now…"),
         (_, [_, ..]) => format!(
-            "{} agents are not responding, stopping them now…",
+            "{} {several} are not responding, stopping them now…",
             killing.len()
         ),
         ([(agent, title, _)], []) if title.trim().is_empty() => format!("Stopping {agent}…"),
         ([(agent, title, _)], []) => format!("Stopping {agent} in {}…", short_title(title)),
-        (_, []) => format!("Stopping {} agents…", waiting.len()),
+        (_, []) => format!("Stopping {} {several}…", waiting.len()),
     }
 }
 
@@ -126,7 +164,7 @@ impl Closing {
             .label("Quit Now")
             .halign(gtk4::Align::Center)
             .css_classes(["flat", "closing-quit"])
-            .tooltip_text("Stop the remaining agents at once and close")
+            .tooltip_text("Stop what is still running at once and close")
             .build();
         let quit_now = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::Crossfade)
@@ -349,7 +387,7 @@ impl AgentTerminalWindow {
         closing.key_block.replace(Some(keys));
         for target in &closing.targets {
             let weak = Rc::downgrade(&closing);
-            target.watch.connect_phase(move |_| {
+            target.watch.connect_changed(move || {
                 if let Some(closing) = weak.upgrade() {
                     closing.update();
                 }
@@ -401,7 +439,7 @@ impl AgentTerminalWindow {
                     .map(|watch| StopTarget {
                         agent,
                         title,
-                        watch,
+                        watch: StopWatch::Agent(watch),
                     })
                     .map_err(|e| warn!(error = %e, "closing demo: no stand-in agent"))
                     .ok()
@@ -468,6 +506,10 @@ mod tests {
             step_line(&[("Claude", "a", Killing), ("Codex", "b", Killing)]),
             "2 agents are not responding, stopping them now…"
         );
+        assert_eq!(
+            step_line(&[("Claude", "a", Stopping), (SHELL, "a", Stopping)]),
+            "Stopping 2 processes…"
+        );
         assert_eq!(step_line(&[("Claude", "a", Exited)]), "Closing…");
         assert_eq!(step_line(&[]), "Closing…");
     }
@@ -494,7 +536,7 @@ mod tests {
         window.imp().test_stops.borrow_mut().push(StopTarget {
             agent: agent.into(),
             title: title.into(),
-            watch: watch.clone(),
+            watch: StopWatch::Agent(watch.clone()),
         });
         watch
     }
@@ -631,6 +673,49 @@ mod tests {
         let quit = Instant::now();
         crate::agent_proc::terminate_all();
         assert!(quit.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Checks that the window waits, without blocking, for a command that ignores SIGTERM.
+    #[test]
+    #[ignore = "native GTK window; run alone in an isolated display"]
+    fn native_closing_waits_for_a_shell_line_until_it_is_dead() {
+        use crate::chat::ChatBackend;
+        crate::testutil::gtk_init().expect("GTK must be available for the native gate");
+        crate::testutil::adw_init().expect("libadwaita init");
+        crate::icons::register();
+        crate::load_css();
+        let app = crate::window::imp::test_support::test_app("org.test.ClosingShell", false);
+        let _hold = app.hold();
+        let ctx = glib::MainContext::default();
+        let dir = tempfile::tempdir().expect("tmp");
+        let gate = dir.path().join("gate");
+        let made = std::process::Command::new("mkfifo").arg(&gate).status();
+        assert!(made.expect("mkfifo").success());
+
+        let window = new_window(&app, &ctx);
+        let session = window.imp().open_idle_thread(&dir.path().to_string_lossy());
+        session
+            .run_shell_line("trap '' TERM; echo $$ > gate; while :; do sleep 600; done")
+            .expect("started");
+        let leader = std::fs::read_to_string(&gate).expect("gate");
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{}/stat", leader.trim()))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        assert!(crate::testutil::pump_until(&ctx, 10, || session
+            .exit_watches()
+            .is_empty()));
+        assert_eq!(session.shell_watches().len(), 1);
+        window.imp().close_confirmed.set(true);
+        window.close();
+        assert!(running(), "closing did not wait on the main thread");
+        assert!(is_open(&app, &window), "the window waits for the command");
+        let step = step_text(&window);
+        assert!(step.starts_with("Stopping Shell"), "{step}");
+        assert!(crate::testutil::pump_until(&ctx, 30, || !is_open(
+            &app, &window
+        )));
+        assert!(!running(), "the command outlived the window");
     }
 
     #[test]

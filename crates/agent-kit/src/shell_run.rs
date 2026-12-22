@@ -3,11 +3,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use agent_core::terminal_excerpt::Earlier;
-use tracing::warn;
+use agent_core::terminal_excerpt::{Earlier, OutputTail};
 
 pub const KEPT_BYTES: usize = 1024 * 1024;
 
@@ -15,10 +14,8 @@ const POLL_MS: i32 = 50;
 const CLOSED_PIPE_POLL: Duration = Duration::from_millis(20);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const TERM_GRACE: Duration = Duration::from_secs(2);
-const QUIT_GRACE: Duration = Duration::from_millis(500);
 
 static LIVE: Mutex<Vec<Arc<Control>>> = Mutex::new(Vec::new());
-static ENDED: Condvar = Condvar::new();
 
 /// A command for bash, and where and with what environment to run it.
 #[derive(Clone, Default)]
@@ -50,6 +47,7 @@ pub struct ShellOutcome {
 struct State {
     group: Option<libc::pid_t>,
     stop: bool,
+    kill: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +72,26 @@ impl Control {
         self.signal(libc::SIGTERM);
     }
 
+    /// Kills the group now, or as soon as it has started.
+    fn kill(&self) {
+        let mut state = locked(&self.0);
+        state.stop = true;
+        state.kill = true;
+        drop(state);
+        self.signal(libc::SIGKILL);
+    }
+
+    /// Takes the started group, killing it when that was asked for already.
+    fn started(&self, group: libc::pid_t) {
+        let mut state = locked(&self.0);
+        state.group = Some(group);
+        let kill = state.kill;
+        drop(state);
+        if kill {
+            self.signal(libc::SIGKILL);
+        }
+    }
+
     fn stopping(&self) -> bool {
         locked(&self.0).stop
     }
@@ -95,6 +113,22 @@ impl ShellRun {
     /// Stops the whole process group: SIGTERM, then SIGKILL after a grace.
     pub fn stop(&self) {
         self.0.stop();
+    }
+
+    /// Returns a handle that can kill the run and outlives this value.
+    pub fn killer(&self) -> ShellKiller {
+        ShellKiller(self.0.clone())
+    }
+}
+
+/// Kills a run whose [`ShellRun`] may be gone.
+#[derive(Clone)]
+pub struct ShellKiller(Arc<Control>);
+
+impl ShellKiller {
+    /// Kills the whole process group now.
+    pub fn kill(&self) {
+        self.0.kill();
     }
 }
 
@@ -133,58 +167,13 @@ struct Registered(Arc<Control>);
 impl Drop for Registered {
     fn drop(&mut self) {
         locked(&LIVE).retain(|c| !Arc::ptr_eq(c, &self.0));
-        ENDED.notify_all();
     }
 }
 
-/// Ends every run, for the app's shutdown.
-pub fn stop_all() {
-    let mut live = locked(&LIVE);
-    if live.is_empty() {
-        return;
-    }
-    live.iter().for_each(|c| c.stop());
-    let deadline = Instant::now() + QUIT_GRACE;
-    while !live.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        live = ENDED
-            .wait_timeout(live, left)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
-    }
-    for control in live.iter() {
-        warn!("a shell line ignored SIGTERM on quit; killing it");
-        control.signal(libc::SIGKILL);
-    }
-}
-
-/// The newest output, and how much came before it.
-#[derive(Default)]
-struct Tail {
-    bytes: Vec<u8>,
-    earlier: Earlier,
-}
-
-impl Tail {
-    /// Adds a chunk, dropping whole old lines once twice the cap is held.
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes.extend_from_slice(chunk);
-        if self.bytes.len() < KEPT_BYTES * 2 {
-            return;
-        }
-        let cut = self.bytes.len() - KEPT_BYTES;
-        let cut = match self.bytes[cut..].iter().position(|b| *b == b'\n') {
-            Some(newline) => cut + newline + 1,
-            None => cut,
-        };
-        for byte in self.bytes.drain(..cut) {
-            self.earlier.lines += usize::from(byte == b'\n');
-            self.earlier.chars += usize::from(byte & 0xC0 != 0x80);
-        }
-    }
+/// Kills every run at once without waiting, for the app's shutdown.
+pub fn kill_all() {
+    let live = locked(&LIVE).clone();
+    live.iter().for_each(|control| control.kill());
 }
 
 /// Starts bash as the leader of a new session tied to this app.
@@ -219,7 +208,7 @@ fn spawn(spec: &ShellSpec) -> Result<(Child, std::io::PipeReader), String> {
             }
             #[cfg(target_os = "linux")]
             {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
                 if u32::try_from(libc::getppid()) != Ok(app) {
                     libc::_exit(1);
                 }
@@ -259,7 +248,7 @@ enum Seen {
 }
 
 /// Waits up to `wait_ms` for output and reads one chunk of it.
-fn read_some(pipe: &mut std::io::PipeReader, tail: &mut Tail, wait_ms: i32) -> Seen {
+fn read_some(pipe: &mut std::io::PipeReader, tail: &mut OutputTail, wait_ms: i32) -> Seen {
     let mut chunk = [0u8; 16 * 1024];
     let mut poll = libc::pollfd {
         fd: pipe.as_raw_fd(),
@@ -286,14 +275,19 @@ fn read_some(pipe: &mut std::io::PipeReader, tail: &mut Tail, wait_ms: i32) -> S
 }
 
 fn run_to_end(spec: &ShellSpec, control: &Control) -> ShellOutcome {
-    let mut tail = Tail::default();
-    let end = match spawn(spec) {
-        Ok((mut child, mut pipe)) => follow(&mut child, &mut pipe, &mut tail, control),
-        Err(why) => ShellEnd::NotStarted(why),
+    let mut tail = OutputTail::new(KEPT_BYTES);
+    let end = if control.stopping() {
+        ShellEnd::Stopped
+    } else {
+        match spawn(spec) {
+            Ok((mut child, mut pipe)) => follow(&mut child, &mut pipe, &mut tail, control),
+            Err(why) => ShellEnd::NotStarted(why),
+        }
     };
+    let (output, earlier) = tail.finish();
     ShellOutcome {
-        output: String::from_utf8_lossy(&tail.bytes).into_owned(),
-        earlier: tail.earlier,
+        output,
+        earlier,
         end,
     }
 }
@@ -302,13 +296,13 @@ fn run_to_end(spec: &ShellSpec, control: &Control) -> ShellOutcome {
 fn follow(
     child: &mut Child,
     pipe: &mut std::io::PipeReader,
-    tail: &mut Tail,
+    tail: &mut OutputTail,
     control: &Control,
 ) -> ShellEnd {
     let Ok(pid) = libc::pid_t::try_from(child.id()) else {
         return ShellEnd::NotStarted("bash has no process id".to_owned());
     };
-    locked(&control.0).group = Some(pid);
+    control.started(pid);
     let mut open = true;
     let mut asked: Option<Instant> = None;
     let mut killed = false;
@@ -444,19 +438,20 @@ mod tests {
     }
 
     #[test]
-    fn long_output_keeps_the_newest_lines_and_counts_the_rest() {
-        let mut tail = Tail::default();
-        let line = format!("{}é\n", "x".repeat(97));
-        let lines = KEPT_BYTES * 3 / line.len();
-        for _ in 0..lines {
-            tail.push(line.as_bytes());
-        }
-        tail.push(b"last");
-        assert!(tail.bytes.len() < KEPT_BYTES * 2 && tail.bytes.len() >= KEPT_BYTES - line.len());
-        assert!(tail.bytes.starts_with(b"xx") && tail.bytes.ends_with(b"\nlast"));
-        let kept = tail.bytes.iter().filter(|b| **b == b'\n').count();
-        assert_eq!(tail.earlier.lines + kept, lines);
-        assert_eq!(tail.earlier.chars, tail.earlier.lines * 99);
+    fn a_key_longer_than_the_kept_output_never_shows_its_last_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = finish(spec(
+            dir.path(),
+            "printf -- '-----%s TEST KEY-----\\n' BEGIN; yes QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo | head -c 3000000",
+        ));
+        assert_eq!(out.end, ShellEnd::Exited(0));
+        assert!(out.output.len() < KEPT_BYTES * 2 && out.earlier.lines > 1);
+        let shown = agent_core::shell_line::shown_output(&out.output, out.earlier).unwrap();
+        assert!(
+            !shown.contains("QUJDREVG"),
+            "the key's last lines are shown"
+        );
+        assert!(shown.contains("earlier"), "{shown}");
     }
 
     #[test]
@@ -511,20 +506,37 @@ mod tests {
     }
 
     #[test]
-    fn quitting_ends_every_run() {
+    fn quitting_kills_a_run_that_ignores_sigterm_and_never_starts_a_late_one() {
         let dir = tempfile::tempdir().unwrap();
         let gate = fifo(dir.path());
-        let (_run, rx) = begin(spec(dir.path(), "echo $$ > gate; exec sleep 600"));
-        let leader: i32 = std::fs::read_to_string(gate)
+        let (run, rx) = begin(spec(
+            dir.path(),
+            "trap '' TERM; sleep 600 & echo $! > gate; while :; do wait; done",
+        ));
+        let child: i32 = std::fs::read_to_string(gate)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        stop_all();
+        run.killer().kill();
         assert_eq!(
-            rx.recv_timeout(LONG).expect("stopped").end,
+            rx.recv_timeout(LONG).expect("killed").end,
             ShellEnd::Stopped
         );
-        assert!(gone(leader));
+        assert!(gone(child));
+
+        let control = Control::default();
+        control.kill();
+        let late = run_to_end(&spec(dir.path(), "touch ran"), &control);
+        assert_eq!(late.end, ShellEnd::Stopped);
+        assert!(!dir.path().join("ran").exists());
+
+        let mut sleeper = Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        control.started(libc::pid_t::try_from(sleeper.id()).unwrap());
+        assert_eq!(sleeper.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 }

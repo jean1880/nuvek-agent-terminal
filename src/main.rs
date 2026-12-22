@@ -203,7 +203,7 @@ fn main() -> glib::ExitCode {
         let _ = delegation::shutdown_all();
         delegation::settle_shutdown(std::time::Duration::from_secs(3));
         delegation::final_cleanup();
-        agent_kit::shell_run::stop_all();
+        agent_kit::shell_run::kill_all();
         agent_proc::terminate_all();
         agent_proc::remove_own_key_files();
         tracing::debug!(

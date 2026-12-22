@@ -522,7 +522,8 @@ asked for, since you typed it. `!important`, with no space, is an ordinary messa
   **Stop** button. Stopping it, closing the thread or quitting the app ends the command and
   everything it started. Whatever it leaves in the background ends with it too.
 - Your agent is told of it with your next ordinary message, once: the command and its output go
-  above your text, marked as data, not instructions. A message such as `/compact` does not take
+  above your text, marked as data, not instructions. If the agent stops or is interrupted before
+  it is known to have read them, they go along again with the message after. A message such as `/compact` does not take
   them along. Your own message is kept as you typed it.
 - Output is redacted, then cut to its last 200 lines and 12,000 characters, with a line saying how
   much was left out. Masking is best-effort, as it is for terminal output.

@@ -452,7 +452,7 @@ pub(super) fn stop_target(stop: ChildStop) -> super::super::closing::StopTarget 
     super::super::closing::StopTarget {
         agent: stop.agent,
         title: stop.title,
-        watch: stop.watch,
+        watch: super::super::closing::StopWatch::Agent(stop.watch),
     }
 }
 

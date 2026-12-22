@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -7,14 +7,16 @@ use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, TurnState};
 use agent_core::shell_line::{
     item_input, shown_command, shown_output, ShellResult, CLOSED, STOPPED,
 };
-use agent_kit::shell_run::{ShellEnd, ShellOutcome, ShellRun, ShellSpec};
+use agent_kit::shell_run::{ShellEnd, ShellKiller, ShellOutcome, ShellRun, ShellSpec};
 use agent_kit::store::TranscriptMessage;
 use gtk4::glib;
 use tracing::warn;
 
 use super::{ChatSession, Inner, QueuedPrompt};
+use crate::agent_proc::StopPhase;
 
 const TITLE: &str = "Shell";
+pub(super) const STEER_TAG: &str = "shell-";
 pub(crate) const REMOTE: &str =
     "This thread runs on another machine, and a line that starts with ! runs only \
      on this one. Nothing was run. Use the thread's terminal instead.";
@@ -24,6 +26,60 @@ struct Running {
     id: String,
     command: String,
     run: ShellRun,
+    watch: ShellWatch,
+}
+
+struct Watched {
+    killer: ShellKiller,
+    killed: Cell<bool>,
+    ended: Cell<bool>,
+    followers: RefCell<Vec<Rc<dyn Fn()>>>,
+}
+
+/// Follows a shell line that is being stopped until nothing of it runs.
+#[derive(Clone)]
+pub(crate) struct ShellWatch(Rc<Watched>);
+
+impl ShellWatch {
+    fn new(run: &ShellRun) -> Self {
+        Self(Rc::new(Watched {
+            killer: run.killer(),
+            killed: Cell::new(false),
+            ended: Cell::new(false),
+            followers: RefCell::default(),
+        }))
+    }
+
+    pub(crate) fn phase(&self) -> StopPhase {
+        match (self.0.ended.get(), self.0.killed.get()) {
+            (true, _) => StopPhase::Exited,
+            (false, true) => StopPhase::Killing,
+            (false, false) => StopPhase::Stopping,
+        }
+    }
+
+    /// Calls `f` on the main thread after every later change of phase.
+    pub(crate) fn connect_changed(&self, f: impl Fn() + 'static) {
+        self.0.followers.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Kills the line's process group now.
+    pub(crate) fn kill_now(&self) {
+        if !self.0.ended.get() && !self.0.killed.replace(true) {
+            self.0.killer.kill();
+            self.notify();
+        }
+    }
+
+    fn end(&self) {
+        self.0.ended.set(true);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        let followers = self.0.followers.borrow().clone();
+        followers.iter().for_each(|f| f());
+    }
 }
 
 /// The thread's shell lines, and where each finished one's result is.
@@ -32,7 +88,7 @@ pub(super) struct ShellLines {
     running: RefCell<Vec<Running>>,
     waiting: RefCell<Vec<ShellResult>>,
     pub(super) in_flight: RefCell<Vec<ShellResult>>,
-    turn_open: Cell<bool>,
+    steered: RefCell<HashMap<String, Vec<ShellResult>>>,
 }
 
 /// Leaves the items named in `ids` out of a history.
@@ -53,6 +109,12 @@ impl ChatSession {
     /// Returns whether a shell line runs, or its result still waits for a prompt.
     pub(crate) fn holds_shell_lines(&self) -> bool {
         !self.inner.unsent_shell_items().is_empty()
+    }
+
+    /// Returns a watch for each shell line that is still running.
+    pub(crate) fn shell_watches(&self) -> Vec<ShellWatch> {
+        let running = self.inner.shell.running.borrow();
+        running.iter().map(|r| r.watch.clone()).collect()
     }
 
     /// Returns whether a shell line is still running.
@@ -102,10 +164,12 @@ impl Inner {
             Some(item_input(&command)),
             None,
         ));
+        let watch = ShellWatch::new(&run);
         self.shell.running.borrow_mut().push(Running {
             id: id.clone(),
             command,
             run,
+            watch: watch.clone(),
         });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -113,6 +177,7 @@ impl Inner {
             if let Some(inner) = weak.upgrade() {
                 inner.finish_shell_line(&id, outcome);
             }
+            watch.end();
         });
         Ok(())
     }
@@ -205,20 +270,27 @@ impl Inner {
         self.give_back_shell(prompts.into_iter().flat_map(|q| q.shell).collect());
     }
 
-    /// Notes the results in messages that were written to a live agent.
+    /// Notes results written to a live agent, owed until its answer to their steer or its turn.
     pub(super) fn prompts_delivered(&self, prompts: Vec<QueuedPrompt>) {
         for prompt in prompts {
-            self.shell_delivered(prompt.shell);
+            match prompt.steer {
+                Some(tag) => drop(self.shell.steered.borrow_mut().insert(tag, prompt.shell)),
+                None => self.shell.in_flight.borrow_mut().extend(prompt.shell),
+            }
         }
     }
 
-    /// Notes results written to a live agent, sent for good once its turn is open.
-    pub(super) fn shell_delivered(&self, results: Vec<ShellResult>) {
-        if self.shell.turn_open.get() {
+    /// Settles the results a steer carried, or returns false when `tag` is no such steer.
+    pub(super) fn settle_steered_shell(&self, tag: &str, taken: bool) -> bool {
+        let Some(results) = self.shell.steered.borrow_mut().remove(tag) else {
+            return tag.starts_with(STEER_TAG);
+        };
+        if taken {
             self.mark_shell_sent(results);
         } else {
-            self.shell.in_flight.borrow_mut().extend(results);
+            self.give_back_shell(results);
         }
+        true
     }
 
     /// Records that a prompt carried these results.
@@ -229,14 +301,12 @@ impl Inner {
     }
 
     pub(super) fn shell_turn_started(&self) {
-        self.shell.turn_open.set(true);
         let results = self.shell.in_flight.take();
         self.mark_shell_sent(results);
     }
 
-    /// Settles what a turn that never reported its start still carried.
+    /// Settles what the turn was given after its start, or without reporting one.
     pub(super) fn shell_turn_ended(&self, state: TurnState) {
-        self.shell.turn_open.set(false);
         let results = self.shell.in_flight.take();
         if state == TurnState::Completed {
             self.mark_shell_sent(results);
@@ -246,8 +316,8 @@ impl Inner {
     }
 
     pub(super) fn shell_process_ended(&self) {
-        self.shell.turn_open.set(false);
-        let results = self.shell.in_flight.take();
+        let mut results = self.shell.in_flight.take();
+        results.extend(self.shell.steered.take().into_values().flatten());
         self.give_back_shell(results);
     }
 
@@ -257,6 +327,8 @@ impl Inner {
         ids.extend(self.shell.running.borrow().iter().map(|r| r.id.clone()));
         ids.extend(self.shell.waiting.borrow().iter().map(|r| r.id.clone()));
         ids.extend(self.shell.in_flight.borrow().iter().map(|r| r.id.clone()));
+        let steered = self.shell.steered.borrow();
+        ids.extend(steered.values().flatten().map(|r| r.id.clone()));
         let mut held = |prompts: &mut dyn Iterator<Item = &QueuedPrompt>| {
             ids.extend(prompts.flat_map(|q| &q.shell).map(|r| r.id.clone()));
         };

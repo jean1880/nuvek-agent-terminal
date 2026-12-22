@@ -1593,7 +1593,8 @@ mod tests {
         assert!(matches!(
             a.encode(Command::Steer {
                 attachments: Vec::new(),
-                text: "also".into()
+                text: "also".into(),
+                tag: None,
             }),
             Err(AdapterError::Unsupported(_))
         ));

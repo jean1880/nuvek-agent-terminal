@@ -74,6 +74,16 @@ pub fn probe_reads() -> [(&'static str, Value); 3] {
 struct UserInput {
     text: String,
     attachments: Vec<PromptAttachment>,
+    tag: Option<String>,
+}
+
+/// Builds the answer to a tagged steer.
+fn steer_result(tag: String, refused: Option<String>) -> Envelope {
+    Envelope::new(Event::ControlResult {
+        ok: refused.is_none().then(|| json!({"steered": true})),
+        error: refused,
+    })
+    .request(tag)
 }
 
 impl UserInput {
@@ -98,7 +108,7 @@ enum Pending {
     ChildConfig { method: String, params: Value },
     RootConfig { method: String, params: Value },
     ThreadStart,
-    TurnStart(SubmittedModel),
+    TurnStart(SubmittedModel, Option<String>),
     Compact,
     Interrupt(String),
     Steer(UserInput),
@@ -434,7 +444,11 @@ impl CodexAdapter {
         self.startup_failed = true;
         let submitted =
             !self.queued.is_empty() || self.effective_selection.is_some() || self.turn_open;
-        self.queued.clear();
+        out.extend(
+            self.queued
+                .drain(..)
+                .filter_map(|input| Some(steer_result(input.tag?, Some(message.clone())))),
+        );
         self.outbox.actions.clear();
         self.thread_id = None;
         self.turn_id = None;
@@ -714,10 +728,19 @@ impl CodexAdapter {
             self.effective_selection = Some(submitted.clone());
         }
         self.request(
-            Pending::TurnStart(submitted),
+            Pending::TurnStart(submitted, input.tag.clone()),
             "turn/start",
             Value::Object(params),
         )
+    }
+
+    /// Starts a turn with `input`, or queues it until the thread is ready.
+    fn start_turn(&mut self, input: UserInput) -> Vec<Action> {
+        let Some(thread) = self.thread_id.clone() else {
+            self.queued.push_back(input);
+            return Vec::new();
+        };
+        vec![Action::Write(vec![self.turn_start_line(&thread, &input)])]
     }
 
     fn start_item(
@@ -2065,7 +2088,7 @@ impl CodexAdapter {
                     | Pending::ChildConfig { .. }
                     | Pending::RootConfig { .. }
                     | Pending::ThreadStart
-                    | Pending::TurnStart(_)
+                    | Pending::TurnStart(..)
             )
         {
             return;
@@ -2272,8 +2295,9 @@ impl CodexAdapter {
                         .to_owned(),
                 }));
             }
-            (Pending::TurnStart(submitted), Some(result), _) => {
+            (Pending::TurnStart(submitted, tag), Some(result), _) => {
                 self.confirm_submitted_model(&submitted, out);
+                out.extend(tag.map(|tag| steer_result(tag, None)));
                 if self.turn_id.is_none() {
                     self.turn_id = result
                         .get("turn")
@@ -2295,8 +2319,9 @@ impl CodexAdapter {
                 })
                 .request(control),
             ),
-            (Pending::TurnStart(submitted), None, error) => {
+            (Pending::TurnStart(submitted, tag), None, error) => {
                 let message = error.unwrap_or_else(|| "turn/start failed".to_owned());
+                out.extend(tag.map(|tag| steer_result(tag, Some(message.clone()))));
                 if self.selection_is_unconfirmed(&submitted) {
                     if let Some(model) = &submitted.model {
                         let mut event = Envelope::new(Event::ModelChangeFailed {
@@ -2338,21 +2363,14 @@ impl CodexAdapter {
                     message: error.unwrap_or_else(|| "request failed".to_owned()),
                 }));
             }
-            (Pending::DelegatedSteer(tag), Some(_), _) => out.push(
-                Envelope::new(Event::ControlResult {
-                    ok: Some(json!({"steered": true})),
-                    error: None,
-                })
-                .request(tag),
-            ),
-            (Pending::DelegatedSteer(tag), None, error) => out.push(
-                Envelope::new(Event::ControlResult {
-                    ok: None,
-                    error: Some(error.unwrap_or_else(|| "turn/steer failed".to_owned())),
-                })
-                .request(tag),
-            ),
-            (Pending::Steer(_), Some(_), _) => {}
+            (Pending::DelegatedSteer(tag), Some(_), _) => out.push(steer_result(tag, None)),
+            (Pending::DelegatedSteer(tag), None, error) => out.push(steer_result(
+                tag,
+                Some(error.unwrap_or_else(|| "turn/steer failed".to_owned())),
+            )),
+            (Pending::Steer(input), Some(_), _) => {
+                out.extend(input.tag.map(|tag| steer_result(tag, None)));
+            }
             (Pending::Steer(input), None, error) => {
                 if let Some(thread) = self.thread_id.clone() {
                     let line = self.turn_start_line(&thread, &input);
@@ -2363,9 +2381,13 @@ impl CodexAdapter {
                             .to_owned(),
                     }));
                 } else {
-                    out.push(Envelope::new(Event::Error {
-                        message: error.unwrap_or_else(|| "turn/steer failed".to_owned()),
-                    }));
+                    let message = error.unwrap_or_else(|| "turn/steer failed".to_owned());
+                    out.extend(
+                        input
+                            .tag
+                            .map(|tag| steer_result(tag, Some(message.clone()))),
+                    );
+                    out.push(Envelope::new(Event::Error { message }));
                 }
             }
             (Pending::Interrupt(id), Some(result), _) => out.push(
@@ -2615,6 +2637,10 @@ impl Adapter for CodexAdapter {
         self.queued.len()
     }
 
+    fn confirms_steer(&self) -> bool {
+        true
+    }
+
     fn discard_queued_prompts(&mut self) {
         self.queued.clear();
     }
@@ -2654,24 +2680,34 @@ impl Adapter for CodexAdapter {
                     );
                     return Ok(vec![Action::Write(vec![line])]);
                 }
-                let input = UserInput { text, attachments };
-                match self.thread_id.clone() {
-                    Some(thread) => {
-                        let line = self.turn_start_line(&thread, &input);
-                        Ok(vec![Action::Write(vec![line])])
-                    }
-                    None => {
-                        self.queued.push_back(input);
-                        Ok(Vec::new())
-                    }
-                }
+                Ok(self.start_turn(UserInput {
+                    text,
+                    attachments,
+                    tag: None,
+                }))
             }
-            Command::Steer { text, attachments } => {
+            Command::Steer {
+                text,
+                attachments,
+                tag,
+            } => {
+                let input = UserInput {
+                    text,
+                    attachments,
+                    tag,
+                };
                 let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone())
                 else {
-                    return self.encode(Command::Prompt { text, attachments });
+                    if self.startup_failed
+                        || crate::commands::compact_arguments(&input.text).is_some()
+                    {
+                        let UserInput {
+                            text, attachments, ..
+                        } = input;
+                        return self.encode(Command::Prompt { text, attachments });
+                    }
+                    return Ok(self.start_turn(input));
                 };
-                let input = UserInput { text, attachments };
                 let line = self.request(
                     Pending::Steer(input.clone()),
                     "turn/steer",
@@ -3944,6 +3980,7 @@ mod tests {
             a.encode(Command::Steer {
                 attachments: Vec::new(),
                 text: "hello".into(),
+                tag: None,
             })
             .expect("no turn: a prompt"),
         );
@@ -3954,6 +3991,7 @@ mod tests {
             a.encode(Command::Steer {
                 attachments: Vec::new(),
                 text: "also check the tests".into(),
+                tag: None,
             })
             .expect("steer"),
         );
@@ -3971,6 +4009,7 @@ mod tests {
             a.encode(Command::Steer {
                 attachments: Vec::new(),
                 text: "one more thing".into(),
+                tag: None,
             })
             .expect("steer"),
         );
@@ -3988,6 +4027,72 @@ mod tests {
         assert_eq!(started.len(), 1, "{started:?}");
         assert_eq!(started[0]["method"], "turn/start");
         assert_eq!(started[0]["params"]["input"][0]["text"], "one more thing");
+    }
+
+    /// Checks that a tagged steer is answered once, when its last chance is settled.
+    #[test]
+    fn a_tagged_steer_is_answered_once_its_fate_is_known() {
+        let steer = |a: &mut CodexAdapter| {
+            one_write(
+                a.encode(Command::Steer {
+                    attachments: Vec::new(),
+                    text: "look".into(),
+                    tag: Some("mine".into()),
+                })
+                .expect("steer"),
+            )
+        };
+        let answers = |out: &[Envelope]| -> Vec<bool> {
+            out.iter()
+                .filter(|e| e.request.as_deref() == Some("mine"))
+                .map(|e| matches!(&e.event, Event::ControlResult { error: None, .. }))
+                .collect()
+        };
+        let ok = |id: &Value| json!({"id": id, "result": {"turn": {"id": "t2"}}}).to_string();
+        let refused =
+            |id: &Value| json!({"id": id, "error": {"code": -32600, "message": "no"}}).to_string();
+        let open = r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu"}}}"#;
+
+        let mut a = started(Mode::Ask);
+        let sent = steer(&mut a);
+        assert_eq!(sent["method"], "turn/start", "no turn is open");
+        assert_eq!(answers(&a.feed(&ok(&sent["id"]))), [true]);
+
+        let mut a = started(Mode::Ask);
+        a.feed(open);
+        let sent = steer(&mut a);
+        assert_eq!(sent["method"], "turn/steer");
+        assert_eq!(answers(&a.feed(&ok(&sent["id"]))), [true]);
+
+        for accepted in [true, false] {
+            let mut a = started(Mode::Ask);
+            a.feed(open);
+            let sent = steer(&mut a);
+            assert!(
+                answers(&a.feed(&refused(&sent["id"]))).is_empty(),
+                "not yet"
+            );
+            let start = writes(&a.drain_outbox().actions).remove(0);
+            assert_eq!(start["method"], "turn/start");
+            let reply = if accepted {
+                ok(&start["id"])
+            } else {
+                refused(&start["id"])
+            };
+            assert_eq!(answers(&a.feed(&reply)), [accepted]);
+        }
+
+        let mut a = CodexAdapter::new();
+        a.handshake();
+        a.encode(Command::Steer {
+            attachments: Vec::new(),
+            text: "look".into(),
+            tag: Some("mine".into()),
+        })
+        .expect("queued");
+        let mut out = Vec::new();
+        a.fail_startup("no thread".into(), &mut out);
+        assert_eq!(answers(&out), [false]);
     }
 
     fn image(path: &str) -> PromptAttachment {
@@ -4031,6 +4136,7 @@ mod tests {
             a.encode(Command::Steer {
                 text: String::new(),
                 attachments: vec![image("/data/three.png")],
+                tag: None,
             })
             .expect("steer"),
         );

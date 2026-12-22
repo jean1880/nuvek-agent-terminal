@@ -356,6 +356,7 @@ impl Inner {
                 if self.command(Command::Steer {
                     attachments: Vec::new(),
                     text: text.clone(),
+                    tag: None,
                 }) {
                     self.remember_pre_init_prompt(&text, None, &[]);
                     DelegatedOutcome::Written

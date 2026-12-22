@@ -2296,6 +2296,13 @@ impl ToolCard {
         shown
     }
 
+    /// Returns the header's badge, when it shows one.
+    #[cfg(test)]
+    pub(super) fn badge(&self) -> Option<String> {
+        let shown = self.badge.is_visible();
+        shown.then(|| self.badge.text().to_string())
+    }
+
     /// Returns whether the card shows its spinner.
     #[cfg(test)]
     pub(super) fn spinning(&self) -> bool {
@@ -2396,6 +2403,7 @@ impl ToolCard {
             ToolStatus::Failed => "Failed",
             ToolStatus::Declined => "Declined",
             ToolStatus::Interrupted => "Interrupted",
+            ToolStatus::Completed if tool.user_run => agent_core::shell_line::EXITED_OK,
             ToolStatus::Running | ToolStatus::Completed => "",
         });
         self.badge.set_visible(!self.badge.text().is_empty());

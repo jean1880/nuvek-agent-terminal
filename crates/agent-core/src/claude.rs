@@ -1410,7 +1410,10 @@ impl Adapter for ClaudeAdapter {
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError> {
         let line = match command {
             Command::ConfigureLocal { .. } => return Err(AdapterError::Unsupported("Local setup")),
-            Command::Prompt { text, attachments } | Command::Steer { text, attachments } => json!({
+            Command::Prompt { text, attachments }
+            | Command::Steer {
+                text, attachments, ..
+            } => json!({
                 "type": "user",
                 "message": {"role": "user", "content": user_content(text, &attachments)},
                 "parent_tool_use_id": null,
@@ -2995,6 +2998,7 @@ mod tests {
             a.encode(Command::Steer {
                 text: " ".into(),
                 attachments: vec![image('c')],
+                tag: None,
             })
             .expect("encoded"),
         );
@@ -4479,7 +4483,8 @@ mod tests {
                 &mut a,
                 Command::Steer {
                     attachments: Vec::new(),
-                    text: "also".into()
+                    text: "also".into(),
+                    tag: None,
                 }
             ),
             json!({"type": "user", "message": {"role": "user", "content": "also"}, "parent_tool_use_id": null})

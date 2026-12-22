@@ -135,12 +135,96 @@ fn bound_raw(raw: &str, caps: Caps) -> Bounded<'_> {
     }
 }
 
-/// Returns whether `head` leaves a PEM block open.
+/// Returns whether `head` leaves a PEM block open, as printed or without its controls.
 fn opens_pem_block(head: &str) -> bool {
-    match (head.rfind(PEM_BEGIN), head.rfind(PEM_END)) {
+    let open = |text: &str| match (text.rfind(PEM_BEGIN), text.rfind(PEM_END)) {
         (Some(begin), Some(end)) => begin > end,
         (Some(_), None) => true,
         (None, _) => false,
+    };
+    open(head) || open(&strip_controls(head))
+}
+
+const CUT_LINE_KEPT: usize = 256;
+
+/// The newest output of a command as whole lines, and how much came before it.
+#[derive(Debug, Default)]
+pub struct OutputTail {
+    keep: usize,
+    bytes: Vec<u8>,
+    marker: usize,
+    in_cut_line: bool,
+    earlier: Earlier,
+}
+
+impl OutputTail {
+    /// Creates a tail of at least `keep` bytes of whole lines, never holding twice that.
+    pub fn new(keep: usize) -> Self {
+        Self {
+            keep,
+            ..Self::default()
+        }
+    }
+
+    /// Adds a chunk, dropping old lines once twice the size to keep is held.
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        if self.in_cut_line {
+            self.skip_cut_line();
+        }
+        if self.in_cut_line || self.bytes.len() < self.keep * 2 {
+            return;
+        }
+        match self.line_after(self.bytes.len() - self.keep) {
+            Some(cut) => self.drop_to(cut),
+            None => {
+                self.in_cut_line = true;
+                let cut = self.bytes.len().saturating_sub(CUT_LINE_KEPT);
+                self.drop_to(cut.max(self.marker));
+            }
+        }
+    }
+
+    /// Returns the text kept and what was dropped before it.
+    pub fn finish(mut self) -> (String, Earlier) {
+        if self.in_cut_line {
+            self.drop_to(self.bytes.len());
+            self.bytes.clear();
+        }
+        let kept = String::from_utf8_lossy(&self.bytes).into_owned();
+        (kept, self.earlier)
+    }
+
+    /// Returns where the first line that starts after `from` begins.
+    fn line_after(&self, from: usize) -> Option<usize> {
+        let ends = |b: &u8| *b == b'\n' || *b == b'\r';
+        Some(from + self.bytes[from..].iter().position(ends)? + 1)
+    }
+
+    /// Drops what is held of the line being cut, but for the end of an unfinished one.
+    fn skip_cut_line(&mut self) {
+        match self.line_after(self.marker) {
+            Some(cut) => {
+                self.in_cut_line = false;
+                self.drop_to(cut);
+            }
+            None => {
+                let cut = self.bytes.len().saturating_sub(CUT_LINE_KEPT);
+                self.drop_to(cut.max(self.marker));
+            }
+        }
+    }
+
+    /// Drops the first `cut` bytes, opening the rest with a PEM marker when they left a block open.
+    fn drop_to(&mut self, cut: usize) {
+        let open = opens_pem_block(&String::from_utf8_lossy(&self.bytes[..cut]));
+        for byte in &self.bytes[self.marker..cut] {
+            self.earlier.lines += usize::from(*byte == b'\n');
+            self.earlier.chars += usize::from(byte & 0xC0 != 0x80);
+        }
+        let marker = if open { PEM_BEGIN } else { "" };
+        self.marker = marker.len();
+        self.bytes.splice(..cut, marker.bytes());
     }
 }
 
@@ -170,18 +254,15 @@ pub fn excerpt_body(raw: &str, earlier: Earlier, caps: Caps) -> Option<Excerpt> 
     } = bound_raw(raw, caps);
     let dropped = dropped + earlier.lines;
     let dropped_chars = dropped_chars + earlier.chars;
-    if kept.is_empty() && raw_cut.is_some() {
-        return Some(Excerpt {
+    let clean = strip_controls(kept);
+    if clean.trim().is_empty() {
+        return (dropped_chars > 0).then(|| Excerpt {
             text: format!("[... {dropped_chars} earlier characters omitted ...]"),
             lines: 0,
             truncated: true,
             trimmed_by: Some(Trim::Chars),
             masked: 0,
         });
-    }
-    let clean = strip_controls(kept);
-    if clean.trim().is_empty() {
-        return None;
     }
     let redacted = redact(&clean);
 
@@ -938,5 +1019,109 @@ mod tests {
         let (block, _) = pem_block(3, 40);
         let e = format_excerpt(&format!("a\n{block}\nb"), Caps::default()).unwrap();
         assert_eq!(body(&e), "a\n[REDACTED PEM BLOCK]\nb");
+
+        let (block, lines) = pem_block(30, 40);
+        let coloured = block.replacen("BEGIN", "\u{1b}[31mBEGIN\u{1b}[0m", 1);
+        let e = format_excerpt(&format!("{coloured}\nafter"), caps).unwrap();
+        assert!(lines.iter().all(|l| !e.text.contains(l.as_str())));
+        assert!(body(&e).ends_with("after"));
+    }
+
+    /// Feeds `raw` to a small tail in chunks and returns what is shown of it.
+    fn shown_after(raw: &str, chunk: usize) -> (String, Earlier) {
+        const KEEP: usize = 1_000;
+        let mut tail = OutputTail::new(KEEP);
+        for part in raw.as_bytes().chunks(chunk) {
+            tail.push(part);
+            assert!(tail.bytes.len() <= KEEP * 2 + PEM_BEGIN.len(), "bounded");
+        }
+        let (kept, earlier) = tail.finish();
+        let caps = Caps {
+            max_lines: 1_000,
+            max_chars: 100_000,
+        };
+        let shown = excerpt_body(&kept, earlier, caps).map(|e| e.text);
+        (shown.unwrap_or_default(), earlier)
+    }
+
+    #[test]
+    fn a_pem_block_longer_than_the_tail_stays_masked_after_any_number_of_cuts() {
+        let (block, lines) = pem_block(400, 40);
+        let open = block.rsplit_once('\n').unwrap().0;
+        let coloured = block.replacen("BEGIN", "\u{1b}[31mBEGIN\u{1b}[0m", 1);
+        let leaks = |shown: &str| lines.iter().any(|l| shown.contains(l.as_str()));
+        for chunk in [1, 7, 64, 999] {
+            for block in [block.as_str(), coloured.as_str()] {
+                let (shown, _) = shown_after(&format!("before\n{block}\nafter\n"), chunk);
+                assert!(!leaks(&shown), "chunks of {chunk}");
+                assert!(shown.ends_with("[REDACTED PEM BLOCK]\nafter"), "{shown}");
+            }
+            let (shown, _) = shown_after(&format!("before\n{open}"), chunk);
+            assert!(!leaks(&shown), "chunks of {chunk}, never closed");
+            let later = "plain words\n".repeat(400);
+            let (shown, _) = shown_after(&format!("{block}\n{later}"), chunk);
+            assert!(shown.ends_with("plain words") && !shown.contains("REDACTED"));
+        }
+    }
+
+    #[test]
+    fn a_block_opened_inside_a_line_too_long_to_keep_stays_masked() {
+        let (block, lines) = pem_block(60, 40);
+        for pad in 1_970..2_010 {
+            let raw = format!("{}{block}\nafter", "x".repeat(pad));
+            for chunk in [1, 11, 500] {
+                let (shown, _) = shown_after(&raw, chunk);
+                assert!(
+                    lines.iter().all(|l| !shown.contains(l.as_str())),
+                    "{pad} characters before, chunks of {chunk}"
+                );
+                assert!(shown.ends_with("after"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_too_long_to_keep_is_dropped_whole_and_counted() {
+        let token = format!("ghp_{}", "V4lue".repeat(2_000));
+        for chunk in [1, 7, 999] {
+            let (shown, earlier) = shown_after(&format!("one\n{token}"), chunk);
+            assert_eq!(shown, "[... 10008 earlier characters omitted ...]");
+            assert_eq!((earlier.lines, earlier.chars), (1, 10_008));
+            for end in ["\n", "\r"] {
+                let (shown, _) = shown_after(&format!("{token}{end}next\nlast"), chunk);
+                assert!(shown.ends_with("omitted ...]\nnext\nlast"), "{shown}");
+                assert!(!shown.contains("V4lue"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tail_smaller_than_what_it_holds_of_a_cut_line_still_works() {
+        for keep in 0..40 {
+            let mut tail = OutputTail::new(keep);
+            for byte in "a\n-----BEGIN KEY-----\nbody\nmore of the body\n".bytes() {
+                tail.push(&[byte]);
+            }
+            let (kept, _) = tail.finish();
+            assert!(
+                kept.is_empty() || kept.contains(PEM_BEGIN),
+                "{keep}: {kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tail_counts_every_line_it_dropped() {
+        let line = format!("{}é\n", "x".repeat(17));
+        let mut tail = OutputTail::new(1_000);
+        for _ in 0..500 {
+            tail.push(line.as_bytes());
+        }
+        tail.push(b"last");
+        let (kept, earlier) = tail.finish();
+        assert!(kept.len() >= 1_000 - line.len() && kept.len() < 2_000);
+        assert!(kept.starts_with("xx") && kept.ends_with("\nlast"));
+        assert_eq!(earlier.lines + kept.matches('\n').count(), 500);
+        assert_eq!(earlier.chars, earlier.lines * 19);
     }
 }

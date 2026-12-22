@@ -4388,6 +4388,42 @@ pub(crate) mod tests {
         assert!(inner.model.borrow().get("mine").expect("item").expanded);
     }
 
+    /// Checks that a shell line's card says exit code 0, live and reopened, output or not.
+    fn a_shell_line_card_shows_exit_code_zero() {
+        use agent_core::event::{ItemKind, ItemStatus};
+        let events: Vec<Envelope> = [("mine", true), ("agents", false)]
+            .into_iter()
+            .flat_map(|(id, user)| {
+                let input = agent_core::shell_line::item_input("true");
+                let mark = Envelope::new(Event::ShellLine { sent: false }).item(id);
+                user.then_some(mark).into_iter().chain([
+                    Envelope::item_started(id, ItemKind::Command, "Shell", Some(input), None),
+                    Envelope::item_completed(id, ItemStatus::Completed, None, None),
+                ])
+            })
+            .collect();
+        for reopened in [false, true] {
+            let view = ChatView::new(StubBackend::new(Driver::Claude));
+            if reopened {
+                view.replay(&events);
+            } else {
+                events.iter().for_each(|env| view.apply(env));
+            }
+            let inner = view.inner().expect("inner");
+            let context = glib::MainContext::default();
+            assert!(pump_until(&context, || !inner.flush_queued.get()));
+            let badge = |id: &str| {
+                let read = |row: &cards::Row| match row {
+                    cards::Row::Tool(card) => card.badge(),
+                    _ => panic!("not a tool card"),
+                };
+                inner.transcript.with_row(id, read).expect("a row")
+            };
+            assert_eq!(badge("mine").as_deref(), Some("exit code 0"), "{reopened}");
+            assert_eq!(badge("agents"), None, "an agent's command stays as it was");
+        }
+    }
+
     /// Checks that the low-context offer warns once and acts only on a click.
     fn context_offer_warns_once_and_acts_only_on_click() {
         use agent_core::context_meter::ContextWarning;
@@ -5966,6 +6002,7 @@ pub(crate) mod tests {
         slash_messages_go_to_the_right_place();
         only_a_typed_shell_line_runs();
         a_shell_line_card_stops_and_shows_its_end();
+        a_shell_line_card_shows_exit_code_zero();
         follow::tests::a_followed_scroller_tracks_its_end_until_the_user_scrolls_up();
         composer::tests::stop_preserves_a_draft_and_completions_stay_in_the_field();
         panels::tests::changing_effort_does_not_switch_until_row_activation();

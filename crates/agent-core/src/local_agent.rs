@@ -2103,7 +2103,8 @@ data: [DONE]"#;
         assert!(a
             .encode(Command::Steer {
                 attachments: Vec::new(),
-                text: "x".into()
+                text: "x".into(),
+                tag: None,
             })
             .is_err());
         assert!(a

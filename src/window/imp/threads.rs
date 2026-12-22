@@ -7840,8 +7840,59 @@ impl AgentTerminalWindow {
         self.dismiss_attention_toast(thread);
     }
 
+    /// Opens a thread in `folder` whose session has no agent running.
+    #[cfg(test)]
+    pub(super) fn open_idle_thread(&self, folder: &str) -> Rc<ChatSession> {
+        let availability = AgentAvailability::shared();
+        let before = availability.all();
+        for driver in Driver::ALL {
+            availability.set(driver, Availability::Missing);
+        }
+        let mut new = NewThread::new(Driver::Claude);
+        new.dir = Some(folder.to_owned());
+        let page = self.create_chat_thread(new).expect("a page");
+        let opened = || {
+            self.with_page_tab(&page, |tab| {
+                let chat = tab
+                    .chat
+                    .as_ref()
+                    .filter(|c| c.view.is_some() && !c.building);
+                chat.map(|c| (c.thread.clone(), c.slot.clone()))
+            })
+            .flatten()
+        };
+        let context = glib::MainContext::default();
+        assert!(crate::testutil::pump_until(&context, 10, || opened().is_some()));
+        let (thread, slot) = opened().expect("opened");
+        for (driver, state) in before {
+            availability.set(driver, state);
+        }
+        let open = OpenSession {
+            program: "/bin/false".into(),
+            extra_args: Vec::new(),
+            cwd: folder.to_owned(),
+            model: None,
+            effort: None,
+            mode: Default::default(),
+            resume: None,
+            new_session_id: None,
+            forced_permissive: false,
+            delegation: None,
+        };
+        let session = ChatSession::new(
+            std::boxed::Box::new(agent_core::claude::ClaudeAdapter::new()),
+            open,
+            app_store(),
+            thread,
+            Rc::new(|_| {}),
+        );
+        *slot.session.borrow_mut() = Some(session.clone());
+        session
+    }
+
     /// Ends every live thread session as the window closes.
     pub(super) fn shutdown_thread_sessions(&self) -> Vec<super::closing::StopTarget> {
+        use super::closing::StopWatch;
         let (sessions, threads): (Vec<_>, Vec<_>) = self
             .tabs
             .borrow()
@@ -7869,14 +7920,23 @@ impl AgentTerminalWindow {
         for (session, keep_read, (agent, title)) in sessions {
             let Some(session) = session else { continue };
             let watches = session.exit_watches();
+            let lines = session.shell_watches();
             session.shutdown(keep_read);
-            for watch in watches {
-                stopping.push(super::closing::StopTarget {
-                    agent: agent.clone(),
-                    title: title.clone(),
-                    watch,
-                });
-            }
+            let agents = watches
+                .into_iter()
+                .map(|watch| (agent.as_str(), StopWatch::Agent(watch)));
+            let lines = lines
+                .into_iter()
+                .map(|watch| (super::closing::SHELL, StopWatch::Shell(watch)));
+            stopping.extend(
+                agents
+                    .chain(lines)
+                    .map(|(agent, watch)| super::closing::StopTarget {
+                        agent: agent.to_owned(),
+                        title: title.clone(),
+                        watch,
+                    }),
+            );
         }
         for thread in threads {
             self.withdraw_thread_notifications(&thread);

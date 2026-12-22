@@ -38,7 +38,7 @@ mod surroundings;
 pub(crate) use limit::OwnTurnOutcome;
 pub(crate) use lock::set_agent_lock_enabled;
 pub(crate) use scheduled::ScheduledOutcome;
-pub(crate) use shell_line::{without_items, REMOTE as SHELL_LINE_REMOTE};
+pub(crate) use shell_line::{without_items, ShellWatch, REMOTE as SHELL_LINE_REMOTE};
 use surroundings::{AgentLink, Surroundings};
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
@@ -471,6 +471,7 @@ struct QueuedPrompt {
     for_switch: bool,
     typed: bool,
     shell: Vec<ShellResult>,
+    steer: Option<String>,
 }
 
 struct Sent {
@@ -1395,7 +1396,11 @@ impl Inner {
                 return;
             }
         }
-        if let (Event::ControlResult { .. }, Some(id)) = (&env.event, env.request.as_deref()) {
+        if let (Event::ControlResult { error, .. }, Some(id)) = (&env.event, env.request.as_deref())
+        {
+            if self.settle_steered_shell(id, error.is_none()) {
+                return;
+            }
             let asked = self.control_replies.borrow_mut().remove(id);
             if let Some(reply) = asked {
                 let Some(reply) = reply else { return };
@@ -4315,6 +4320,7 @@ impl Inner {
             for_switch: self.switch_reading.get(),
             typed: input.typed,
             shell: Vec::new(),
+            steer: None,
         });
     }
 
@@ -4381,13 +4387,17 @@ impl Inner {
             for_switch: false,
             typed: input.typed,
             shell: Vec::new(),
+            steer: None,
         };
         if self.root_prompt_allowed() {
             queued.shell = self.take_shell(input.typed, text);
             let sent = message_with_results(&queued.shell, text);
+            queued.steer = (!queued.shell.is_empty() && self.adapter.borrow().confirms_steer())
+                .then(|| format!("{}{}", shell_line::STEER_TAG, queued.item_id));
             let accepted = self.command(Command::Steer {
                 attachments: input.wire(),
                 text: sent.clone(),
+                tag: queued.steer.clone(),
             });
             if accepted {
                 self.remember_pre_init_prompt(&sent, None, &input.images);
@@ -4395,6 +4405,7 @@ impl Inner {
                 return;
             }
         }
+        queued.steer = None;
         queued.for_switch = self.switch_reading.get();
         self.deliver(&user_message_started(&queued.item_id, true, &input.images));
         self.queued_prompts.borrow_mut().push_back(queued);
@@ -4488,6 +4499,7 @@ impl Inner {
             for_switch: false,
             typed: input.typed,
             shell,
+            steer: None,
         };
         let accepted = self.dispatch_in_flight(&sent, handoff, &input.images);
         if accepted {
@@ -4750,6 +4762,7 @@ impl Inner {
             };
             let mut queued = QueuedPrompt {
                 stored: true,
+                steer: None,
                 ..queued
             };
             queued
@@ -8894,6 +8907,7 @@ pub(crate) mod tests {
         unspawnable: bool,
         write_commands: bool,
         refuse_steer: bool,
+        confirm_steer: bool,
     }
 
     impl FakeAdapter {
@@ -8918,6 +8932,7 @@ pub(crate) mod tests {
                 unspawnable: false,
                 write_commands: false,
                 refuse_steer: false,
+                confirm_steer: false,
             })
         }
 
@@ -8958,6 +8973,9 @@ pub(crate) mod tests {
         }
         fn prompt_starts_turn(&self, text: &str) -> bool {
             !text.trim().starts_with('/')
+        }
+        fn confirms_steer(&self) -> bool {
+            self.confirm_steer
         }
         fn argv(&self, _: &OpenSession) -> Vec<String> {
             if self.unspawnable {

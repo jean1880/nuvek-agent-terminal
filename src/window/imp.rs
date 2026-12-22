@@ -192,7 +192,7 @@ const SHORTCUTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
             <child>
               <object class="GtkShortcutsShortcut">
                 <property name="accelerator">F9 &lt;Primary&gt;&lt;Shift&gt;B</property>
-                <property name="title">Show or Hide Spaces</property>
+                <property name="title">Show or Hide Threads</property>
               </object>
             </child>
             <child>
@@ -10258,6 +10258,7 @@ mod tests {
         threads::tests::a_changed_row_is_redrawn_in_its_widget(window);
         threads::tests::sidebar_refresh_cost(window);
         threads::tests::a_roots_unread_reports_badge_is_drawn(window);
+        threads::tests::folders_are_listed_under_spaces(window);
 
         let ids: Vec<String> = rows
             .iter()

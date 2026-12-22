@@ -61,7 +61,7 @@ and [`.env.example`](../.env.example).
 | `Ctrl+Shift+E` | Resume an existing session |
 | `Ctrl+Shift+S` | Take a checkpoint now |
 | `Ctrl+Shift+L` | Schedule a prompt |
-| `F9`, `Ctrl+Shift+B` | Show or hide the Spaces panel |
+| `F9`, `Ctrl+Shift+B` | Show or hide the sidebar |
 | `` Ctrl+` ``, `Ctrl+J` | Show or hide the terminal drawer |
 | `Ctrl+Shift+D` | Show or hide the diff panel |
 | `Ctrl+Alt+M` | In a diff panel file's diff, or a file change's diff in the thread: comment on the selected lines, or the caret's line |

@@ -192,7 +192,7 @@ const SHORTCUTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
             <child>
               <object class="GtkShortcutsShortcut">
                 <property name="accelerator">F9 &lt;Primary&gt;&lt;Shift&gt;B</property>
-                <property name="title">Show or Hide Threads</property>
+                <property name="title">Show or Hide Spaces</property>
               </object>
             </child>
             <child>

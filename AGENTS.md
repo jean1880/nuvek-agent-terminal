@@ -14,15 +14,15 @@ Architectural mandates, standards, and workflows for this codebase.
   phase, since a `GtkPaned` binds F6 and would take it in the bubble phase; never an
   application accelerator; left to the focused widget when that is in a terminal, so a
   terminal program keeps F6) and Ctrl+F6/Ctrl+Shift+F6 (`win.focus-next-region`/
-  `-previous-region`) cycle the shown regions: sidebar (Navigation "Threads", only while
+  `-previous-region`) cycle the shown regions: sidebar (Navigation "Spaces", only while
   shown), transcript (Region), composer (Region), terminal (a thread's drawer box or a terminal
   page's terminal and search bar), Changes panel beside the page; none while a dialog is open or
   the window closes, and leaving an overlaid sidebar or Changes panel hides it once another
   region has the focus (never when none took it). The two panels are mirrors: each an
-  `adw::OverlaySplitView` (Threads at the window's start, Changes at each page's end,
+  `adw::OverlaySplitView` (Spaces at the window's start, Changes at each page's end,
   `changes_split`), each toggled by a pressed-while-shown toggle at its outer edge of the header
   (`at-sidebar-show-symbolic` / `at-sidebar-show-right-symbolic`) with a `panel-count-badge`
-  while hidden, each laid over the page when there is no room (Threads at
+  while hidden, each laid over the page when there is no room (Spaces at
   `SIDEBAR_COLLAPSE_SP`, Changes by `changes_overlaid`), and neither keeps an overlaid toggle as
   a preference. Each is sized by dragging its inner edge and keeps one width whatever the
   window's (`window/imp/panel_resize.rs`, stored as `sidebar_width`/`changes_width`): a width

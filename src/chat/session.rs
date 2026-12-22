@@ -4233,13 +4233,7 @@ impl Inner {
 
     /// Returns whether a message starts with a slash command.
     fn is_slash_command(text: &str) -> bool {
-        text.split_whitespace().next().is_some_and(|w| {
-            w.len() > 1
-                && w.starts_with('/')
-                && w[1..]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
-        })
+        agent_core::commands::slash_name(text).is_some()
     }
 
     /// Moves a thread off a retired model before a prompt starts a turn.

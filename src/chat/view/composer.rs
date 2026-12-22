@@ -792,7 +792,10 @@ impl Composer {
         };
         if input.images.is_empty() {
             self.clear();
-            host.submit_input(input);
+            if !host.submit_input(input) && self.text().is_empty() {
+                self.set_text(&text);
+                self.buffer.place_cursor(&self.buffer.end_iter());
+            }
             return;
         }
         if host.submit_input(input) {
@@ -1481,6 +1484,12 @@ pub(super) mod tests {
             glib::Propagation::Stop
         );
         assert_eq!(*host.submitted.borrow(), ["draft"]);
+        assert_eq!(composer.text(), "", "a taken message leaves the box empty");
+        host.refuse.set(true);
+        composer.set_text(" /nope now ");
+        composer.submit();
+        assert_eq!(*host.submitted.borrow(), ["draft", "/nope now"]);
+        assert_eq!(composer.text(), " /nope now ", "a refused one stays");
         composer.dispose();
     }
 
@@ -1496,6 +1505,7 @@ pub(super) mod tests {
     #[derive(Default)]
     struct Host {
         running: Cell<bool>,
+        refuse: Cell<bool>,
         interrupts: Cell<usize>,
         submitted: RefCell<Vec<String>>,
         saved: RefCell<Option<(String, String)>>,
@@ -1506,6 +1516,10 @@ pub(super) mod tests {
     impl ComposerHost for Host {
         fn submit(&self, text: &str) {
             self.submitted.borrow_mut().push(text.to_owned());
+        }
+        fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
+            self.submit(&input.text);
+            !self.refuse.get()
         }
         fn interrupt(&self) {
             self.interrupts.set(self.interrupts.get() + 1);

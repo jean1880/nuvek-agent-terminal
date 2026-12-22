@@ -1529,6 +1529,15 @@ Architectural mandates, standards, and workflows for this codebase.
   stopped by its limit) switches and then continues the work in the new agent with the handoff,
   as a busy switch does. `limit_wait::tests`, the session tests
   `a_thread_continues_after_its_limit_*` and `continuation_tests` prove these.
+- **A message that starts with a command name is a command** (`commands::slash_name`; a path
+  is not one): the view runs a built-in itself, and the session queues an agent's command
+  during a turn, never steers it, `/compact` with its arguments included. Codex and Local
+  report no command list and parse none, so `commands::unknown_command` refuses a name that is
+  neither a built-in nor reported, with a notice, and the composer keeps the draft. Claude and
+  Antigravity get theirs unchanged. Codex's adapter turns `/compact <text>` into
+  `thread/compact/start` and says the text was not used.
+  `slash_messages_go_to_the_right_place` and
+  `a_compact_typed_during_a_turn_runs_when_it_ends_and_is_never_steered` prove it.
 - **The low-context offer only offers, once per crossing, and keeps nothing**: when a live
   reading first passes `context_warning` (Settings → General → Threads: 60, 75 or 90% used,
   or never; any other stored value loads as 75), the view shows a note above the composer

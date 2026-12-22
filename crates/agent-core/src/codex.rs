@@ -38,6 +38,9 @@ const TURN_TOMBSTONE_LIMIT: usize = 128;
 
 const TURNLESS_SETTLED_LIMIT: usize = 256;
 
+const COMPACT_TAKES_NO_TEXT: &str = "Codex's /compact takes no instructions, so the text after it \
+     was not used. Codex is compacting the conversation its own way.";
+
 const QUIET: &[&str] = &[
     "thread/name/updated",
     "thread/settings/updated",
@@ -2605,7 +2608,7 @@ impl Adapter for CodexAdapter {
     }
 
     fn prompt_starts_turn(&self, text: &str) -> bool {
-        !text.trim().eq_ignore_ascii_case("/compact")
+        crate::commands::compact_arguments(text).is_none()
     }
 
     fn queued_prompts(&self) -> usize {
@@ -2627,7 +2630,7 @@ impl Adapter for CodexAdapter {
         match command {
             Command::ConfigureLocal { .. } => Err(AdapterError::Unsupported("Local setup")),
             Command::Prompt { text, attachments } => {
-                if !self.prompt_starts_turn(&text) {
+                if let Some(instructions) = crate::commands::compact_arguments(&text) {
                     if !attachments.is_empty() {
                         return Err(AdapterError::Invalid(
                             "a command can't carry images".to_owned(),
@@ -2639,6 +2642,11 @@ impl Adapter for CodexAdapter {
                         ));
                     };
                     self.compact_pending = true;
+                    if !instructions.is_empty() {
+                        self.outbox.events.push(Envelope::new(Event::Notice {
+                            text: COMPACT_TAKES_NO_TEXT.to_owned(),
+                        }));
+                    }
                     let line = self.request(
                         Pending::Compact,
                         "thread/compact/start",
@@ -7394,8 +7402,18 @@ mod tests {
             }),
             Err(AdapterError::Invalid(_))
         ));
-        let w = prompt(&mut a, "/compact please");
-        assert_eq!(w["method"], "turn/start");
+        assert!(a.drain_outbox().events.is_empty());
+        let w = prompt(&mut a, "/compact keep the API notes");
+        assert_eq!(w["method"], "thread/compact/start");
+        assert_eq!(w["params"], json!({"threadId": "th-1"}));
+        assert!(!a.prompt_starts_turn("/compact keep the API notes"));
+        let told = a.drain_outbox().events;
+        assert!(
+            matches!(&told[..], [Envelope { event: Event::Notice { text }, .. }]
+                if text == COMPACT_TAKES_NO_TEXT),
+            "{told:?}"
+        );
+        assert_eq!(prompt(&mut a, "/compactly put")["method"], "turn/start");
     }
 
     #[test]

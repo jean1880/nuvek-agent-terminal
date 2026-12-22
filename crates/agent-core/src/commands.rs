@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::adapter::Driver;
 use crate::caps::{Capabilities, Feature};
 use crate::event::{AgentCommand, AgentCommandKind};
 
@@ -274,17 +275,59 @@ pub fn unavailable_builtin(name: &str, caps: &Capabilities) -> Option<(&'static 
     Some((builtin, feature))
 }
 
-/// Returns the text that asks the agent to compact, if it has such a command.
-pub fn compact_text(caps: &Capabilities) -> Option<String> {
-    let cmd = caps.compact_command.as_deref()?.trim();
+/// Returns the text that asks the agent to compact with `args`, if it has such a command.
+pub fn compact_text(caps: &Capabilities, args: &str) -> Option<String> {
+    let cmd = caps
+        .compact_command
+        .as_deref()?
+        .trim()
+        .trim_start_matches('/');
     if cmd.is_empty() {
         return None;
     }
-    Some(if cmd.starts_with('/') {
-        cmd.to_owned()
-    } else {
-        format!("/{cmd}")
+    Some(match args.trim() {
+        "" => format!("/{cmd}"),
+        args => format!("/{cmd} {args}"),
     })
+}
+
+/// Returns what follows `/compact` when `text` is that command.
+pub fn compact_arguments(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let word = text.split_whitespace().next()?;
+    word.eq_ignore_ascii_case("/compact")
+        .then(|| text[word.len()..].trim())
+}
+
+/// Returns the command name a message starts with, without its slash; a path is none.
+pub fn slash_name(text: &str) -> Option<&str> {
+    let name = text.split_whitespace().next()?.strip_prefix('/')?;
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':');
+    (!name.is_empty() && name.chars().all(valid)).then_some(name)
+}
+
+/// Returns whether an agent reads slash commands out of its prompts itself.
+fn parses_commands(driver: Driver) -> bool {
+    match driver {
+        Driver::Claude | Driver::Agy => true,
+        Driver::Codex | Driver::Local => false,
+    }
+}
+
+/// Returns the command name in `text` that neither the app nor the agent has.
+pub fn unknown_command<'a>(
+    text: &'a str,
+    driver: Driver,
+    reported: &[AgentCommand],
+) -> Option<&'a str> {
+    let name = slash_name(text)?;
+    if parses_commands(driver) {
+        return None;
+    }
+    let wanted = normalize_name(name);
+    let known = BUILTINS.iter().any(|b| b.answers_to(&wanted))
+        || reported.iter().any(|c| normalize_name(&c.name) == wanted);
+    (!known).then_some(name)
 }
 
 /// Where a completion comes from.
@@ -709,13 +752,69 @@ mod tests {
     #[test]
     fn compact_text_follows_caps() {
         assert_eq!(
-            compact_text(&Capabilities::claude()).as_deref(),
+            compact_text(&Capabilities::claude(), "").as_deref(),
             Some("/compact")
         );
-        assert_eq!(compact_text(&Capabilities::agy()), None);
+        assert_eq!(
+            compact_text(&Capabilities::claude(), " keep the API notes ").as_deref(),
+            Some("/compact keep the API notes")
+        );
+        assert_eq!(compact_text(&Capabilities::agy(), "x"), None);
         let mut caps = Capabilities::agy();
         caps.compact_command = Some("compress".to_owned());
-        assert_eq!(compact_text(&caps).as_deref(), Some("/compress"));
+        assert_eq!(compact_text(&caps, "").as_deref(), Some("/compress"));
+    }
+
+    #[test]
+    fn compact_arguments_need_the_whole_command_word() {
+        assert_eq!(compact_arguments(" /COMPACT "), Some(""));
+        assert_eq!(compact_arguments("/compact\n keep  it "), Some("keep  it"));
+        for no in ["", "/compactly", "please /compact", "/compact/x", "compact"] {
+            assert_eq!(compact_arguments(no), None, "{no:?}");
+        }
+    }
+
+    #[test]
+    fn slash_names_are_the_first_word_only_and_never_a_path() {
+        for (text, name) in [
+            ("/model", "model"),
+            ("/compact now", "compact"),
+            ("  /usage", "usage"),
+            ("/user:thing arg", "user:thing"),
+        ] {
+            assert_eq!(slash_name(text), Some(name), "{text}");
+        }
+        for no in [
+            "",
+            "/",
+            "/home/me/file.rs explain",
+            "/etc/",
+            "/a.rs",
+            "hello /model",
+            "//x",
+            "/é",
+        ] {
+            assert_eq!(slash_name(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn unknown_commands_are_named_only_for_agents_that_parse_none() {
+        let review = [cmd("Review", AgentCommandKind::Command)];
+        for driver in Driver::ALL {
+            let refused = matches!(driver, Driver::Codex | Driver::Local);
+            assert_eq!(
+                unknown_command("/nope x", driver, &[]),
+                refused.then_some("nope"),
+                "{driver:?}"
+            );
+            for known in ["/compact now", "/COMPRESS", "/model", "/mcp", "/review 4"] {
+                assert_eq!(unknown_command(known, driver, &review), None, "{known}");
+            }
+            for plain in ["/home/me/file.rs explain", "hello", "/", "! ls"] {
+                assert_eq!(unknown_command(plain, driver, &[]), None, "{plain}");
+            }
+        }
     }
 
     #[test]

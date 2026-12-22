@@ -1961,7 +1961,11 @@ impl Inner {
                     panels::context_panel(&ctx, gauge);
                 }
             }
-            BuiltinAction::Compact => match compact_text(&status.capabilities) {
+            BuiltinAction::Compact => match compact_text(&status.capabilities, args) {
+                Some(text) if status.running_turn => {
+                    self.backend.queue_prompt(&text);
+                    self.refresh_status();
+                }
                 Some(text) => self.backend.send_prompt(&text),
                 None => {
                     let changes = self.model.borrow_mut().push_notice(
@@ -2118,6 +2122,22 @@ fn unavailable_builtin_note(text: &str, status: &SessionStatus) -> Option<String
         .unsupported_note(feature, status.driver.info().label)
 }
 
+/// The notice for a command that neither the app nor this agent has.
+fn unknown_command_note(text: &str, status: &SessionStatus, saved: &[String]) -> Option<String> {
+    let name = agent_core::commands::unknown_command(text, status.driver, &status.commands)?;
+    if saved.iter().any(|s| s.trim().eq_ignore_ascii_case(name)) {
+        return Some(format!(
+            "/{name} is a saved prompt. Choose it from the list that opens when you type / to put \
+             its text in the message box. Nothing was sent."
+        ));
+    }
+    Some(format!(
+        "{} has no command /{name}, and neither does this app. Nothing was sent. /help lists the \
+         commands.",
+        status.driver.info().label
+    ))
+}
+
 /// Returns the `/help` text.
 fn help_text(caps: &agent_core::caps::Capabilities, agent: &str) -> String {
     let mut s = String::from("Commands\n");
@@ -2202,6 +2222,14 @@ impl ComposerHost for Inner {
                 me.handle(changes);
             }
             return true;
+        }
+        let saved: Vec<String> = self.saved_prompts().into_iter().map(|p| p.name).collect();
+        if let Some(note) = unknown_command_note(text, &status, &saved) {
+            if let Some(me) = self.view().and_then(|v| v.inner()) {
+                let changes = me.model.borrow_mut().push_notice(note, Tone::Warning);
+                me.handle(changes);
+            }
+            return false;
         }
         self.transcript.scroll_to_end();
         if !status.running_turn {
@@ -4154,6 +4182,71 @@ pub(crate) mod tests {
         );
     }
 
+    /// The text of every notice in the transcript.
+    fn notices(view: &ChatView) -> Vec<String> {
+        let inner = view.inner().expect("inner");
+        let model = inner.model.borrow();
+        model
+            .order()
+            .iter()
+            .filter_map(|id| match &model.get(id)?.body {
+                model::Body::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Checks where each kind of slash message goes, idle and during a turn.
+    fn slash_messages_go_to_the_right_place() {
+        let routed = |driver: Driver, running: bool, text: &str| {
+            let backend = StubBackend::new(driver);
+            backend.status.borrow_mut().running_turn = running;
+            let view = ChatView::new(backend.clone());
+            let kept = !view
+                .inner()
+                .expect("inner")
+                .submit_input(crate::chat::PromptInput::text(text));
+            let routes = backend.routes.borrow().clone();
+            (routes, kept, notices(&view))
+        };
+        let compact = "/compact keep the API notes";
+        for driver in [Driver::Claude, Driver::Codex] {
+            for (running, route) in [(false, "send"), (true, "queue")] {
+                let (routes, kept, _) = routed(driver, running, compact);
+                assert_eq!(routes, [(route, compact.to_owned())], "{driver:?}");
+                assert!(!kept);
+            }
+        }
+        assert_eq!(
+            routed(Driver::Claude, false, "/compress x").0,
+            [("send", "/compact x".to_owned())]
+        );
+        for driver in [Driver::Codex, Driver::Local] {
+            for running in [false, true] {
+                let (routes, kept, told) = routed(driver, running, "/nope now");
+                assert!(routes.is_empty(), "{driver:?} {routes:?}");
+                assert!(kept, "the draft stays");
+                let [note] = &told[..] else {
+                    panic!("one notice: {told:?}");
+                };
+                assert!(note.contains("/nope") && note.contains("/help"), "{note}");
+            }
+        }
+        for driver in [Driver::Claude, Driver::Agy] {
+            let (routes, kept, told) = routed(driver, false, "/nope now");
+            assert_eq!(routes, [("send", "/nope now".to_owned())]);
+            assert!(!kept && told.is_empty());
+        }
+        for driver in Driver::ALL {
+            let path = "/home/me/file.rs explain";
+            assert_eq!(
+                routed(driver, false, path).0,
+                [("send", path.to_owned())],
+                "{driver:?}"
+            );
+        }
+    }
+
     /// Checks that the low-context offer warns once and acts only on a click.
     fn context_offer_warns_once_and_acts_only_on_click() {
         use agent_core::context_meter::ContextWarning;
@@ -5729,6 +5822,7 @@ pub(crate) mod tests {
         requests_ui_checks();
         thinking_strip_follows_the_turn();
         context_offer_warns_once_and_acts_only_on_click();
+        slash_messages_go_to_the_right_place();
         follow::tests::a_followed_scroller_tracks_its_end_until_the_user_scrolls_up();
         composer::tests::stop_preserves_a_draft_and_completions_stay_in_the_field();
         panels::tests::changing_effort_does_not_switch_until_row_activation();
@@ -7330,6 +7424,24 @@ pub(crate) mod tests {
             assert_eq!(line.builtin.action, BuiltinAction::AskSeveral, "{driver:?}");
             assert_eq!(line.args.trim(), "Review diff");
         }
+    }
+
+    #[test]
+    fn an_unknown_command_is_named_and_a_saved_or_reported_one_is_not_called_unknown() {
+        let mut status = status_of(Driver::Codex);
+        let note = unknown_command_note("/tidy up", &status, &[]).expect("a note");
+        assert!(note.contains("no command /tidy") && note.contains("/help"));
+        let saved = ["Tidy".to_owned()];
+        let note = unknown_command_note("/tidy", &status, &saved).expect("a note");
+        assert!(note.contains("saved prompt"), "{note}");
+        status.commands = vec![agent_core::event::AgentCommand {
+            name: "tidy".into(),
+            description: None,
+            argument_hint: None,
+            kind: agent_core::event::AgentCommandKind::Command,
+        }]
+        .into();
+        assert_eq!(unknown_command_note("/tidy up", &status, &saved), None);
     }
 
     #[test]

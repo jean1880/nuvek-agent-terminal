@@ -984,3 +984,33 @@ fn a_refused_steer_with_a_failed_store_write_keeps_a_unique_id_after_reopen() {
         assert!(messages.iter().any(|m| m.text == "second 1"));
     });
 }
+
+/// Checks that a compaction typed during a turn waits for its end and is sent as typed.
+#[test]
+fn a_compact_typed_during_a_turn_runs_when_it_ends_and_is_never_steered() {
+    in_loop(|_| {
+        const COMPACT: &str = "/compact keep the API notes";
+        for driver in [Driver::Claude, Driver::Codex] {
+            for steered in [false, true] {
+                let log: Log = Rc::default();
+                let (_, _, session, _) = queued_session(driver, &log);
+                session.send_prompt("first");
+                assert!(session.status().running_turn);
+                if steered {
+                    session.steer_prompt(COMPACT);
+                } else {
+                    session.queue_prompt(COMPACT);
+                }
+                assert_eq!(prompts(&log), ["first"], "{driver:?}");
+                assert_eq!(session.inner.queued_prompts.borrow().len(), 1);
+                turn_completed(&session, TurnState::Completed);
+                assert_eq!(prompts(&log), ["first", COMPACT], "{driver:?}");
+                assert!(!log
+                    .borrow()
+                    .iter()
+                    .any(|c| matches!(c, Command::Steer { .. })));
+                session.shutdown(false);
+            }
+        }
+    });
+}

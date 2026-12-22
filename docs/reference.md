@@ -501,7 +501,16 @@ Click the gauge for a popover with the numbers and three things to do:
 - **Context breakdown (/context)**: opens the `/context` panel, for agents that report one.
 
 Compact and Continue are off, with the reason shown, while a turn runs. `/compact` and
-`/context` also work from the composer.
+`/context` also work from the composer. `/compact` typed there during a turn waits in the
+queue and runs when the turn ends. Text after it, such as `/compact keep the API notes`, goes
+to Claude as its instructions; Codex takes none, so it compacts anyway and a note says the text
+was not used.
+
+A message that starts with `/` and a command name is always a command, never a question to the
+model (`/home/me/file.rs` is a path, so it is an ordinary message). Claude and Antigravity read
+commands themselves, so one the app does not know goes to them unchanged. Codex and the Local
+agent do not: a command that neither they nor the app have is not sent, a note names it and
+points to `/help`, and your text stays in the message box.
 
 **The offer when context runs low.** When a reading first passes the warning point (75% used
 by default), a note above the message box says how much is left and offers the same

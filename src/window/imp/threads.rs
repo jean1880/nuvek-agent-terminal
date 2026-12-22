@@ -3194,12 +3194,12 @@ mod toggle_name_tests {
     #[test]
     fn the_name_keeps_the_words_and_drops_the_key_hint() {
         assert_eq!(
-            toggle_name("Show or Hide Threads (F9)"),
-            "Show or Hide Threads"
+            toggle_name("Show or Hide Spaces (F9)"),
+            "Show or Hide Spaces"
         );
         assert_eq!(
-            toggle_name("Show Threads (2 unread threads · F9)"),
-            "Show Threads (2 unread threads)"
+            toggle_name("Show Spaces (2 unread threads · F9)"),
+            "Show Spaces (2 unread threads)"
         );
     }
 }
@@ -3402,10 +3402,10 @@ impl AgentTerminalWindow {
         if let Some(header) = self.header.borrow().as_ref() {
             let toggle = gtk4::ToggleButton::builder()
                 .icon_name("at-sidebar-show-symbolic")
-                .tooltip_text("Show or Hide Threads (F9)")
+                .tooltip_text("Show or Hide Spaces (F9)")
                 .active(split.shows_sidebar())
                 .build();
-            set_toggle_words(&toggle, "Show or Hide Threads (F9)");
+            set_toggle_words(&toggle, "Show or Hide Spaces (F9)");
             split
                 .bind_property("show-sidebar", &toggle, "active")
                 .bidirectional()
@@ -3694,7 +3694,7 @@ impl AgentTerminalWindow {
         if sidebar_shown {
             toggle.remove_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
-            set_toggle_words(&toggle, "Show or Hide Threads (F9)");
+            set_toggle_words(&toggle, "Show or Hide Spaces (F9)");
             return;
         }
         let (needs_attn, unread) = counts.unwrap_or((0, 0));
@@ -3703,22 +3703,22 @@ impl AgentTerminalWindow {
             toggle.add_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
             let text = match needs_attn {
-                1 => "Show Threads (1 thread needs approval · F9)".to_string(),
-                n => format!("Show Threads ({n} threads need approval · F9)"),
+                1 => "Show Spaces (1 thread needs approval · F9)".to_string(),
+                n => format!("Show Spaces ({n} threads need approval · F9)"),
             };
             set_toggle_words(&toggle, &text);
         } else if unread > 0 {
             toggle.remove_css_class("needs-attention");
             toggle.add_css_class("has-unread");
             let text = match unread {
-                1 => "Show Threads (1 unread thread · F9)".to_string(),
-                n => format!("Show Threads ({n} unread threads · F9)"),
+                1 => "Show Spaces (1 unread thread · F9)".to_string(),
+                n => format!("Show Spaces ({n} unread threads · F9)"),
             };
             set_toggle_words(&toggle, &text);
         } else {
             toggle.remove_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
-            set_toggle_words(&toggle, "Show or Hide Threads (F9)");
+            set_toggle_words(&toggle, "Show or Hide Spaces (F9)");
         }
     }
 
@@ -3744,7 +3744,7 @@ impl AgentTerminalWindow {
             .title("No thread open")
             .description(
                 "Start a new thread, or pick one from the sidebar.\n\
-                 Ctrl+Shift+T new thread · Ctrl+Shift+G new thread in an isolated worktree · F9 threads",
+                 Ctrl+Shift+T new thread · Ctrl+Shift+G new thread in an isolated worktree · F9 spaces",
             )
             .vexpand(true)
             .build();
@@ -3766,9 +3766,9 @@ impl AgentTerminalWindow {
         let actions = Box::new(gtk4::Orientation::Vertical, 8);
         actions.append(&new);
         let show = Button::builder()
-            .label("Show Threads")
+            .label("Show Spaces")
             .halign(Align::Center)
-            .tooltip_text("Show existing threads (F9, Ctrl+Shift+B)")
+            .tooltip_text("Show the Spaces panel (F9, Ctrl+Shift+B)")
             .build();
         split
             .bind_property("show-sidebar", &show, "visible")
@@ -3862,7 +3862,16 @@ impl AgentTerminalWindow {
             .css_classes(["thread-sidebar"])
             .accessible_role(gtk4::AccessibleRole::Navigation)
             .build();
-        root.update_property(&[gtk4::accessible::Property::Label("Threads")]);
+        root.update_property(&[gtk4::accessible::Property::Label("Spaces")]);
+        let title = Label::builder()
+            .label("Spaces")
+            .halign(Align::Start)
+            .margin_top(8)
+            .margin_start(12)
+            .margin_end(12)
+            .css_classes(["heading"])
+            .build();
+        root.append(&title);
         let top = Box::builder()
             .orientation(Orientation::Horizontal)
             .spacing(6)
@@ -13864,6 +13873,14 @@ pub(super) mod tests {
 
         let (transcript, composer, field) = view.region_widgets().unwrap();
         let sidebar: gtk4::Widget = imp.sidebar.borrow().as_ref().unwrap().root.clone().upcast();
+        assert_eq!(
+            sidebar
+                .first_child()
+                .and_downcast::<Label>()
+                .map(|title| title.label().to_string())
+                .as_deref(),
+            Some("Spaces")
+        );
         let page = imp.page_of_thread(&thread).expect("the thread's page");
         let drawer = imp
             .with_page_tab(&page, |t| t.terminal.clone().upcast::<gtk4::Widget>())
@@ -13872,7 +13889,7 @@ pub(super) mod tests {
             .find(|w| w.has_css_class("terminal-drawer"))
             .expect("the drawer box");
         for (widget, role, name) in [
-            (&sidebar, gtk4::AccessibleRole::Navigation, "Threads"),
+            (&sidebar, gtk4::AccessibleRole::Navigation, "Spaces"),
             (&transcript, gtk4::AccessibleRole::Region, "Transcript"),
             (
                 &shelf,

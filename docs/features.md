@@ -370,7 +370,7 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   notification. See [Accessibility](reference.md#accessibility).
 - **Text Scale** sizes all the app's text, threads, sidebar, Settings, dialogs and terminals
   alike, live (Ctrl+= and Ctrl+-).
-- **F6 and Shift+F6** move between the thread list, the transcript, the message box, the
+- **F6 and Shift+F6** move between the Spaces panel, the transcript, the message box, the
   terminal drawer and the Changes panel (Ctrl+F6 and Ctrl+Shift+F6 from a terminal, whose
   program keeps F6); each is a named landmark for screen readers.
 - **Settings apply as you change them**, to every window, and are saved to

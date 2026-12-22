@@ -113,8 +113,9 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   Threads that are working,
   waiting for an approval, rate limited, running background work or whose work **ended on an
   error** sit above the folders in an **Active** section, most urgent first, each naming its
-  folder; a pinned thread that is also active is listed under Pinned only, keeps its badge, and
-  is counted in the Active header. A thread ends on an error when its last turn failed (a lost
+  folder. Below it, a **Spaces** section lists the other threads by folder. A pinned thread
+  that is also active is listed under Pinned only, keeps its badge, and is counted in the
+  Active header. A thread ends on an error when its last turn failed (a lost
   connection, a usage limit it did not wait out, a crash) or its agent stopped unexpectedly and
   did not start again: its row is tinted with a red **Error** badge whose tooltip says what
   went wrong, and it stays up, across restarts, until a turn completes in it or you pick
@@ -370,7 +371,7 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   notification. See [Accessibility](reference.md#accessibility).
 - **Text Scale** sizes all the app's text, threads, sidebar, Settings, dialogs and terminals
   alike, live (Ctrl+= and Ctrl+-).
-- **F6 and Shift+F6** move between the Spaces panel, the transcript, the message box, the
+- **F6 and Shift+F6** move between the thread list, the transcript, the message box, the
   terminal drawer and the Changes panel (Ctrl+F6 and Ctrl+Shift+F6 from a terminal, whose
   program keeps F6); each is a named landmark for screen readers.
 - **Settings apply as you change them**, to every window, and are saved to

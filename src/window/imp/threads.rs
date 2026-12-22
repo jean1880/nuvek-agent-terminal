@@ -3176,6 +3176,23 @@ pub(super) struct Sidebar {
     _usage: Rc<UsageIndicator>,
 }
 
+/// Builds the heading row of a sidebar section.
+fn section_header(text: &str, tooltip: &str, class: &str) -> gtk4::ListBoxRow {
+    gtk4::ListBoxRow::builder()
+        .activatable(false)
+        .selectable(false)
+        .css_classes(["folder-row", class])
+        .child(
+            &Label::builder()
+                .label(text)
+                .xalign(0.0)
+                .css_classes(["folder-label", "caption-heading"])
+                .tooltip_text(tooltip)
+                .build(),
+        )
+        .build()
+}
+
 /// Sets the sidebar toggle's tooltip and accessible name.
 fn set_toggle_words(toggle: &gtk4::ToggleButton, tooltip: &str) {
     toggle.set_tooltip_text(Some(tooltip));
@@ -3194,12 +3211,12 @@ mod toggle_name_tests {
     #[test]
     fn the_name_keeps_the_words_and_drops_the_key_hint() {
         assert_eq!(
-            toggle_name("Show or Hide Spaces (F9)"),
-            "Show or Hide Spaces"
+            toggle_name("Show or Hide Threads (F9)"),
+            "Show or Hide Threads"
         );
         assert_eq!(
-            toggle_name("Show Spaces (2 unread threads · F9)"),
-            "Show Spaces (2 unread threads)"
+            toggle_name("Show Threads (2 unread threads · F9)"),
+            "Show Threads (2 unread threads)"
         );
     }
 }
@@ -3402,10 +3419,10 @@ impl AgentTerminalWindow {
         if let Some(header) = self.header.borrow().as_ref() {
             let toggle = gtk4::ToggleButton::builder()
                 .icon_name("at-sidebar-show-symbolic")
-                .tooltip_text("Show or Hide Spaces (F9)")
+                .tooltip_text("Show or Hide Threads (F9)")
                 .active(split.shows_sidebar())
                 .build();
-            set_toggle_words(&toggle, "Show or Hide Spaces (F9)");
+            set_toggle_words(&toggle, "Show or Hide Threads (F9)");
             split
                 .bind_property("show-sidebar", &toggle, "active")
                 .bidirectional()
@@ -3694,7 +3711,7 @@ impl AgentTerminalWindow {
         if sidebar_shown {
             toggle.remove_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
-            set_toggle_words(&toggle, "Show or Hide Spaces (F9)");
+            set_toggle_words(&toggle, "Show or Hide Threads (F9)");
             return;
         }
         let (needs_attn, unread) = counts.unwrap_or((0, 0));
@@ -3703,22 +3720,22 @@ impl AgentTerminalWindow {
             toggle.add_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
             let text = match needs_attn {
-                1 => "Show Spaces (1 thread needs approval · F9)".to_string(),
-                n => format!("Show Spaces ({n} threads need approval · F9)"),
+                1 => "Show Threads (1 thread needs approval · F9)".to_string(),
+                n => format!("Show Threads ({n} threads need approval · F9)"),
             };
             set_toggle_words(&toggle, &text);
         } else if unread > 0 {
             toggle.remove_css_class("needs-attention");
             toggle.add_css_class("has-unread");
             let text = match unread {
-                1 => "Show Spaces (1 unread thread · F9)".to_string(),
-                n => format!("Show Spaces ({n} unread threads · F9)"),
+                1 => "Show Threads (1 unread thread · F9)".to_string(),
+                n => format!("Show Threads ({n} unread threads · F9)"),
             };
             set_toggle_words(&toggle, &text);
         } else {
             toggle.remove_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
-            set_toggle_words(&toggle, "Show or Hide Spaces (F9)");
+            set_toggle_words(&toggle, "Show or Hide Threads (F9)");
         }
     }
 
@@ -3744,7 +3761,7 @@ impl AgentTerminalWindow {
             .title("No thread open")
             .description(
                 "Start a new thread, or pick one from the sidebar.\n\
-                 Ctrl+Shift+T new thread · Ctrl+Shift+G new thread in an isolated worktree · F9 spaces",
+                 Ctrl+Shift+T new thread · Ctrl+Shift+G new thread in an isolated worktree · F9 threads",
             )
             .vexpand(true)
             .build();
@@ -3766,9 +3783,9 @@ impl AgentTerminalWindow {
         let actions = Box::new(gtk4::Orientation::Vertical, 8);
         actions.append(&new);
         let show = Button::builder()
-            .label("Show Spaces")
+            .label("Show Threads")
             .halign(Align::Center)
-            .tooltip_text("Show the Spaces panel (F9, Ctrl+Shift+B)")
+            .tooltip_text("Show existing threads (F9, Ctrl+Shift+B)")
             .build();
         split
             .bind_property("show-sidebar", &show, "visible")
@@ -3862,16 +3879,7 @@ impl AgentTerminalWindow {
             .css_classes(["thread-sidebar"])
             .accessible_role(gtk4::AccessibleRole::Navigation)
             .build();
-        root.update_property(&[gtk4::accessible::Property::Label("Spaces")]);
-        let title = Label::builder()
-            .label("Spaces")
-            .halign(Align::Start)
-            .margin_top(8)
-            .margin_start(12)
-            .margin_end(12)
-            .css_classes(["heading"])
-            .build();
-        root.append(&title);
+        root.update_property(&[gtk4::accessible::Property::Label("Threads")]);
         let top = Box::builder()
             .orientation(Orientation::Horizontal)
             .spacing(6)
@@ -4387,11 +4395,6 @@ impl AgentTerminalWindow {
             if rows.is_empty() {
                 continue;
             }
-            let header = gtk4::ListBoxRow::builder()
-                .activatable(false)
-                .selectable(false)
-                .css_classes(["folder-row", class])
-                .build();
             let counted = class == "active-section" && pinned_active > 0;
             let text = if counted {
                 format!("{label} (+{pinned_active} pinned)")
@@ -4404,15 +4407,7 @@ impl AgentTerminalWindow {
             } else {
                 tooltip
             };
-            header.set_child(Some(
-                &Label::builder()
-                    .label(&text)
-                    .xalign(0.0)
-                    .css_classes(["folder-label", "caption-heading"])
-                    .tooltip_text(tooltip)
-                    .build(),
-            ));
-            sidebar.list.append(&header);
+            sidebar.list.append(&section_header(&text, tooltip, class));
             keys.push(None);
             for row in rows {
                 let widget = self.section_row_widget(&row, now, &home);
@@ -4437,6 +4432,14 @@ impl AgentTerminalWindow {
                 sidebar.list.append(&divider);
                 keys.push(None);
             }
+        }
+        if has_groups {
+            sidebar.list.append(&section_header(
+                "Spaces",
+                "Your other threads, by folder",
+                "spaces-section",
+            ));
+            keys.push(None);
         }
         for group in groups {
             sidebar
@@ -12571,6 +12574,75 @@ pub(super) mod tests {
         imp.refresh_sidebar();
     }
 
+    /// Checks that the folders are listed under a Spaces heading, below Active.
+    pub(crate) fn folders_are_listed_under_spaces(window: &crate::window::AgentTerminalWindow) {
+        use agent_kit::store::ThreadSummary;
+        let imp = window.imp();
+        let ctx = glib::MainContext::ref_thread_default();
+        let was_visible = window.is_visible();
+        window.present();
+        assert!(crate::testutil::pump_until(&ctx, 10, || window.is_mapped()
+            && !imp.summaries_loading.get()));
+        let saved = imp.summaries.borrow().clone();
+        let thread = |id: &str, title: &str, exit: Option<Option<i32>>| ThreadSummary {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            cwd: "/tmp/spaces-project".to_owned(),
+            updated_at: now_ms(),
+            driver: Some("claude".to_owned()),
+            model: None,
+            unread: false,
+            archived: false,
+            pin_rank: None,
+            tags: Vec::new(),
+            error: agent_core::thread_error::ErrorMark { turn: None, exit },
+            unread_reports: 0,
+        };
+        *imp.summaries.borrow_mut() = Some(vec![
+            thread("spaces-active", "Broken build", Some(Some(1))),
+            thread("spaces-idle", "Older notes", None),
+        ]);
+        let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
+        let query = sidebar.search.text();
+        let headings = |search: &str| -> Vec<String> {
+            sidebar.search.set_text(search);
+            imp.refresh_sidebar();
+            let mut rows = Vec::new();
+            while let Some(row) = sidebar.list.row_at_index(rows.len() as i32) {
+                rows.push(row);
+            }
+            assert_eq!(
+                rows.len(),
+                sidebar.keys.borrow().len(),
+                "a key for each row"
+            );
+            rows.iter()
+                .filter(|row| row.has_css_class("folder-row"))
+                .filter_map(|row| {
+                    crate::testutil::label_texts(row.upcast_ref())
+                        .first()
+                        .cloned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            headings("Broken build"),
+            ["Active"],
+            "no folders, no heading"
+        );
+        assert_eq!(headings("Older notes"), ["Spaces", "/tmp/spaces-project"]);
+        assert_eq!(
+            headings("spaces-project"),
+            ["Active", "Spaces", "/tmp/spaces-project"]
+        );
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "sidebar-spaces");
+        sidebar.search.set_text(&query);
+        *imp.summaries.borrow_mut() = saved;
+        imp.refresh_sidebar();
+        window.set_visible(was_visible);
+    }
+
     /// Checks that a root's unread reports badge is drawn.
     pub(crate) fn a_roots_unread_reports_badge_is_drawn(
         window: &crate::window::AgentTerminalWindow,
@@ -13873,14 +13945,6 @@ pub(super) mod tests {
 
         let (transcript, composer, field) = view.region_widgets().unwrap();
         let sidebar: gtk4::Widget = imp.sidebar.borrow().as_ref().unwrap().root.clone().upcast();
-        assert_eq!(
-            sidebar
-                .first_child()
-                .and_downcast::<Label>()
-                .map(|title| title.label().to_string())
-                .as_deref(),
-            Some("Spaces")
-        );
         let page = imp.page_of_thread(&thread).expect("the thread's page");
         let drawer = imp
             .with_page_tab(&page, |t| t.terminal.clone().upcast::<gtk4::Widget>())
@@ -13889,7 +13953,7 @@ pub(super) mod tests {
             .find(|w| w.has_css_class("terminal-drawer"))
             .expect("the drawer box");
         for (widget, role, name) in [
-            (&sidebar, gtk4::AccessibleRole::Navigation, "Spaces"),
+            (&sidebar, gtk4::AccessibleRole::Navigation, "Threads"),
             (&transcript, gtk4::AccessibleRole::Region, "Transcript"),
             (
                 &shelf,

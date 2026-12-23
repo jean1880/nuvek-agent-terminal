@@ -33,6 +33,7 @@ fn path_to_open(dir: &str, path: &str) -> String {
 struct BaseSlot {
     state: RefCell<BaseState>,
     next: RefCell<Option<Rc<BaseSlot>>>,
+    at: Cell<i64>,
 }
 
 /// One turn, held after it ends.
@@ -92,13 +93,35 @@ fn off_main_snapshot_taker() -> BaselineTaker {
     })
 }
 
-/// Takes a worktree's baseline on a worker thread, a panic answering as an error.
-fn off_main_taker() -> BaselineTaker {
-    Rc::new(|toplevel| {
+/// Takes a worktree's baseline on a worker thread, one found after the session started from the commit it had out then, a panic answering as an error.
+fn off_main_taker(me: std::rc::Weak<ThreadDiffs>) -> BaselineTaker {
+    Rc::new(move |toplevel| {
+        let late = me
+            .upgrade()
+            .and_then(|d| d.worktree_from(&toplevel))
+            .filter(|from| from.late)
+            .map(|from| from.since);
         Box::pin(off_main("recording a worktree's state", move || {
+            if let Some(since) = late {
+                if let Some(commit) = agent_kit::git::worktree_commit_at(&toplevel, since)? {
+                    return Ok(Some(commit));
+                }
+            }
             agent_kit::git::take_worktree_baseline(&toplevel)
         }))
     })
+}
+
+/// Milliseconds since the epoch.
+pub(super) fn now_ms() -> i64 {
+    glib::real_time() / 1000
+}
+
+/// From when a worktree's baseline counts, and whether it was found only after the session had started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorktreeFrom {
+    pub since: i64,
+    pub late: bool,
 }
 
 const WORKTREE_BASES_AT_ONCE: usize = 4;
@@ -184,7 +207,9 @@ pub(super) struct ThreadDiffs {
     bases: RefCell<HashMap<String, Rc<BaseSlot>>>,
     current: RefCell<Option<Rc<BaseSlot>>>,
     session: RefCell<Option<Rc<BaseSlot>>>,
+    session_since: Cell<Option<i64>>,
     worktree_bases: RefCell<HashMap<PathBuf, Rc<BaseSlot>>>,
+    worktree_froms: RefCell<HashMap<PathBuf, WorktreeFrom>>,
     worktree_queue: RefCell<BaselineQueue<SnapshotJob>>,
     turn_snapshots: RefCell<HashMap<PathBuf, TurnSnapshots>>,
     turn_epoch: Cell<u64>,
@@ -208,11 +233,13 @@ impl ThreadDiffs {
             bases: RefCell::default(),
             current: RefCell::default(),
             session: RefCell::default(),
+            session_since: Cell::new(None),
             worktree_bases: RefCell::default(),
+            worktree_froms: RefCell::default(),
             worktree_queue: RefCell::new(BaselineQueue::new(WORKTREE_BASES_AT_ONCE)),
             turn_snapshots: RefCell::default(),
             turn_epoch: Cell::new(0),
-            worktree_taker: RefCell::new(off_main_taker()),
+            worktree_taker: RefCell::new(off_main_taker(me.clone())),
             turn_taker: RefCell::new(off_main_snapshot_taker()),
             settle_waiters: RefCell::default(),
             in_turn: Cell::new(false),
@@ -242,6 +269,7 @@ impl ThreadDiffs {
             return;
         }
         let slot = Rc::new(BaseSlot::default());
+        slot.at.set(now_ms());
         if let Some(previous) = self.current.replace(Some(slot.clone())) {
             *previous.next.borrow_mut() = Some(slot.clone());
         }
@@ -252,6 +280,7 @@ impl ThreadDiffs {
                 .is_none_or(|s| !s.pending() && s.ready().is_none())
             {
                 *session = Some(slot.clone());
+                self.session_since.set(Some(slot.at.get()));
             }
         }
         self.snapshot_worktrees_for_turn();
@@ -304,6 +333,29 @@ impl ThreadDiffs {
         }
     }
 
+    /// From when the baseline of the noted worktree at `toplevel` counts.
+    pub(super) fn worktree_from(&self, toplevel: &Path) -> Option<WorktreeFrom> {
+        self.worktree_froms.borrow().get(toplevel).copied()
+    }
+
+    /// Records from when a worktree's baseline counts: a lease's from always, one found late from the session's start, otherwise now.
+    fn set_worktree_from(&self, toplevel: &Path, lease: bool) {
+        let from = match self.session_since.get() {
+            _ if lease => WorktreeFrom {
+                since: i64::MIN,
+                late: false,
+            },
+            Some(since) => WorktreeFrom { since, late: true },
+            None => WorktreeFrom {
+                since: now_ms(),
+                late: false,
+            },
+        };
+        self.worktree_froms
+            .borrow_mut()
+            .insert(toplevel.to_path_buf(), from);
+    }
+
     /// Records each worktree's first baseline: a lease's base commit at once (even over a pending snapshot), otherwise a snapshot off the main thread.
     pub(super) fn note_worktrees(&self, worktrees: Vec<(PathBuf, Option<String>)>) {
         if self.remote {
@@ -318,12 +370,14 @@ impl ThreadDiffs {
             let known = self.worktree_bases.borrow().get(&toplevel).cloned();
             if let Some(slot) = known {
                 if let Some(rev) = commit.filter(|_| slot.pending()) {
+                    self.set_worktree_from(&toplevel, true);
                     *slot.state.borrow_mut() = BaseState::Ready(TurnBase { toplevel, rev });
                     self.wake_settled();
                 }
                 continue;
             }
             let slot = Rc::new(BaseSlot::default());
+            self.set_worktree_from(&toplevel, commit.is_some());
             if let Some(rev) = commit {
                 *slot.state.borrow_mut() = BaseState::Ready(TurnBase {
                     toplevel: toplevel.clone(),
@@ -365,6 +419,9 @@ impl ThreadDiffs {
                         last: None,
                     });
                 }
+            }
+            if let Some(entry) = self.turn_snapshots.borrow().get(&toplevel) {
+                entry.current.start.at.set(now_ms());
             }
             start.extend(
                 self.worktree_queue
@@ -476,6 +533,9 @@ impl ThreadDiffs {
             };
             let current = me.upgrade().is_none_or(|d| d.turn_job_current(&job));
             if slot.pending() {
+                if matches!(job, SnapshotJob::TurnEnd(..)) {
+                    slot.at.set(now_ms());
+                }
                 *slot.state.borrow_mut() = if current {
                     state
                 } else {

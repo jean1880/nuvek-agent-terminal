@@ -9,6 +9,8 @@ pub const NOTHING_RECORDED: &str = "Nothing recorded for this worktree yet";
 pub const NO_LAST_TURN: &str = "No snapshot was taken of this worktree when the last turn started";
 pub const WORKTREE_BASE_REF_ROOT: &str = "refs/agent-terminal/worktree-base";
 
+const MAX_REFLOG_ENTRIES: &str = "1000";
+
 /// The ref that keeps worktree baseline `commit` from garbage collection until pruned by age.
 pub fn worktree_base_ref(commit: &str) -> String {
     format!("{WORKTREE_BASE_REF_ROOT}/{commit}")
@@ -66,6 +68,49 @@ pub fn take_worktree_baseline(toplevel: &Path) -> Result<Option<String>, String>
         Some(tree) => keep(&repo, &tree).map(Some),
         None => Ok(None),
     }
+}
+
+/// The commit the worktree at `toplevel` had out at `since_ms`, or the first it had out when it is newer; `None` outside a repository or with no reflog.
+pub fn worktree_commit_at(toplevel: &Path, since_ms: i64) -> Result<Option<String>, String> {
+    let Some(repo) = repo_at(toplevel)? else {
+        return Ok(None);
+    };
+    if repo.head.is_none() {
+        return Ok(None);
+    }
+    let log = git_raw(
+        &repo.toplevel,
+        [
+            "log",
+            "-g",
+            "-n",
+            MAX_REFLOG_ENTRIES,
+            "--date=unix",
+            "--format=%H %gd",
+            "HEAD",
+            "--",
+        ],
+        &[],
+        QUERY_TIMEOUT_SECS,
+    )?;
+    Ok(commit_at(&String::from_utf8_lossy(&log), since_ms / 1000))
+}
+
+/// The commit of the newest reflog line not after `since`, else that of the oldest line.
+fn commit_at(log: &str, since: i64) -> Option<String> {
+    let entries = log.lines().filter_map(|line| {
+        let (commit, place) = line.split_once(' ')?;
+        let at: i64 = place.split_once("@{")?.1.strip_suffix('}')?.parse().ok()?;
+        crate::filediff::is_object_id(commit).then_some((commit, at))
+    });
+    let mut oldest = None;
+    for (commit, at) in entries {
+        oldest = Some(commit.to_owned());
+        if at <= since {
+            break;
+        }
+    }
+    oldest
 }
 
 /// Snapshots the worktree at `toplevel` as a bare tree id, writing no ref; `None` outside a repository or when git is busy.
@@ -234,6 +279,25 @@ mod tests {
             sh(main.path(), &["rev-parse", &worktree_base_ref(&base)]),
             base
         );
+    }
+
+    #[test]
+    fn a_worktree_found_late_starts_at_the_commit_it_had_out_then() {
+        let Some(main) = repo() else { return };
+        let parent = tempfile::tempdir().unwrap();
+        let wt = linked(main.path(), parent.path(), "side");
+        let made = sh(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            worktree_commit_at(&wt, 0).unwrap().as_deref(),
+            Some(made.as_str())
+        );
+        let (one, two, three) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        let log = format!("{three} HEAD@{{300}}\n{two} HEAD@{{200}}\n{one} HEAD@{{100}}\n");
+        assert_eq!(commit_at(&log, 250).as_deref(), Some(two.as_str()));
+        assert_eq!(commit_at(&log, 300).as_deref(), Some(three.as_str()));
+        assert_eq!(commit_at(&log, 50).as_deref(), Some(one.as_str()));
+        assert_eq!(commit_at("", 50), None);
+        assert_eq!(worktree_commit_at(parent.path(), 0).unwrap(), None);
     }
 
     #[test]

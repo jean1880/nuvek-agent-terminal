@@ -1,13 +1,11 @@
-use crate::git::{discover, git_installed, git_raw, QUERY_TIMEOUT_SECS};
-use agent_core::event::{Envelope, Event, ItemKind};
+use crate::git::discover;
+use agent_core::event::{Envelope, Event, ItemKind, ItemStatus};
 use agent_core::session_worktrees::{
     claude_isolation_paths, merge, worktree_add_targets, worktree_add_targets_argv, Candidate,
     SessionWorktrees, Source,
 };
 use serde_json::Value;
 use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const MAX_EDITED_DIRS: usize = 200;
@@ -35,41 +33,6 @@ pub struct SessionInputs {
     pub threads: Vec<ThreadEvents>,
     pub workers_left_out: usize,
     pub events_cut: bool,
-}
-
-/// Every worktree of the repository `dir` belongs to that exists on disk and is not prunable.
-pub fn linked_worktrees(dir: &Path) -> Vec<PathBuf> {
-    if !git_installed() {
-        return Vec::new();
-    }
-    let Ok(stdout) = git_raw(
-        dir,
-        ["worktree", "list", "--porcelain"],
-        &[],
-        QUERY_TIMEOUT_SECS,
-    ) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for block in stdout
-        .split(|b| *b == b'\n')
-        .collect::<Vec<_>>()
-        .split(|l| l.is_empty())
-    {
-        let path = block
-            .iter()
-            .find_map(|line| line.strip_prefix(b"worktree "))
-            .map(|p| PathBuf::from(OsStr::from_bytes(p)));
-        let skipped = block
-            .iter()
-            .any(|line| line.starts_with(b"prunable") || *line == b"bare");
-        if let Some(path) = path {
-            if !skipped && path.is_dir() {
-                out.push(path);
-            }
-        }
-    }
-    out
 }
 
 /// The toplevel of the repository `dir` is in, when `dir` exists.
@@ -132,7 +95,56 @@ fn created_targets(input: &Value, base: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn edited_paths(input: &Value, base: &Path) -> Vec<PathBuf> {
+/// The folder a tool call's relative paths start from: the one its input names, else `cwd`.
+pub(crate) fn item_base(input: &Value, cwd: &Path) -> PathBuf {
+    ["cwd", "Cwd", "workdir"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .filter(|c| Path::new(c).is_absolute())
+        .map_or_else(|| cwd.to_path_buf(), PathBuf::from)
+}
+
+/// The items of `events` that did nothing: a refused or failed one, a command only when git says it is fatal.
+fn items_without_effect(events: &[Envelope]) -> HashSet<&str> {
+    let mut commands: HashSet<&str> = HashSet::new();
+    let mut out = HashSet::new();
+    for envelope in events {
+        let Some(item) = envelope.item.as_deref() else {
+            continue;
+        };
+        match &envelope.event {
+            Event::ItemStarted {
+                kind: ItemKind::Command | ItemKind::Tool,
+                ..
+            } => {
+                commands.insert(item);
+            }
+            Event::ItemCompleted {
+                status,
+                output,
+                error,
+            } => {
+                let fatal = [output, error]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.contains("fatal:"));
+                let nothing = match status {
+                    ItemStatus::Completed | ItemStatus::Interrupted => false,
+                    ItemStatus::Declined => true,
+                    ItemStatus::Failed => !commands.contains(item) || fatal,
+                };
+                if nothing {
+                    out.insert(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The files an edit's input names, relative ones from `base`.
+pub(crate) fn edited_paths(input: &Value, base: &Path) -> Vec<PathBuf> {
     const KEYS: &[&str] = &[
         "file_path",
         "FilePath",
@@ -175,7 +187,13 @@ fn thread_paths(thread: &ThreadEvents, own_dir: &Path) -> (Vec<PathBuf>, Vec<Pat
             }
         }
     };
+    let without_effect = items_without_effect(&thread.events);
+    let mut subagents: HashSet<&str> = HashSet::new();
     for envelope in &thread.events {
+        let item = envelope.item.as_deref().unwrap_or_default();
+        if without_effect.contains(item) {
+            continue;
+        }
         match &envelope.event {
             Event::SessionStarted { cwd: Some(c), .. } if Path::new(c).is_absolute() => {
                 cwd = PathBuf::from(c);
@@ -185,21 +203,19 @@ fn thread_paths(thread: &ThreadEvents, own_dir: &Path) -> (Vec<PathBuf>, Vec<Pat
                 input: Some(input),
                 ..
             } => {
-                let base = ["cwd", "Cwd", "workdir"]
-                    .iter()
-                    .find_map(|k| input.get(*k).and_then(Value::as_str))
-                    .filter(|c| Path::new(c).is_absolute())
-                    .map_or_else(|| cwd.clone(), PathBuf::from);
+                let base = item_base(input, &cwd);
                 match kind {
                     ItemKind::FileChange => add(&mut edited, edited_paths(input, &base)),
                     ItemKind::Command | ItemKind::Tool => {
                         add(&mut created, created_targets(input, &base));
                     }
+                    ItemKind::Subagent => {
+                        subagents.insert(item);
+                    }
                     _ => {}
                 }
-                add(&mut created, claude_isolation_paths(&input.to_string()));
             }
-            Event::ItemCompleted { output, error, .. } => {
+            Event::ItemCompleted { output, error, .. } if subagents.contains(item) => {
                 for text in [output, error].into_iter().flatten() {
                     add(&mut created, claude_isolation_paths(text));
                 }
@@ -210,7 +226,7 @@ fn thread_paths(thread: &ThreadEvents, own_dir: &Path) -> (Vec<PathBuf>, Vec<Pat
     (edited, created)
 }
 
-/// Every worktree the thread's session touched: its own folder, that repository's linked worktrees, its workers' leases, repositories its edits reached and worktrees it created.
+/// Every worktree the thread's session touched: its own folder, its workers' leases, repositories its edits reached and worktrees it created.
 pub fn resolve(own_dir: &Path, inputs: &SessionInputs) -> SessionWorktrees {
     let mut candidates = Vec::new();
     let own_top = enclosing_toplevel(own_dir);
@@ -219,14 +235,6 @@ pub fn resolve(own_dir: &Path, inputs: &SessionInputs) -> SessionWorktrees {
             path: top.clone(),
             source: Source::Own,
         });
-        for path in linked_worktrees(top) {
-            if let Some(top) = toplevel_itself(&path) {
-                candidates.push(Candidate {
-                    path: top,
-                    source: Source::Linked,
-                });
-            }
-        }
     }
     for worker in &inputs.workers {
         let Some((path, base_commit)) = lease_of(&worker.workspace_json) else {
@@ -282,8 +290,6 @@ pub fn resolve(own_dir: &Path, inputs: &SessionInputs) -> SessionWorktrees {
 mod tests {
     use super::*;
     use crate::test_support::{git, git_or_skip, init_repo_at};
-    use agent_core::event::Event;
-    use agent_core::event::ItemStatus;
     use serde_json::json;
 
     fn real(path: &Path) -> PathBuf {
@@ -338,56 +344,45 @@ mod tests {
     }
 
     #[test]
-    fn linked_worktrees_lists_each_and_skips_prunable_ones() {
+    fn an_edit_or_worktree_that_did_not_happen_lists_nothing() {
         if !git_or_skip() {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let main = repo(tmp.path(), "main");
-        let keep = real(tmp.path()).join("keep");
-        let gone = real(tmp.path()).join("gone");
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "keep",
-                keep.to_str().unwrap(),
-            ],
-        );
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "gone",
-                gone.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(
-            linked_worktrees(&keep),
-            [main.clone(), gone.clone(), keep.clone()]
-        );
-        std::fs::remove_dir_all(&gone).unwrap();
-        assert_eq!(linked_worktrees(&main), [main.clone(), keep]);
-        assert!(linked_worktrees(&real(tmp.path()).join("missing")).is_empty());
+        let base = real(tmp.path());
+        let main = repo(&base, "main");
+        let refused = repo(&base, "refused");
+        let failed = repo(&base, "failed");
+        let taken = repo(&base, "taken");
+        let made = repo(&base, "made");
+        let mentioned = repo(&main, ".claude/worktrees/agent-other");
+        let done = |id: &str, status, output: &str| {
+            Envelope::item_completed(id, status, Some(output), None)
+        };
+        let events = [
+            edit("e1", &refused.join("a.txt")),
+            done("e1", ItemStatus::Declined, ""),
+            edit("e2", &failed.join("a.txt")),
+            done("e2", ItemStatus::Failed, "no match"),
+            command("c1", &format!("git worktree add {}", taken.display())),
+            done("c1", ItemStatus::Failed, "fatal: already exists"),
+            command(
+                "c2",
+                &format!("git worktree add {} && false", made.display()),
+            ),
+            done("c2", ItemStatus::Failed, "exit code 1"),
+            command("c3", "git worktree list"),
+            done(
+                "c3",
+                ItemStatus::Completed,
+                &format!("{} abc", mentioned.display()),
+            ),
+        ];
+        assert_eq!(paths(&resolve(&main, &inputs(&[], &events))), [main, made]);
     }
 
     #[test]
-    fn linked_worktrees_of_a_plain_folder_is_empty() {
-        if !git_or_skip() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(linked_worktrees(tmp.path()).is_empty());
-    }
-
-    #[test]
-    fn resolve_finds_own_linked_worker_edited_and_created() {
+    fn resolve_finds_own_worker_edited_and_created_but_not_a_merely_linked_one() {
         if !git_or_skip() {
             return;
         }
@@ -479,27 +474,20 @@ mod tests {
         assert_eq!(found.left_out, 0);
         assert_eq!(
             paths(&found),
-            [
-                main.clone(),
-                lease.clone(),
-                linked.clone(),
-                made.clone(),
-                elsewhere.clone()
-            ]
+            [main.clone(), lease.clone(), elsewhere.clone(), made.clone()],
+            "{} is only linked",
+            linked.display()
         );
-        assert_eq!(found.list[0].sources, [Source::Own, Source::Linked]);
+        assert_eq!(found.list[0].sources, [Source::Own]);
         assert_eq!(
             found.list[1].sources,
-            [
-                Source::Linked,
-                Source::Worker {
-                    name: "reviewer".into(),
-                    base_commit: Some("abc123".into())
-                }
-            ]
+            [Source::Worker {
+                name: "reviewer".into(),
+                base_commit: Some("abc123".into())
+            }]
         );
-        assert_eq!(found.list[3].sources, [Source::Linked, Source::Created]);
-        assert_eq!(found.list[4].sources, [Source::Edited]);
+        assert_eq!(found.list[2].sources, [Source::Edited]);
+        assert_eq!(found.list[3].sources, [Source::Created]);
     }
 
     #[test]

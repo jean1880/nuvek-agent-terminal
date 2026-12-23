@@ -14,8 +14,8 @@ pub use fork::{
     FORK_REF_ROOT,
 };
 pub use worktree_base::{
-    take_worktree_baseline, take_worktree_snapshot, worktree_base_ref, worktree_diff,
-    worktree_stat, WORKTREE_BASE_REF_ROOT,
+    take_worktree_baseline, take_worktree_snapshot, worktree_base_ref, worktree_commit_at,
+    worktree_diff, worktree_stat, WORKTREE_BASE_REF_ROOT,
 };
 
 pub const QUERY_TIMEOUT_SECS: u64 = 5;

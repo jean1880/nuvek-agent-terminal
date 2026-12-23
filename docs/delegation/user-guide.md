@@ -73,6 +73,31 @@ and a signed-out agy never. The same usage, without any account details, is kept
 lists each enabled Local server with a headroom probe by profile id: `headroom`, `load`, the
 last `value` read, `low_below`, `read_at` and `probe_failed` (never the probe's command).
 
+A sub-agent's messages wait in its parent's inbox. When a run finishes, the parent gets its
+final summary (the text after its last tool call), not the commentary along the way, which stays
+in the sub-agent's own transcript. A run that fails, a process that dies and a usage limit each
+leave one failure message saying why, and a sub-agent can send a question, a progress report or
+a notice that it is blocked. Every tool reply tells the parent how many messages it has not read,
+questions first. The parent can read only its messages, unread or newest first, and mark what it
+was shown as read, or sleep until a new message arrives.
+
+A message can also wake its parent: Agent Terminal starts a turn in it, shown in the thread as a
+notice, which says what waits and who sent it. The parent decides this for each sub-agent it
+starts, and can change it later:
+
+| `wake` | What starts a turn in the parent |
+|---|---|
+| `needs_me` (default) | A question, a blocked notice, a failure, a dead process or a usage limit |
+| `all` | Those, and every finished run |
+| `none` | Nothing: the parent collects the results itself |
+
+Each wake is a turn that rereads the parent's context, so it costs tokens. A progress report never
+wakes anyone, nor does a sub-agent waiting for you to approve something: that card is yours. A
+busy parent is woken after its turn ends, once for everything still unread, and not at all if it
+has read those messages by then. A thread you stopped is not woken until you write to it again,
+one waiting for its usage limit is woken once it works again, and a thread that is not open is
+not opened: it is woken when you next open it.
+
 Children appear beside native workers in the activity panel. Select one to inspect its
 activity, transcript, messages, approvals and file changes. Its provider, requested
 model and reported model are distinguished. Effort is shown with its evidence;

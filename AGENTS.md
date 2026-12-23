@@ -265,7 +265,11 @@ Architectural mandates, standards, and workflows for this codebase.
     before another query does); and `threads_pinned` indexes pinned threads, its WHERE term
     repeated in `RENUMBER_PINS_SQL`.
     Schema v13 loosens `delegation_workers.depth` to 0–255 in place (`store/schema_v13.rs`:
-    the stored table text edited under `writable_schema`, no rebuild). Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
+    the stored table text edited under `writable_schema`, no rebuild). Schema v14
+    (`store/schema_v14.rs`) admits the `blocked` and `failure` message kinds the same way and adds
+    `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
+    upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
+    inbox reads through. Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
@@ -778,19 +782,48 @@ Architectural mandates, standards, and workflows for this codebase.
   start-up, and only against the file store (an in-memory or demo store knows no thread's images).
   "Open in Image Viewer" hands another app a private copy under `$XDG_RUNTIME_DIR/agent-terminal/
   open`, removed at quit. No image is ever fetched from the network.
-- **The app never prompts a parent for its sub-agents**: agents run unmonitored. A child's
-  finished run, failure or message to its parent goes to the parent's mailbox and the child's
-  page, and nothing more: no turn is started in the root, no notice is posted in its thread, no
-  news rides on the user's next message, and no timer reports a long run. A parent learns of
-  its children only by calling `cross_agent_wait` or `cross_agent_read`, and the tool
-  descriptions say so. A run is never stopped for its length. Do not add a path that starts a
-  root's turn on a child's behalf; `root_tests::an_idle_root_is_never_prompted_by_its_childs_result_or_report`
-  guards it. The one sign shown to the user, never the agent, is the root's sidebar badge
+- **A parent chooses which of a child's messages wake it**: everything a child has to say goes to
+  its parent's mailbox: a finished run's final summary (`publish.rs`: the assistant text after
+  the last tool call, else the last there was, its end kept when it is too long; the commentary
+  stays in the child's transcript), what it sends (`report`, `question`, `reply`, `blocked`, the
+  last to a parent only) and exactly one app-written `failure` for a failed run, a dead process or
+  a usage limit (`report_trouble`; `MessageKind::Failure` cannot be sent by an agent). `wake` on
+  `cross_agent_spawn`, or later on `cross_agent_send` from the direct parent alone
+  (`wake_not_parent` otherwise), decides which of them start a turn in an idle parent
+  (`agent_core::delegation::wake::WakePolicy`): `needs_me` (the default, and what an unreadable
+  stored value reads as: question, blocked, failure), `all` (finished runs too) or `none`. A
+  progress report never wakes, a child waiting on the user's approval sends nothing, and a closed
+  child's messages wake nobody. It decides waking only: every message is stored and counted.
+  `src/delegation/wake.rs` is the one path that starts such a turn. `schedule_wake(parent)`, asked
+  for when a message commits or is shown, a turn or run ends, a session attaches or starts, a
+  revocation commits, and by the window's minute sweep (`wake_parents`), reads the unread messages
+  from the store (`Store::delegation_inbox`) and judges the setting then, not when the message
+  arrived; nothing pending is kept only in memory. `woken_seq`, on the parent's row, is the newest
+  message it was woken for: the same messages never start a second turn, and those that came
+  while it was busy start one turn together. The prompt (`wake_prompt`) gives counts, kinds and
+  redacted names, never a message's text, and is stored and shown as a notice, never as the user's
+  message. A root's goes through `ChatSession::wake_for_inbox` (`TurnPurpose::InboxWake`), which
+  starts a gone process again; a worker's is a run of its own (`InputSource::Wake`, with no
+  stored operation, so nothing records a dispatch for it). Never into a running turn, never a root
+  the user stopped (nor a worker under it) until they speak, one waiting for its usage limit, or
+  one closed, revoking, transferring or with a switch or start pending; never a worker whose last
+  run was cancelled or failed; and a thread that is not open is not opened. A run is never stopped
+  for its length, and no timer reports a long one. Do not add another path that starts a parent's
+  turn on a child's behalf; `supervisor::tests::wake_tests` guard this one. The sign shown to the
+  user is the root's sidebar badge
   (`ThreadSummary::unread_reports`): how many of those messages no read or wait of the root has
   shown it (`presented_at` unset), read by the summary query, so nothing is stored. The
   supervisor asks for it again through `AppServices::reports_changed`, once per pass of the
   main loop, when a message to a root commits (a send, a run's result) or a page shows a root its
   messages (`root_tests::a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_shown`).
+  Every tool reply carries `unread` (total, questions, and at most `MAX_UNREAD_LISTED` ids,
+  questions first), read after the call and leaving out the messages that reply itself carries;
+  null when it cannot be read. Pages and lists leave `UNREAD_RESERVE` of the output budget for it.
+  `messages_only` makes `cross_agent_read` and `cross_agent_wait` cover the caller's inbox alone
+  (messages from its direct children), with a cursor of its own that starts at the messages not
+  acknowledged; `order` lists the whole inbox, and `mark_all_read` marks exactly what the reply
+  carried, only once that reply was delivered, once per idempotency key (a replay returns the same
+  messages). `supervisor::tests::inbox_tests` prove these.
   Root-to-descendant messages (direct child or deeper descendant, such as root → grandchild) are
   classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling). Peer
   messages (`Direction::Peer`) go between any two non-root workers under the same

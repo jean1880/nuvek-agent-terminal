@@ -128,8 +128,8 @@ impl ToolName {
             ToolName::CrossAgentSend => {
                 "agent-terminal cross-agent delegation: send a message to a child worker or \
                  descendant (instruction or reply; root to any descendant), to your parent \
-                 (report, question, reply, or blocked when you cannot go on without it), or to another non-root worker in the same root's \
-                 tree (instruction, report, question or reply; your mode is the ceiling, an \
+                 (report, question, reply, or blocked when you cannot go on without it), or to \
+                 another non-root worker in the same root's tree (instruction, report, question or reply; your mode is the ceiling, an \
                  instruction also requires your effective capabilities to cover the recipient's, \
                  and the recipient's parent sees it via cross_agent_read/wait on its child; \
                  non-direct descendants cannot \

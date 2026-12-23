@@ -23,11 +23,12 @@ use agent_core::delegation::page::{
     assemble, decode_cursor, encode_cursor, CursorPayload, PageFilter, PageParts, PageUnit,
     Reservation, UnitKind,
 };
+use agent_core::delegation::wake::WakePolicy;
 use agent_core::delegation::wire::{
     fit_summary, AckOutcome, AckRejection, CancelReceipt, CancelState, CloseReceipt, CloseState,
-    DelegationStatusCode, Delivery, EventCategory, MutationReceipt, PageEvent, PageMessage,
-    SendReceipt, SpawnAuthority, SpawnReceipt, SpawnState, StateRef, Target, ToolRequest, Warning,
-    WorkerSummary, WorkspaceInfo, MAX_RECEIPT_BYTES, MAX_WARNINGS,
+    DelegationStatusCode, Delivery, EventCategory, InboxOrder, MutationReceipt, PageEvent,
+    PageMessage, SendReceipt, SpawnAuthority, SpawnReceipt, SpawnState, StateRef, Target,
+    ToolRequest, Warning, WorkerSummary, WorkspaceInfo, MAX_RECEIPT_BYTES, MAX_WARNINGS,
 };
 use agent_core::delegation::API_VERSION;
 use agent_core::event::{Envelope, Event, ItemStatus, TurnState, WorkerState};
@@ -41,6 +42,7 @@ use serde_json::{json, Value};
 use super::delegation::{
     EventLinkRow, MessageRow, NativeAliasRow, OperationRow, RootRow, RunRow, WorkerRow,
 };
+use super::delegation_inbox::inbox_cursor;
 use super::spend::turn_usage;
 use super::{Result, Store, StoreError};
 
@@ -79,12 +81,12 @@ impl<T> DurableOutcome<T> {
 }
 
 /// The serde (snake case) name of a unit enum value.
-fn name_of<T: Serialize>(v: &T) -> String {
+pub(super) fn name_of<T: Serialize>(v: &T) -> String {
     agent_core::serde_name::name_of(v).unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// A stored enum value read back.
-fn parse_name<T: DeserializeOwned>(what: &str, s: &str) -> Result<T> {
+pub(super) fn parse_name<T: DeserializeOwned>(what: &str, s: &str) -> Result<T> {
     agent_core::serde_name::parse_strict(s)
         .map_err(|_| StoreError::Failed(format!("stored {what} `{s}` is not one this build knows")))
 }
@@ -106,7 +108,7 @@ fn run_id(s: &str) -> Result<RunId> {
     parse_id("run", s, RunId::parse)
 }
 
-fn message_id(s: &str) -> Result<MessageId> {
+pub(super) fn message_id(s: &str) -> Result<MessageId> {
     parse_id("message", s, MessageId::parse)
 }
 
@@ -129,7 +131,7 @@ pub fn key_and_epoch(req: &ToolRequest) -> Option<(&IdempotencyKey, Option<u64>)
         ToolRequest::Send(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
         ToolRequest::Cancel(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
         ToolRequest::Close(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
-        ToolRequest::Read(r) if r.acknowledge.is_some() => r
+        ToolRequest::Read(r) if r.acknowledge.is_some() || r.marks_all() => r
             .idempotency_key
             .as_ref()
             .map(|k| (k, r.expected_authority_epoch)),
@@ -334,6 +336,9 @@ pub struct PageQuery {
     pub filter: PageFilter,
     pub scope: Vec<WorkerId>,
     pub after: Option<Cursor>,
+    pub order: Option<InboxOrder>,
+    pub only: Option<Vec<MessageId>>,
+    pub mark_read: bool,
     pub max_events: u32,
     pub max_bytes: u32,
     pub snapshot: Option<Value>,
@@ -521,6 +526,8 @@ impl Store {
             last_activity: None,
             created_at: now,
             updated_at: now,
+            wake: name_of(&WakePolicy::default()),
+            woken_seq: 0,
         };
         self.insert_delegation_root(&row, &w)?;
         Ok(RootHandle { root, worker })
@@ -743,6 +750,8 @@ impl Store {
             last_activity: None,
             created_at: now,
             updated_at: now,
+            wake: name_of(&req.wake.unwrap_or_default()),
+            woken_seq: 0,
         })?;
         self.insert_delegation_run(&RunRow {
             id: run.to_string(),
@@ -798,6 +807,7 @@ impl Store {
                 can_spawn: agent_core::delegation::authority::can_spawn(depth),
                 depth,
             },
+            wake: req.wake.unwrap_or_default(),
         };
         Ok(Ok(Effect {
             receipt: serde_json::to_value(&full)?,
@@ -849,6 +859,13 @@ impl Store {
         if !kind_allowed(direction, req.kind) {
             return Ok(Err(ToolError::invalid("kind", "direction")));
         }
+        if req.wake.is_some() && recipient.parent_id.as_deref() != Some(principal.id.as_str()) {
+            return Ok(Err(ToolError::new(
+                ErrorCode::AuthorityDenied,
+                "only a worker's direct parent may set its wake",
+            )
+            .with_detail("reason", "wake_not_parent")));
+        }
         if recipient.state == name_of(&WorkerState::Closed) {
             return Ok(Err(ToolError::new(
                 ErrorCode::WorkerClosed,
@@ -883,6 +900,9 @@ impl Store {
             }
         }
         let message = self.new_message_id()?;
+        if let Some(wake) = req.wake {
+            self.set_delegation_worker_wake(&recipient.id, wake)?;
+        }
         let row = MessageRow {
             id: message.to_string(),
             root_id: root.id.clone(),
@@ -2146,7 +2166,14 @@ impl Store {
         let mut units: Vec<PageUnit> = Vec::new();
         let mut json_sum = snapshot.as_ref().map_or(0, json_len);
         let mut transport_sum = 0usize;
-        {
+        let inbox = if q.filter.messages_only {
+            let mut inbox = self.inbox_units(q, &root.id, last)?;
+            units = std::mem::take(&mut inbox.units);
+            Some(inbox)
+        } else {
+            None
+        };
+        if inbox.is_none() {
             let limit = i64::from(q.max_events).saturating_add(1);
             let seqs = self.page_seqs(
                 &root.id,
@@ -2185,16 +2212,27 @@ impl Store {
             })
         };
         let render = |parts: &PageParts<'_>| {
-            json!({
+            let at = match &inbox {
+                None => parts.last_seq.unwrap_or(last),
+                Some(inbox) => {
+                    let shown = parts.messages.iter().filter_map(|m| m["seq"].as_u64());
+                    inbox_cursor(q, last, inbox, shown.max(), parts.truncated)
+                }
+            };
+            let mut page = json!({
                 "api_version": API_VERSION,
                 "snapshot": parts.snapshot,
                 "events": parts.events,
                 "messages": parts.messages,
-                "next_cursor": cursor_at(parts.last_seq.unwrap_or(last)),
+                "next_cursor": cursor_at(at),
                 "truncated": parts.truncated,
                 "epoch_changed": false,
                 "ack": q.ack,
-            })
+            });
+            if q.mark_read {
+                page["marked_read"] = json!(parts.messages.len());
+            }
+            page
         };
         let envelope = Reservation::max_envelope(&json!({
             "api_version": API_VERSION,
@@ -2205,6 +2243,7 @@ impl Store {
             "truncated": true,
             "epoch_changed": true,
             "ack": q.ack,
+            "marked_read": u64::MAX,
         }));
         let assembled = match assemble(
             envelope,
@@ -2253,7 +2292,7 @@ impl Store {
     }
 
     /// The page unit of one seq for this filter, or `None` if it is not in it.
-    fn page_unit(
+    pub(super) fn page_unit(
         &self,
         seq: i64,
         scope: &HashSet<&str>,
@@ -2425,6 +2464,84 @@ impl Store {
                 }),
             }
         }
+        let receipt =
+            self.record_ack(&principal, &root, read, &canonical, acknowledged, rejected)?;
+        Ok(Ok(AckResult::New(receipt)))
+    }
+
+    /// Returns what an earlier `mark_all_read` with this key marked, if it was used before.
+    pub fn delegation_read_marks(&self, a: &AckRequest) -> Result<Verdict<Option<Vec<MessageId>>>> {
+        let principal = self.worker_row(&a.principal)?;
+        let root = self.root_row(&principal.root_id)?;
+        let outcome =
+            match self.idempotency_front(&principal, &root, &a.request, &HashSet::new())? {
+                Front::New { .. } => return Ok(Ok(None)),
+                Front::Done(Err(e)) => return Ok(Err(e)),
+                Front::Done(Ok(outcome)) => outcome,
+            };
+        match outcome {
+            ReplayOutcome::Receipt(receipt) => {
+                let outcome: AckOutcome = serde_json::from_value(receipt)?;
+                Ok(Ok(Some(outcome.acknowledged)))
+            }
+            ReplayOutcome::Error(e) | ReplayOutcome::DeliveryUnknown(e) => Ok(Err(e)),
+            ReplayOutcome::WaitForDispatch => Ok(Err(ToolError::new(
+                ErrorCode::InternalError,
+                "an acknowledgement is never dispatched",
+            ))),
+        }
+    }
+
+    /// Marks messages a delivered page showed its caller as presented and acknowledged, once a key.
+    pub fn mark_delegation_read(&self, a: &AckRequest, ids: &[MessageId]) -> Result<()> {
+        self.atomically(|s| {
+            let ToolRequest::Read(read) = &a.request else {
+                return Err(StoreError::Failed("not a read".into()));
+            };
+            let request = ToolRequest::Read(agent_core::delegation::wire::ReadRequest {
+                expected_authority_epoch: None,
+                ..read.clone()
+            });
+            let principal = s.worker_row(&a.principal)?;
+            let root = s.root_row(&principal.root_id)?;
+            let Front::New { canonical, .. } =
+                s.idempotency_front(&principal, &root, &request, &HashSet::new())?
+            else {
+                return Ok(());
+            };
+            s.present_in_txn(&a.principal, ids)?;
+            let now = s.now();
+            let mut marked = Vec::new();
+            for id in ids {
+                let mine = s
+                    .delegation_message(id.as_str())?
+                    .is_some_and(|m| m.recipient_worker_id == principal.id);
+                if !mine {
+                    continue;
+                }
+                s.conn.execute(
+                    "UPDATE delegation_messages SET acknowledged_at = ?2, updated_at = ?2
+                     WHERE id = ?1 AND acknowledged_at IS NULL",
+                    params![id.as_str(), now],
+                )?;
+                marked.push(id.clone());
+            }
+            s.record_ack(&principal, &root, read, &canonical, marked, Vec::new())?;
+            Ok(())
+        })
+    }
+
+    /// Stores an acknowledgement as a confirmed operation and returns its receipt.
+    fn record_ack(
+        &self,
+        principal: &WorkerRow,
+        root: &RootRow,
+        read: &agent_core::delegation::wire::ReadRequest,
+        canonical: &CanonicalRequest,
+        acknowledged: Vec<MessageId>,
+        rejected: Vec<AckRejection>,
+    ) -> Result<Value> {
+        let now = self.now();
         let op = self.new_operation_id()?;
         let outcome = AckOutcome {
             receipt: MutationReceipt {
@@ -2447,8 +2564,8 @@ impl Store {
         self.insert_delegation_operation(&OperationRow {
             id: op.to_string(),
             root_id: root.id.clone(),
-            principal_worker_id: principal.id,
-            kind: name_of(&kind),
+            principal_worker_id: principal.id.clone(),
+            kind: name_of(&OperationKind::Ack),
             idempotency_key: key,
             authority_epoch: root.authority_epoch,
             canonical_request: canonical.as_str().to_owned(),
@@ -2463,7 +2580,7 @@ impl Store {
         })?;
         self.step_operation(&op, OperationState::DispatchReserved, None, now)?;
         self.step_operation(&op, OperationState::Confirmed, None, now)?;
-        Ok(Ok(AckResult::New(receipt)))
+        Ok(receipt)
     }
 
     /// Marks a clean shutdown.
@@ -3007,6 +3124,7 @@ mod tests {
     use std::time::Duration;
 
     mod delivery_tests;
+    mod inbox_tests;
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -3160,6 +3278,7 @@ mod tests {
             target: None,
             workers: Vec::new(),
             mailbox: true,
+            messages_only: false,
         }
     }
 
@@ -3174,6 +3293,9 @@ mod tests {
             filter: filter(caller),
             scope,
             after,
+            order: None,
+            only: None,
+            mark_read: false,
             max_events: 100,
             max_bytes: 64 * 1024,
             snapshot: None,

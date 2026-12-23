@@ -5,6 +5,7 @@ use agent_core::adapter::Driver;
 use agent_core::delegation::authority::TaskMode;
 use agent_core::delegation::ids::{AuthorityEpoch, WorkerId};
 use agent_core::delegation::operation::OperationKind;
+use agent_core::delegation::wake::WakePolicy;
 use agent_core::delegation::wire::Delivery;
 use agent_core::event::Envelope;
 use agent_core::redact::redact;
@@ -433,6 +434,8 @@ pub struct WorkerRow {
     pub last_activity: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub wake: String,
+    pub woken_seq: i64,
 }
 
 /// One `delegation_runs` row.
@@ -474,6 +477,11 @@ impl WorkerRow {
     /// The task mode, `None` when unset or not one this build knows.
     pub fn task_mode_kind(&self) -> Option<TaskMode> {
         self.task_mode.as_deref().and_then(lenient_enum)
+    }
+
+    /// Which of the worker's messages wake its parent.
+    pub fn wake_policy(&self) -> WakePolicy {
+        WakePolicy::from_stored(&self.wake)
     }
 
     /// The agent driver, `None` when not one this build knows.
@@ -563,7 +571,8 @@ const ROOT_COLS: &str = "id, root_thread_id, root_worker_id, task_state, authori
     created_at, updated_at";
 const WORKER_COLS: &str = "id, root_id, parent_id, origin, depth, name, driver, profile_id,
     launch_json, backing_thread_id, state, task_mode, workspace_json, identity_json,
-    delegation_status, delegation_reason, delegation_paths, last_activity, created_at, updated_at";
+    delegation_status, delegation_reason, delegation_paths, last_activity, created_at, updated_at,
+    wake, woken_seq";
 const RUN_COLS: &str = "id, worker_id, process_generation, provider_thread_id, native_turn_id,
     authority_epoch, state, terminal_reason, usage_json, created_at, updated_at";
 const OPERATION_COLS: &str = "id, root_id, principal_worker_id, kind, idempotency_key,
@@ -614,6 +623,8 @@ fn worker_row(r: &Row<'_>) -> rusqlite::Result<WorkerRow> {
         last_activity: r.get(17)?,
         created_at: r.get(18)?,
         updated_at: r.get(19)?,
+        wake: r.get(20)?,
+        woken_seq: r.get(21)?,
     })
 }
 
@@ -763,7 +774,7 @@ impl Store {
             &format!(
                 "INSERT INTO delegation_workers ({WORKER_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, ?18, ?19, ?20)"
+                         ?17, ?18, ?19, ?20, ?21, ?22)"
             ),
             params![
                 w.id,
@@ -785,7 +796,9 @@ impl Store {
                 scrubbed_json(&w.delegation_paths)?,
                 masked(w.last_activity.as_deref()),
                 w.created_at,
-                w.updated_at
+                w.updated_at,
+                w.wake,
+                w.woken_seq
             ],
         )?;
         Ok(())
@@ -1435,6 +1448,8 @@ mod tests {
             last_activity: None,
             created_at: 1,
             updated_at: 1,
+            wake: "needs_me".into(),
+            woken_seq: 0,
         }
     }
 

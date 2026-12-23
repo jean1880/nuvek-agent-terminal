@@ -177,6 +177,11 @@ impl Supervisor {
             Accepted::Replay(r) => return super::ops::replay_value(r),
             Accepted::New(a) => a,
         };
+        if let Some(wake) = r.wake {
+            if let Some(w) = self.state.borrow_mut().workers.get_mut(&target) {
+                w.row.wake = super::supervisor::enum_value(&wake);
+            }
+        }
         self.notify_spoke(caller, &target);
         self.state_changed(caller);
         if direction == Direction::ChildToParent {
@@ -923,6 +928,7 @@ impl Supervisor {
                 kind: agent_core::delegation::mailbox::MessageKind::Instruction,
                 reply_to: None,
                 delivery: DeliveryPolicy::NextTurn,
+                wake: None,
                 expected_run_id: None,
                 expected_authority_epoch: None,
                 idempotency_key: key,

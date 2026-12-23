@@ -19,6 +19,7 @@ use crate::heal_tail::{HealTails, LastRows};
 
 mod compare;
 pub mod delegation;
+mod delegation_inbox;
 pub mod delegation_typed;
 mod health;
 mod images;
@@ -37,6 +38,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use delegation_inbox::Inbox;
 pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};

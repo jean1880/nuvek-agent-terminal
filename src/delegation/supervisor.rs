@@ -522,6 +522,7 @@ mod tests {
             model: Some("synthetic-model".into()),
             effort: None,
             workspace: WorkspaceRequest::SharedReadOnly,
+            wake: None,
             expected_authority_epoch: None,
             idempotency_key: IdempotencyKey::parse(key).unwrap(),
         }
@@ -646,6 +647,7 @@ mod tests {
             kind,
             reply_to: None,
             delivery: Delivery::NextTurn,
+            wake: None,
             expected_run_id: None,
             expected_authority_epoch: None,
             idempotency_key: IdempotencyKey::parse(key).unwrap(),
@@ -2820,6 +2822,7 @@ mod tests {
     mod awareness_tests;
     mod capacity_tests;
     mod delivery_tests;
+    mod inbox_tests;
     mod local_tests;
     mod peer_tests;
     mod report_tests;
@@ -4796,6 +4799,7 @@ impl Supervisor {
             last_activity: w.row.last_activity.clone(),
             waiting_on_user: w.waiting_on_user(),
             usage: None,
+            wake: w.row.parent_id.is_some().then(|| w.row.wake_policy()),
             updated_at: agent_core::quota::epoch_to_rfc3339(w.row.updated_at / 1000),
         };
         fit_summary(&mut summary);

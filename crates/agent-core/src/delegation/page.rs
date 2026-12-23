@@ -14,6 +14,7 @@ pub struct PageFilter {
     pub target: Option<WorkerId>,
     pub workers: Vec<WorkerId>,
     pub mailbox: bool,
+    pub messages_only: bool,
 }
 
 /// What a cursor encodes.
@@ -51,6 +52,9 @@ pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
         push_field(&mut buf, w);
     }
     buf.push(u8::from(f.mailbox));
+    if f.messages_only {
+        buf.push(1);
+    }
     fnv1a_128(&buf).to_be_bytes()
 }
 
@@ -321,6 +325,7 @@ mod tests {
             target: None,
             workers: vec![w("aaaaaaaa"), w("bbbbbbbb")],
             mailbox: true,
+            messages_only: false,
         }
     }
 
@@ -344,6 +349,12 @@ mod tests {
         other.mailbox = false;
         assert_eq!(
             decode_cursor(&c, &other, 7),
+            Err(ErrorCode::InvalidArgument)
+        );
+        let mut inbox = f.clone();
+        inbox.messages_only = true;
+        assert_eq!(
+            decode_cursor(&c, &inbox, 7),
             Err(ErrorCode::InvalidArgument)
         );
         let mut targeted = f.clone();

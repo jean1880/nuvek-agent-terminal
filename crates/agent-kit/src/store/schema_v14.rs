@@ -30,7 +30,14 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.query_row("SELECT COUNT(*) FROM delegation_messages", [], |r| {
         r.get::<_, i64>(0)
     })?;
-    conn.execute_batch("INSERT INTO schema_version (version) VALUES (14);")?;
+    conn.execute_batch(
+        "ALTER TABLE delegation_workers ADD COLUMN wake TEXT NOT NULL DEFAULT 'needs_me';
+         ALTER TABLE delegation_workers ADD COLUMN woken_seq INTEGER NOT NULL DEFAULT 0;
+         UPDATE delegation_workers SET woken_seq = (SELECT COALESCE(MAX(seq), 0) FROM events);
+         CREATE INDEX delegation_messages_unread
+             ON delegation_messages(recipient_worker_id, event_seq) WHERE presented_at IS NULL;
+         INSERT INTO schema_version (version) VALUES (14);",
+    )?;
     Ok(())
 }
 

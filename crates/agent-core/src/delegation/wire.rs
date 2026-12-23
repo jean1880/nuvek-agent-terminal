@@ -15,11 +15,14 @@ use super::limits::{
 use super::mailbox::{kind_allowed, DeliveryState, Direction, MessageKind};
 use super::route::{ChildBridge, RouteStatus};
 use super::tools::ToolName;
+use super::wake::WakePolicy;
 use crate::adapter::Driver;
 use crate::event::{WorkerOrigin, WorkerState};
 use crate::text::json_len;
 
 pub const OUTPUT_BUDGET: usize = 786_432;
+pub const UNREAD_RESERVE: usize = 8 * 1024;
+pub const MAX_UNREAD_LISTED: usize = 10;
 pub const MAX_SUMMARY_BYTES: usize = 48 * 1024;
 pub const MAX_ERROR_DETAILS_BYTES: usize = 64 * 1024;
 pub const MAX_RECEIPT_BYTES: usize = 48 * 1024;
@@ -300,6 +303,8 @@ pub struct SpawnRequest {
     pub effort: Option<String>,
     pub workspace: WorkspaceRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_authority_epoch: Option<u64>,
     pub idempotency_key: IdempotencyKey,
 }
@@ -315,10 +320,24 @@ pub struct SendRequest {
     pub reply_to: Option<MessageId>,
     pub delivery: Delivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_authority_epoch: Option<u64>,
     pub idempotency_key: IdempotencyKey,
+}
+
+/// The order of a messages-only read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxOrder {
+    UnreadFirst,
+    NewestFirst,
+}
+
+impl InboxOrder {
+    pub const ALL: [InboxOrder; 2] = [InboxOrder::UnreadFirst, InboxOrder::NewestFirst];
 }
 
 /// The input of `cross_agent_read`.
@@ -334,11 +353,29 @@ pub struct ReadRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<InboxOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_all_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledge: Option<Vec<MessageId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<IdempotencyKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_authority_epoch: Option<u64>,
+}
+
+impl ReadRequest {
+    /// Returns whether the read is of the caller's inbox alone.
+    pub fn inbox_only(&self) -> bool {
+        self.messages_only == Some(true)
+    }
+
+    /// Returns whether the read marks what it returns as read.
+    pub fn marks_all(&self) -> bool {
+        self.mark_all_read == Some(true)
+    }
 }
 
 /// The input of `cross_agent_wait`.
@@ -349,6 +386,8 @@ pub struct WaitRequest {
     pub workers: Option<Vec<WorkerId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Cursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,6 +592,16 @@ impl<'a> Args<'a> {
         }
     }
 
+    fn opt_enum<T: serde::de::DeserializeOwned>(
+        &self,
+        field: &str,
+    ) -> Result<Option<T>, ToolError> {
+        match self.get(field)? {
+            None => Ok(None),
+            Some(_) => self.req_enum(field).map(Some),
+        }
+    }
+
     fn req_enum<T: serde::de::DeserializeOwned>(&self, field: &str) -> Result<T, ToolError> {
         let v = self.required(field)?;
         if !v.is_string() {
@@ -661,6 +710,7 @@ pub fn parse_request(
                 "model",
                 "effort",
                 "workspace",
+                "wake",
                 "expected_authority_epoch",
                 "idempotency_key",
             ])?;
@@ -675,6 +725,7 @@ pub fn parse_request(
                 model: a.opt_str("model")?.map(str::to_owned),
                 effort: a.opt_str("effort")?.map(str::to_owned),
                 workspace: parse_workspace(a.required("workspace")?)?,
+                wake: a.opt_enum("wake")?,
                 expected_authority_epoch: a.opt_u64("expected_authority_epoch")?,
                 idempotency_key: a.req_parsed("idempotency_key", IdempotencyKey::parse)?,
             })
@@ -686,6 +737,7 @@ pub fn parse_request(
                 "kind",
                 "reply_to",
                 "delivery",
+                "wake",
                 "expected_run_id",
                 "expected_authority_epoch",
                 "idempotency_key",
@@ -698,6 +750,7 @@ pub fn parse_request(
                 kind: a.req_enum("kind")?,
                 reply_to: a.opt_parsed("reply_to", MessageId::parse)?,
                 delivery: a.req_enum("delivery")?,
+                wake: a.opt_enum("wake")?,
                 expected_run_id: a.opt_parsed("expected_run_id", RunId::parse)?,
                 expected_authority_epoch: a.opt_u64("expected_authority_epoch")?,
                 idempotency_key: a.req_parsed("idempotency_key", IdempotencyKey::parse)?,
@@ -709,6 +762,9 @@ pub fn parse_request(
                 "after",
                 "max_events",
                 "max_bytes",
+                "messages_only",
+                "order",
+                "mark_all_read",
                 "acknowledge",
                 "idempotency_key",
                 "expected_authority_epoch",
@@ -718,6 +774,9 @@ pub fn parse_request(
                 after: a.opt_parsed("after", Cursor::parse)?,
                 max_events: a.opt_u32("max_events")?,
                 max_bytes: a.opt_u32("max_bytes")?,
+                messages_only: a.opt_bool("messages_only")?,
+                order: a.opt_enum("order")?,
+                mark_all_read: a.opt_bool("mark_all_read")?,
                 acknowledge: a.opt_list("acknowledge", MessageId::parse)?,
                 idempotency_key: a.opt_parsed("idempotency_key", IdempotencyKey::parse)?,
                 expected_authority_epoch: a.opt_u64("expected_authority_epoch")?,
@@ -727,6 +786,7 @@ pub fn parse_request(
             a.only(&[
                 "workers",
                 "mailbox",
+                "messages_only",
                 "after",
                 "timeout_ms",
                 "max_events",
@@ -735,6 +795,7 @@ pub fn parse_request(
             ToolRequest::Wait(WaitRequest {
                 workers: a.opt_list("workers", WorkerId::parse)?,
                 mailbox: a.opt_bool("mailbox")?,
+                messages_only: a.opt_bool("messages_only")?,
                 after: a.opt_parsed("after", Cursor::parse)?,
                 timeout_ms: a.opt_u64("timeout_ms")?,
                 max_events: a.opt_u32("max_events")?,
@@ -897,6 +958,9 @@ impl ToolRequest {
                 {
                     return Err(ToolError::invalid("kind", "not_allowed_for_target"));
                 }
+                if matches!(r.target, Target::Parent) && r.wake.is_some() {
+                    return Err(ToolError::invalid("wake", "not_allowed_for_target"));
+                }
                 Ok(())
             }
             ToolRequest::Read(r) => {
@@ -911,20 +975,48 @@ impl ToolRequest {
                 if r.acknowledge.as_ref().is_some_and(Vec::is_empty) {
                     return Err(ToolError::invalid("acknowledge", "empty"));
                 }
-                match (r.acknowledge.is_some(), r.idempotency_key.is_some()) {
-                    (true, false) => Err(ToolError::invalid(
+                if !r.inbox_only() {
+                    if r.order.is_some() {
+                        return Err(ToolError::invalid("order", "only_with_messages_only"));
+                    }
+                    if r.marks_all() {
+                        return Err(ToolError::invalid(
+                            "mark_all_read",
+                            "only_with_messages_only",
+                        ));
+                    }
+                }
+                if r.order.is_some() && r.after.is_some() {
+                    return Err(ToolError::invalid("order", "not_with_after"));
+                }
+                if r.marks_all() && r.acknowledge.is_some() {
+                    return Err(ToolError::invalid("mark_all_read", "not_with_acknowledge"));
+                }
+                match (
+                    r.acknowledge.is_some(),
+                    r.marks_all(),
+                    r.idempotency_key.is_some(),
+                ) {
+                    (true, _, false) => Err(ToolError::invalid(
                         "idempotency_key",
                         "required_with_acknowledge",
                     )),
-                    (false, true) => Err(ToolError::invalid(
+                    (_, true, false) => Err(ToolError::invalid(
                         "idempotency_key",
-                        "only_with_acknowledge",
+                        "required_with_mark_all_read",
+                    )),
+                    (false, false, true) => Err(ToolError::invalid(
+                        "idempotency_key",
+                        "only_with_acknowledge_or_mark_all_read",
                     )),
                     _ => Ok(()),
                 }
             }
             ToolRequest::Wait(r) => {
                 check_count("workers", r.workers.as_ref(), limits.wait_workers_max)?;
+                if r.messages_only == Some(true) && r.mailbox == Some(false) {
+                    return Err(ToolError::invalid("mailbox", "not_with_messages_only"));
+                }
                 check_range("max_events", r.max_events, 1, limits.page_events_max)?;
                 check_range(
                     "max_bytes",
@@ -968,7 +1060,9 @@ impl ToolRequest {
             | ToolRequest::Send(_)
             | ToolRequest::Cancel(_)
             | ToolRequest::Close(_) => true,
-            ToolRequest::Read(r) => r.acknowledge.as_ref().is_some_and(|a| !a.is_empty()),
+            ToolRequest::Read(r) => {
+                r.marks_all() || r.acknowledge.as_ref().is_some_and(|a| !a.is_empty())
+            }
             ToolRequest::Capabilities(_)
             | ToolRequest::Wait(_)
             | ToolRequest::List(_)
@@ -997,11 +1091,14 @@ impl ToolRequest {
                 }
             }
             ToolRequest::Read(r) => {
+                r.messages_only = r.messages_only.filter(|only| *only);
+                r.mark_all_read = r.mark_all_read.filter(|mark| *mark);
                 r.max_events.get_or_insert(DEFAULT_PAGE_EVENTS);
                 r.max_bytes.get_or_insert(DEFAULT_PAGE_BYTES);
             }
             ToolRequest::Wait(r) => {
                 r.mailbox.get_or_insert(true);
+                r.messages_only = r.messages_only.filter(|only| *only);
                 r.timeout_ms.get_or_insert(DEFAULT_WAIT_TIMEOUT_MS);
                 r.max_events.get_or_insert(DEFAULT_PAGE_EVENTS);
                 r.max_bytes.get_or_insert(DEFAULT_PAGE_BYTES);
@@ -1285,6 +1382,8 @@ pub struct SpawnReceipt {
     pub state: SpawnState,
     pub identity: Identity,
     pub authority: SpawnAuthority,
+    #[serde(default)]
+    pub wake: WakePolicy,
 }
 
 /// The output of `cross_agent_send`, frozen at acceptance.
@@ -1442,7 +1541,25 @@ pub struct WorkerSummary {
     pub waiting_on_user: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<WorkerUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakePolicy>,
     pub updated_at: String,
+}
+
+/// One message of `unread.messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadMessage {
+    pub message_id: MessageId,
+    pub from: WorkerId,
+    pub kind: MessageKind,
+}
+
+/// The `unread` object every reply carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub total: u64,
+    pub questions: u64,
+    pub messages: Vec<UnreadMessage>,
 }
 
 /// The output of `cross_agent_read`.
@@ -1456,6 +1573,8 @@ pub struct Page {
     pub truncated: bool,
     pub epoch_changed: bool,
     pub ack: Option<AckOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked_read: Option<u64>,
 }
 
 /// The output of `cross_agent_wait`: a page (with `ack: null`) and whether it timed out.
@@ -1620,18 +1739,19 @@ fn truncation_step(resp: &mut CapabilitiesResponse) -> Option<usize> {
 
 /// Truncates a capabilities response until it fits the budget.
 pub fn truncate_capabilities(resp: &mut CapabilitiesResponse) {
-    if cost_of(resp) <= OUTPUT_BUDGET {
+    const BUDGET: usize = OUTPUT_BUDGET - UNREAD_RESERVE;
+    if cost_of(resp) <= BUDGET {
         return;
     }
     resp.truncated = true;
     let mut estimate = cost_of(resp);
-    while estimate > OUTPUT_BUDGET {
+    while estimate > BUDGET {
         match truncation_step(resp) {
             Some(removed) => estimate = estimate.saturating_sub(removed),
             None => break,
         }
     }
-    while cost_of(resp) > OUTPUT_BUDGET {
+    while cost_of(resp) > BUDGET {
         if truncation_step(resp).is_none() {
             break;
         }
@@ -1744,6 +1864,7 @@ pub(crate) mod fixtures {
                 total: worst_turn_usage(),
                 turns: u64::MAX,
             }),
+            wake: Some(WakePolicy::NeedsMe),
             updated_at: "2026-10-15T00:00:00.000000000+00:00".into(),
         }
     }
@@ -1808,6 +1929,22 @@ pub(crate) mod fixtures {
                 can_spawn: true,
                 depth: 2,
             },
+            wake: WakePolicy::NeedsMe,
+        }
+    }
+
+    pub(crate) fn worst_unread() -> Unread {
+        Unread {
+            total: u64::MAX,
+            questions: u64::MAX,
+            messages: vec![
+                UnreadMessage {
+                    message_id: message('M'),
+                    from: worker('F'),
+                    kind: MessageKind::Instruction,
+                };
+                MAX_UNREAD_LISTED
+            ],
         }
     }
 
@@ -2172,6 +2309,102 @@ mod tests {
             assert_eq!(req.tool(), tool);
             assert_eq!(req.args_value(), v, "{tool:?}");
         }
+    }
+
+    /// Checks that a wake setting is optional, takes three values and never goes to a parent.
+    #[test]
+    fn wake_is_optional_and_only_for_a_worker() {
+        for (name, policy) in [
+            ("all", WakePolicy::All),
+            ("needs_me", WakePolicy::NeedsMe),
+            ("none", WakePolicy::None),
+        ] {
+            let v = with(spawn_example(), "wake", json!(name));
+            let req = parse(ToolName::CrossAgentSpawn, v.clone()).expect("spawn");
+            assert_eq!(req.args_value(), v);
+            assert!(matches!(req, ToolRequest::Spawn(r) if r.wake == Some(policy)));
+            let v = with(send_example(), "wake", json!(name));
+            let req = parse(ToolName::CrossAgentSend, v.clone()).expect("send");
+            assert_eq!(req.args_value(), v);
+            assert!(matches!(req, ToolRequest::Send(r) if r.wake == Some(policy)));
+        }
+        let plain = parse(ToolName::CrossAgentSpawn, spawn_example()).expect("spawn");
+        assert!(plain.normalised().args_value().get("wake").is_none());
+        for tool in [ToolName::CrossAgentSpawn, ToolName::CrossAgentSend] {
+            let example = if tool == ToolName::CrossAgentSpawn {
+                spawn_example()
+            } else {
+                send_example()
+            };
+            assert_invalid(tool, with(example, "wake", json!("always")), "wake");
+        }
+        let up = json!({"target": "parent", "text": "Done", "kind": "report", "delivery": "auto",
+                        "wake": "all", "idempotency_key": "r1"});
+        assert_invalid(ToolName::CrossAgentSend, up, "wake");
+    }
+
+    /// Checks the rules of the messages-only read and wait.
+    #[test]
+    fn a_messages_only_read_has_its_own_rules() {
+        let read = ToolName::CrossAgentRead;
+        for order in InboxOrder::ALL {
+            let v = json!({"messages_only": true, "order": order});
+            let req = parse(read, v.clone()).expect("ordered");
+            assert_eq!(req.args_value(), v);
+            assert!(!req.is_mutating());
+        }
+        let mark = json!({"messages_only": true, "mark_all_read": true, "idempotency_key": "k"});
+        assert!(parse(read, mark.clone()).expect("mark").is_mutating());
+        assert_invalid(read, json!({"order": "newest_first"}), "order");
+        assert_invalid(
+            read,
+            json!({"mark_all_read": true, "idempotency_key": "k"}),
+            "mark_all_read",
+        );
+        assert_invalid(
+            read,
+            json!({"messages_only": true, "order": "newest_first", "after": "abc"}),
+            "order",
+        );
+        assert_invalid(
+            read,
+            with(mark, "acknowledge", json!(["m_abcdefgh"])),
+            "mark_all_read",
+        );
+        assert_invalid(
+            read,
+            json!({"messages_only": true, "mark_all_read": true}),
+            "idempotency_key",
+        );
+        assert_invalid(
+            read,
+            json!({"messages_only": true, "idempotency_key": "k"}),
+            "idempotency_key",
+        );
+        let off = parse(
+            read,
+            json!({"messages_only": false, "mark_all_read": false}),
+        )
+        .expect("off");
+        let bare = parse(read, json!({})).expect("bare");
+        assert_eq!(off.normalised(), bare.normalised());
+        let wait = ToolName::CrossAgentWait;
+        assert!(parse(wait, json!({"messages_only": true, "mailbox": true})).is_ok());
+        assert_invalid(
+            wait,
+            json!({"messages_only": true, "mailbox": false}),
+            "mailbox",
+        );
+        let off = parse(wait, json!({"messages_only": false})).expect("off");
+        let bare = parse(wait, json!({})).expect("bare");
+        assert_eq!(off.normalised(), bare.normalised());
+    }
+
+    /// Checks that the largest unread object fits the room kept for it.
+    #[test]
+    fn the_largest_unread_object_fits_its_reserve() {
+        let unread = serde_json::to_string(&fixtures::worst_unread()).expect("ser");
+        assert!(unread.len() + 16 <= UNREAD_RESERVE, "{}", unread.len());
     }
 
     #[test]

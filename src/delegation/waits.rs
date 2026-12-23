@@ -25,6 +25,7 @@ impl Supervisor {
 
     /// Notifies that a recipient's messages changed.
     pub(super) fn notify_reports(&self, recipient: &WorkerId) {
+        self.state_changed(recipient);
         {
             let mut state = self.state.borrow_mut();
             if !state.roots.contains_key(recipient)

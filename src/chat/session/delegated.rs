@@ -7,6 +7,7 @@ use agent_core::event::{Envelope, Event};
 use agent_kit::store::ThreadId;
 use tracing::{info, warn};
 
+use super::limit::now;
 use super::{ChatSession, InFlight, Inner, LaunchEnv, SessionStore};
 use crate::agent_proc::{ExitWatch, StopPhase};
 use crate::chat::{ChatBackend, EnvelopeSink};
@@ -180,6 +181,7 @@ impl Inner {
     /// The user wrote to the agent.
     pub(super) fn user_spoke(&self) {
         self.stopped_by_user.set(false);
+        *self.limit_hit.borrow_mut() = None;
         let _ = self
             .store
             .reset_schedule_unattended_for_thread(&self.thread);
@@ -194,6 +196,10 @@ impl Inner {
             (
                 waits_for_limit && self.limit_waiting.get(),
                 "the thread waits for its usage limit",
+            ),
+            (
+                wake && self.limit_holds(now()),
+                "the agent's usage limit has not reset",
             ),
             (
                 wake && self.continue_on_switch_to.get().is_some(),

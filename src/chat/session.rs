@@ -288,6 +288,8 @@ struct Inner {
     stopped_by_user: Cell<bool>,
     provider_session_up: Cell<Option<u64>>,
     limit_waiting: Cell<bool>,
+    limit_hit: RefCell<Option<limit::LimitHit>>,
+    limit_reset_seen: Cell<Option<i64>>,
     switch_continuation: RefCell<Option<SwitchContinuation>>,
     switch_revision: Cell<u64>,
     switch_interrupted: Cell<bool>,
@@ -923,6 +925,8 @@ impl ChatSession {
             stopped_by_user: Cell::new(false),
             provider_session_up: Cell::new(None),
             limit_waiting: Cell::new(false),
+            limit_hit: RefCell::new(None),
+            limit_reset_seen: Cell::new(None),
             switch_continuation: RefCell::new(None),
             switch_revision: Cell::new(0),
             switch_interrupted: Cell::new(false),
@@ -1482,6 +1486,7 @@ impl Inner {
         if agent_core::limit_wait::limit_over(&env.event) {
             self.limit_waiting.set(false);
         }
+        self.observe_limit(&env.event);
         match &env.event {
             Event::SessionStarted {
                 native_id, model, ..

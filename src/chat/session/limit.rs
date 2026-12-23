@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use agent_core::event::{Envelope, Event};
 use agent_core::handoff_budget::provider_message_with_handoff;
+use agent_core::limit_wait::{limit_over, limit_refused, AgentSource, GRACE};
 use tracing::info;
 
 use super::delegated::TurnPurpose;
@@ -18,6 +19,12 @@ pub(crate) enum OwnTurnOutcome {
     Started,
     Busy,
     Refused,
+}
+
+/// A turn the agent refused over its usage limit.
+pub(super) struct LimitHit {
+    source: AgentSource,
+    reset: Option<i64>,
 }
 
 impl ChatSession {
@@ -39,7 +46,51 @@ impl ChatSession {
     }
 }
 
+/// Returns the time in epoch seconds.
+pub(super) fn now() -> i64 {
+    gtk4::glib::real_time() / 1_000_000
+}
+
 impl Inner {
+    /// Notes what `event` says of the agent's usage limit.
+    pub(super) fn observe_limit(&self, event: &Event) {
+        match event {
+            Event::TurnStarted { .. } => self.limit_reset_seen.set(None),
+            Event::RateLimited { resets_at, .. } => {
+                let reset = resets_at.as_deref();
+                let reset = reset.and_then(crate::chat::view::model::reset_epoch);
+                self.limit_reset_seen
+                    .set(reset.or(self.limit_reset_seen.get()));
+            }
+            _ if limit_over(event) => *self.limit_hit.borrow_mut() = None,
+            _ if limit_refused(event) => {
+                *self.limit_hit.borrow_mut() = Some(LimitHit {
+                    source: self.agent_source(),
+                    reset: self.limit_reset_seen.take().filter(|r| *r > now()),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns whether the limit the agent last refused work over still holds at `now`.
+    pub(super) fn limit_holds(&self, now: i64) -> bool {
+        self.limit_hit.borrow().as_ref().is_some_and(|hit| {
+            hit.source == self.agent_source()
+                && hit
+                    .reset
+                    .is_none_or(|reset| now < reset.saturating_add(GRACE))
+        })
+    }
+
+    /// Returns where the agent runs.
+    fn agent_source(&self) -> AgentSource {
+        AgentSource {
+            driver: self.adapter.borrow().driver(),
+            server: self.launched_server.borrow().clone(),
+        }
+    }
+
     /// Starts a turn with a prompt the app wrote, shown as a notice.
     fn start_own_turn(
         self: &Rc<Self>,

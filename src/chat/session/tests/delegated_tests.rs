@@ -2084,6 +2084,35 @@ fn a_wake_waits_its_turn_restarts_a_gone_agent_and_is_never_the_users_message() 
         assert_eq!(wake(), OwnTurnOutcome::Busy);
         session.inner.continue_on_switch_to.set(None);
 
+        let refused = Event::TurnCompleted {
+            state: TurnState::Failed,
+            usage: None,
+            cost_usd: None,
+            error: Some("usage limit reached".into()),
+            model: None,
+            billing: None,
+        };
+        let now = gtk4::glib::real_time() / 1_000_000;
+        session.inner.observe_limit(&refused);
+        assert_eq!(wake(), OwnTurnOutcome::Busy, "its limit holds");
+        assert!(session.inner.limit_holds(i64::MAX), "no reset is known");
+        session.inner.observe_limit(&Event::RateLimited {
+            resets_at: Some((now + 600).to_string()),
+            detail: None,
+        });
+        session.inner.observe_limit(&refused);
+        assert!(session.inner.limit_holds(now + 600));
+        assert!(!session.inner.limit_holds(now + 700), "it has reset");
+        session.set_launched_server(Some(agent_core::provider::ModelProvider {
+            kind: agent_core::provider::ProviderKind::Ollama,
+            base_url: Some("http://192.0.2.1:11434".into()),
+            api_key_env: None,
+        }));
+        assert!(!session.inner.limit_holds(now), "another server");
+        session.set_launched_server(None);
+        session.inner.user_spoke();
+        assert!(!session.inner.limit_holds(now));
+
         assert_eq!(wake(), OwnTurnOutcome::Started);
         assert_eq!(wake(), OwnTurnOutcome::Busy, "never into a running turn");
         assert!(pump_until(ctx, 10, || sent() == 1 && idle(&session)));

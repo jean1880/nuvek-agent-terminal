@@ -1,8 +1,8 @@
 use super::{
-    commit_tree, create_ref, diff_against, diff_trees, discover, fresh_snapshot, git_raw,
-    numstat_totals, trimmed, DiffOutcome, RepoInfo, SessionStat, QUERY_TIMEOUT_SECS,
+    commit_tree, create_ref, diff_against, diff_trees, discover, fresh_snapshot, git_raw, numstat,
+    trimmed, DiffOutcome, RepoInfo, QUERY_TIMEOUT_SECS,
 };
-use crate::diff::{DiffBase, SessionStart};
+use crate::diff::{DiffBase, FileStat, SessionStart};
 use std::path::Path;
 
 pub const NOTHING_RECORDED: &str = "Nothing recorded for this worktree yet";
@@ -170,8 +170,8 @@ pub fn worktree_diff(
     Ok(outcome)
 }
 
-/// Counts what changed in the worktree at `toplevel` since `baseline`; `None` outside a repository or when git is busy.
-pub fn worktree_stat(toplevel: &Path, baseline: &str) -> Result<Option<SessionStat>, String> {
+/// Lists what changed in the worktree at `toplevel` since `baseline`; `None` outside a repository or when git is busy.
+pub fn worktree_changes(toplevel: &Path, baseline: &str) -> Result<Option<Vec<FileStat>>, String> {
     let baseline = checked(baseline)?;
     let Some(repo) = repo_at(toplevel)? else {
         return Ok(None);
@@ -179,12 +179,12 @@ pub fn worktree_stat(toplevel: &Path, baseline: &str) -> Result<Option<SessionSt
     let Some(current) = fresh_snapshot(&repo, "worktree-stat")? else {
         return Ok(None);
     };
-    numstat_totals(&repo, baseline, &current).map(Some)
+    numstat(&repo, baseline, &current).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tab_diff, TabDiff, REF_ROOT};
+    use super::super::{tab_diff, SessionStat, TabDiff, REF_ROOT};
     use super::*;
     use crate::test_support::{git as sh, git_or_skip, init_repo_at};
     use std::fs;
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(paths(&diff), vec!["b.txt", "new.txt"]);
         assert_eq!(diff.undo_to, None);
         assert_eq!(diff.to_checkpoint, None);
-        let stat = worktree_stat(&wt, &base).unwrap().unwrap();
+        let stat = SessionStat::of(&worktree_changes(&wt, &base).unwrap().unwrap());
         assert_eq!((stat.files, stat.added, stat.deleted), (2, 2, 1));
         assert_eq!(
             sh(main.path(), &["rev-parse", &worktree_base_ref(&base)]),
@@ -350,7 +350,7 @@ mod tests {
             DiffOutcome::Unavailable(NO_LAST_TURN.to_string())
         );
         assert!(worktree_diff(main.path(), DiffBase::ThisTab, Some("--output=x"), None).is_err());
-        assert!(worktree_stat(main.path(), "-p").is_err());
+        assert!(worktree_changes(main.path(), "-p").is_err());
     }
 
     #[test]
@@ -418,7 +418,7 @@ mod tests {
                 worktree_diff(dir, DiffBase::Uncommitted, None, None).unwrap(),
                 DiffOutcome::NotRepo
             );
-            assert_eq!(worktree_stat(dir, "abc").unwrap(), None);
+            assert_eq!(worktree_changes(dir, "abc").unwrap(), None);
         }
     }
 
@@ -434,7 +434,7 @@ mod tests {
         for base_kind in DiffBase::ALL {
             worktree_diff(dir, base_kind, Some(&base), None).unwrap();
         }
-        worktree_stat(dir, &base).unwrap().unwrap();
+        worktree_changes(dir, &base).unwrap().unwrap();
         assert_eq!(user_state(dir), before_diff, "a diff touched user state");
         fs::remove_file(dir.join("later.txt")).unwrap();
         assert_eq!(user_state(dir), before, "the baseline touched user state");
@@ -485,7 +485,7 @@ mod tests {
         );
         assert!(!diff.text.contains("TOKEN"), "{}", diff.text);
         assert_eq!(diff.from, base);
-        let stat = worktree_stat(&wt, &base).unwrap().unwrap();
+        let stat = SessionStat::of(&worktree_changes(&wt, &base).unwrap().unwrap());
         assert_eq!(stat.files, 3);
     }
 
@@ -496,7 +496,7 @@ mod tests {
         fs::write(main.path().join("a.txt"), "changed\n").unwrap();
         fs::write(main.path().join(".git/index.lock"), "").unwrap();
         assert_eq!(take_worktree_baseline(main.path()).unwrap(), None);
-        assert_eq!(worktree_stat(main.path(), &base).unwrap(), None);
+        assert_eq!(worktree_changes(main.path(), &base).unwrap(), None);
         for kind in [
             DiffBase::Uncommitted,
             DiffBase::TargetBranch,

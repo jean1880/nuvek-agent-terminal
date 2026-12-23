@@ -2545,6 +2545,7 @@ impl Transcript {
                 deleted,
                 paths,
                 after,
+                ..
             } => {
                 let id = self.next_id("changes");
                 let body = Body::TurnChanges {
@@ -4017,6 +4018,7 @@ mod tests {
                 deleted: 0,
                 paths: vec![n.to_owned()],
                 after: after.map(str::to_owned),
+                record: None,
             })
         };
         let mut t = Transcript::new();

@@ -107,6 +107,16 @@ impl Envelope {
 }
 
 pub const TURN_CHANGES_PATHS: usize = 8;
+pub const CHANGE_RECORD_PATHS: usize = 500;
+
+/// The files two snapshots around a turn found changed in the working tree at `toplevel`, in milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    pub toplevel: String,
+    pub since: i64,
+    pub until: i64,
+    pub paths: Vec<String>,
+}
 
 /// Returns the text of a `TurnChanges` event.
 pub fn turn_changes_text(files: u32, added: u64, deleted: u64) -> String {
@@ -293,6 +303,8 @@ pub enum Event {
         paths: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<ChangeRecord>,
     },
     DelegatedMessage {
         message_id: MessageId,

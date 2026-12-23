@@ -11,7 +11,7 @@ use agent_core::event::{BackgroundTask, Decision, Envelope, Event, ItemKind};
 use agent_kit::store::{pending_prompt_key, Store};
 use agent_kit::store_writer::{Shutdown, StoreHandle, StoreWriter, WORKER_FLUSH_WAIT};
 
-use super::diffs::ThreadDiffs;
+use super::diffs::{ThreadDiffs, TurnMark};
 use super::*;
 use crate::account_status::AccountStatus;
 use crate::agent_proc::AgentEnv;
@@ -6397,6 +6397,8 @@ impl AgentTerminalWindow {
         if let Some(branch) = worktree_branch {
             page.set_tooltip(&tab_tooltip(Some(&branch), None));
             self.refresh_diff(page);
+        } else {
+            self.note_page_worktrees(page);
         }
         self.with_page_chat_mut(page, |chat| {
             chat.view = Some(view.clone());
@@ -7817,7 +7819,11 @@ impl AgentTerminalWindow {
                 crate::git::changes_since(&toplevel, &from)
             })
             .await;
-            let read = match turn.next() {
+            let next = turn.next();
+            let until = next
+                .as_ref()
+                .map_or_else(super::diffs::now_ms, TurnMark::since);
+            let read = match next {
                 None => read,
                 Some(next) => match next.base().await {
                     Some(end) => {
@@ -7834,22 +7840,30 @@ impl AgentTerminalWindow {
                 return;
             };
             let imp = obj.imp();
-            if let Some(page) = imp.page_of_thread(&thread) {
-                imp.refresh_session_stat(&page);
-            }
+            let refresh = |imp: &super::AgentTerminalWindow| {
+                if let Some(page) = imp.page_of_thread(&thread) {
+                    imp.refresh_diff(&page);
+                }
+            };
             let stats = match read {
                 Ok(Some(stats)) => stats,
-                Ok(None) => return,
+                Ok(None) => return refresh(imp),
                 Err(err) => {
                     warn!("could not read the turn's changes: {err}");
-                    return;
+                    return refresh(imp);
                 }
             };
             let still_open = imp
                 .with_chat(&thread, |c| Rc::ptr_eq(&c.slot, &slot))
                 .unwrap_or(false);
             let Some(session) = still_open.then(|| slot.get()).flatten() else {
-                return;
+                return refresh(imp);
+            };
+            let record = agent_core::event::ChangeRecord {
+                toplevel: base.toplevel.to_string_lossy().into_owned(),
+                since: turn.since(),
+                until,
+                paths: agent_kit::ownership::recorded_paths(&stats),
             };
             let (files, added, deleted) = crate::diff::totals(&stats);
             let paths: Vec<String> = stats.iter().map(|s| s.path.clone()).collect();
@@ -7859,7 +7873,9 @@ impl AgentTerminalWindow {
                 deleted,
                 &paths,
                 after,
+                Some(record),
             );
+            refresh(imp);
             let in_view = imp.selected_row_key() == Some(RowKey::Thread(thread.clone()));
             if in_view && obj.is_active() {
                 imp.write_store("mark the thread read", move |s| s.mark_read(&thread));
@@ -8679,6 +8695,7 @@ impl AgentTerminalWindow {
                             &page,
                             target,
                             "how they were before the last turn",
+                            super::ownership::UndoScope::Own(crate::diff::DiffBase::LastTurn),
                         ),
                         None => obj.imp().show_toast("The last turn changed no files"),
                     },

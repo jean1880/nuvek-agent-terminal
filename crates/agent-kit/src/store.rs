@@ -22,6 +22,7 @@ pub mod delegation;
 pub mod delegation_typed;
 mod health;
 mod images;
+pub mod ownership;
 mod pool;
 mod preflight;
 mod review;
@@ -3838,6 +3839,7 @@ impl TranscriptFold {
                     deleted,
                     paths,
                     after,
+                    ..
                 } if options.keep_notices => {
                     let mut text = agent_core::event::turn_changes_text(*files, *added, *deleted);
                     if !paths.is_empty() {
@@ -6084,6 +6086,7 @@ mod tests {
                 deleted: 0,
                 paths: vec![path.to_owned()],
                 after: Some(after.to_owned()),
+                record: None,
             })
         };
         let a2 = [
@@ -6128,6 +6131,7 @@ mod tests {
                 deleted: 1,
                 paths: paths.iter().map(|p| (*p).to_owned()).collect(),
                 after: None,
+                record: None,
             })
         };
         s.append_event(&t, None, &changes(2, &["a.rs", "b.rs"]))

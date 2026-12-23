@@ -1175,6 +1175,7 @@ impl ChatSession {
         deleted: u64,
         paths: &[String],
         after: Option<String>,
+        record: Option<agent_core::event::ChangeRecord>,
     ) {
         let paths = paths
             .iter()
@@ -1187,6 +1188,7 @@ impl ChatSession {
             deleted,
             paths,
             after,
+            record,
         }));
     }
 

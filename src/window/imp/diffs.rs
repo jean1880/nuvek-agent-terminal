@@ -47,6 +47,11 @@ impl TurnMark {
         slot.ready()
     }
 
+    /// When the turn started, in milliseconds.
+    pub(super) fn since(&self) -> i64 {
+        self.0.at.get()
+    }
+
     /// The turn that started after this one, if one has.
     pub(super) fn next(&self) -> Option<TurnMark> {
         self.0.next.borrow().clone().map(TurnMark)
@@ -117,11 +122,12 @@ pub(super) fn now_ms() -> i64 {
     glib::real_time() / 1000
 }
 
-/// From when a worktree's baseline counts, and whether it was found only after the session had started.
+/// From when a worktree's baseline counts, whether it was found only after the session had started, and whether the session made it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WorktreeFrom {
     pub since: i64,
     pub late: bool,
+    pub made: bool,
 }
 
 const WORKTREE_BASES_AT_ONCE: usize = 4;
@@ -210,6 +216,7 @@ pub(super) struct ThreadDiffs {
     session_since: Cell<Option<i64>>,
     worktree_bases: RefCell<HashMap<PathBuf, Rc<BaseSlot>>>,
     worktree_froms: RefCell<HashMap<PathBuf, WorktreeFrom>>,
+    made_worktrees: RefCell<HashSet<PathBuf>>,
     worktree_queue: RefCell<BaselineQueue<SnapshotJob>>,
     turn_snapshots: RefCell<HashMap<PathBuf, TurnSnapshots>>,
     turn_epoch: Cell<u64>,
@@ -225,6 +232,7 @@ pub(super) struct ThreadDiffs {
 impl ThreadDiffs {
     /// The diffs of a thread whose stored folder is `dir`.
     pub(super) fn new(dir: &str, key: u64, label: &str, toast: Toast) -> Rc<Self> {
+        super::ownership::live_since();
         Rc::new_cyclic(|me| Self {
             me: me.clone(),
             dir: dir.to_owned(),
@@ -236,6 +244,7 @@ impl ThreadDiffs {
             session_since: Cell::new(None),
             worktree_bases: RefCell::default(),
             worktree_froms: RefCell::default(),
+            made_worktrees: RefCell::default(),
             worktree_queue: RefCell::new(BaselineQueue::new(WORKTREE_BASES_AT_ONCE)),
             turn_snapshots: RefCell::default(),
             turn_epoch: Cell::new(0),
@@ -325,6 +334,11 @@ impl ThreadDiffs {
         self.current.borrow().clone().map(TurnMark)
     }
 
+    /// When this thread's session started, in milliseconds, once its first turn has.
+    pub(super) fn session_since(&self) -> Option<i64> {
+        self.session_since.get()
+    }
+
     /// Where this thread's session starts, for "This session".
     pub(super) fn session_start(&self) -> crate::diff::SessionStart {
         match self.session.borrow().as_ref().and_then(|s| s.ready()) {
@@ -335,7 +349,16 @@ impl ThreadDiffs {
 
     /// From when the baseline of the noted worktree at `toplevel` counts.
     pub(super) fn worktree_from(&self, toplevel: &Path) -> Option<WorktreeFrom> {
-        self.worktree_froms.borrow().get(toplevel).copied()
+        let from = self.worktree_froms.borrow().get(toplevel).copied()?;
+        Some(WorktreeFrom {
+            made: from.made || self.made_worktrees.borrow().contains(toplevel),
+            ..from
+        })
+    }
+
+    /// Records the worktrees this thread's session made.
+    pub(super) fn note_made(&self, worktrees: impl Iterator<Item = PathBuf>) {
+        self.made_worktrees.borrow_mut().extend(worktrees);
     }
 
     /// Records from when a worktree's baseline counts: a lease's from always, one found late from the session's start, otherwise now.
@@ -344,11 +367,17 @@ impl ThreadDiffs {
             _ if lease => WorktreeFrom {
                 since: i64::MIN,
                 late: false,
+                made: true,
             },
-            Some(since) => WorktreeFrom { since, late: true },
+            Some(since) => WorktreeFrom {
+                since,
+                late: true,
+                made: false,
+            },
             None => WorktreeFrom {
                 since: now_ms(),
                 late: false,
+                made: false,
             },
         };
         self.worktree_froms
@@ -462,6 +491,18 @@ impl ThreadDiffs {
             &entry.current
         };
         Some((record.start.ready()?.rev, record.end.ready()?.rev))
+    }
+
+    /// When the snapshots of [`Self::worktree_last_turn`] were asked for and taken, in milliseconds.
+    pub(super) fn worktree_last_turn_times(&self, toplevel: &Path) -> Option<(i64, i64)> {
+        let snapshots = self.turn_snapshots.borrow();
+        let entry = snapshots.get(toplevel)?;
+        let record = if self.in_turn.get() {
+            entry.last.as_ref()?
+        } else {
+            &entry.current
+        };
+        Some((record.start.at.get(), record.end.at.get()))
     }
 
     /// Whether a turn job still describes the moment it was queued for: a start while its turn runs, an end before the next turn begins.

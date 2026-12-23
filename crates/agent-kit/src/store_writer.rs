@@ -881,6 +881,13 @@ fn ensure_attachment_index(store: &Store) {
     }
 }
 
+/// As [`ensure_outcome_index`], for the rows that say who worked in a folder.
+fn ensure_work_index(store: &Store) {
+    if let Err(e) = store.ensure_work_index() {
+        tracing::error!(error = %e, "could not create the work index");
+    }
+}
+
 /// Opens the writer's own connection.
 fn open_writer(path: &Path) -> Result<Store> {
     let store = Store::open(path)?;
@@ -956,6 +963,7 @@ fn run(
                     ensure_search_index(store);
                     ensure_outcome_index(store);
                     ensure_attachment_index(store);
+                    ensure_work_index(store);
                     dirty = true;
                 }
                 if dirty {
@@ -1931,6 +1939,7 @@ mod tests {
         assert!(!has_object(&path, "events_turn_ends"));
         assert!(!has_object(&path, "events_sessions"));
         assert!(!has_object(&path, "events_attachments"));
+        assert!(!has_object(&path, "events_work"));
         let reader = Store::open(&path).expect("reader");
         assert_eq!(
             reader
@@ -1963,6 +1972,7 @@ mod tests {
             "events_turn_ends",
             "events_sessions",
             "events_attachments",
+            "events_work",
         ];
         while !built.iter().all(|name| has_object(&path, name)) {
             assert!(Instant::now() < deadline, "the indexes were never built");

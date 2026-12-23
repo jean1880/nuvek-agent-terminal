@@ -2831,6 +2831,7 @@ mod tests {
     mod status_tests;
     mod switch_continuation_tests;
     mod usage_tests;
+    mod wake_tests;
 }
 const REVOKE_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) struct P1Routes;
@@ -3047,6 +3048,7 @@ pub(super) struct Runtime {
     pub root_generations: HashMap<String, ProcessGeneration>,
     pub registry_dirty: bool,
     pub reports_dirty: bool,
+    pub wakes: HashSet<WorkerId>,
     #[cfg(test)]
     pub registry_builds: usize,
     pub changes: HashMap<WorkerId, super::waits::Waiters>,
@@ -3062,6 +3064,8 @@ pub(super) struct Runtime {
     pub hold_cancel_accept: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_launch: Option<Rc<std::cell::Cell<bool>>>,
+    #[cfg(test)]
+    pub hold_wake: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_before_insert: Option<Rc<std::cell::Cell<bool>>>,
 }
@@ -3882,6 +3886,8 @@ impl Supervisor {
                 w.mode = s.effective_mode().delegation_safe();
             }
         }
+        drop(state);
+        self.schedule_wake(&id);
     }
     pub(crate) fn before_root_turn(self: &Rc<Self>, thread: &str) -> RootTurnGate {
         let needed = {
@@ -3928,6 +3934,7 @@ impl Supervisor {
             if sup.root_session_current(&needed.0, &session) && sup.epoch(&needed.0).is_ok() {
                 session.note("Delegation was rebound; previous permission cards and session grants have expired.");
                 session.rebind_start();
+                sup.schedule_wake(&needed.0);
             }
         });
         RootTurnGate::Deferred
@@ -4525,6 +4532,7 @@ impl Supervisor {
         drop(state);
         self.state_changed(root);
         self.notify_registry();
+        self.wake_tree(root);
         self.release_closed(root);
         Ok(())
     }
@@ -4558,6 +4566,7 @@ impl Supervisor {
             self.notify_registry();
         }
         self.state_changed(root);
+        self.wake_tree(root);
         self.release_closed(root);
     }
     /// Drops every capability of a root's tree and closes their connections.

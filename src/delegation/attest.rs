@@ -363,6 +363,7 @@ impl DelegationHooks for Hooks {
             .filter(|w| w.generation == generation && w.row.parent_id.is_some())
             .map_or(super::readback::Step::Wait, |w| w.readback.started());
         sup.readback_step(&self.worker, step);
+        sup.schedule_wake(&self.worker);
     }
     fn process_stopping(&self, generation: ProcessGeneration) {
         let Some(sup) = self.supervisor.upgrade() else {

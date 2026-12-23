@@ -31,7 +31,7 @@ mod limit;
 mod reply_questions;
 mod scheduled;
 
-pub(crate) use limit::ContinueOutcome;
+pub(crate) use limit::OwnTurnOutcome;
 pub(crate) use scheduled::ScheduledOutcome;
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};

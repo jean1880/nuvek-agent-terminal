@@ -12,9 +12,9 @@ pub(crate) const CONTINUE_PROMPT: &str =
 
 const CONTINUE_NOTICE: &str = "Usage limit reset: the agent was asked to continue.";
 
-/// What became of [`ChatSession::continue_after_limit`].
+/// What became of a turn the app asked for itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContinueOutcome {
+pub(crate) enum OwnTurnOutcome {
     Started,
     Busy,
     Refused,
@@ -22,8 +22,15 @@ pub(crate) enum ContinueOutcome {
 
 impl ChatSession {
     /// Sends [`CONTINUE_PROMPT`] if nothing is in the way, restarting the agent's process.
-    pub(crate) fn continue_after_limit(&self) -> ContinueOutcome {
-        self.inner.continue_after_limit()
+    pub(crate) fn continue_after_limit(&self) -> OwnTurnOutcome {
+        self.inner
+            .start_own_turn(TurnPurpose::LimitContinue, CONTINUE_PROMPT, CONTINUE_NOTICE)
+    }
+
+    /// Sends the prompt that names a root's unread messages if nothing is in the way.
+    pub(crate) fn wake_for_inbox(&self, prompt: &str, notice: &str) -> OwnTurnOutcome {
+        self.inner
+            .start_own_turn(TurnPurpose::InboxWake, prompt, notice)
     }
 
     /// Whether this session is a delegated worker.
@@ -33,30 +40,36 @@ impl ChatSession {
 }
 
 impl Inner {
-    fn continue_after_limit(self: &Rc<Self>) -> ContinueOutcome {
+    /// Starts a turn with a prompt the app wrote, shown as a notice.
+    fn start_own_turn(
+        self: &Rc<Self>,
+        purpose: TurnPurpose,
+        prompt: &str,
+        notice: &str,
+    ) -> OwnTurnOutcome {
         if self.child.is_some() || self.stopped_by_user.get() || self.remote.is_some() {
-            return ContinueOutcome::Refused;
+            return OwnTurnOutcome::Refused;
         }
-        if self.turn_blocker(TurnPurpose::LimitContinue).is_some()
+        if self.turn_blocker(purpose).is_some()
             || !self.root_prompt_allowed()
             || !self.apply_retired()
         {
-            return ContinueOutcome::Busy;
+            return OwnTurnOutcome::Busy;
         }
-        info!("continuing the thread: its agent's usage limit has reset");
+        info!(?purpose, "starting a turn the app asked for");
         let handoff = if self.handoff_in_flight.get() {
             None
         } else {
             self.pending_handoff.borrow().clone()
         };
         let sent = handoff.as_ref().map_or_else(
-            || CONTINUE_PROMPT.to_owned(),
-            |h| provider_message_with_handoff(&h.summary, &h.fence, CONTINUE_PROMPT),
+            || prompt.to_owned(),
+            |h| provider_message_with_handoff(&h.summary, &h.fence, prompt),
         );
         let carried = handoff.is_some();
         let kept_before = self.pre_init_prompts.borrow().len();
         if !self.dispatch_in_flight(&sent, handoff, &[]) {
-            return ContinueOutcome::Busy;
+            return OwnTurnOutcome::Busy;
         }
         if !self.wrote_now() && self.starting.borrow().is_none() {
             self.prompt_in_flight.set(false);
@@ -65,13 +78,13 @@ impl Inner {
             }
             self.state.borrow_mut().running_turn = false;
             self.pre_init_prompts.borrow_mut().truncate(kept_before);
-            return ContinueOutcome::Busy;
+            return OwnTurnOutcome::Busy;
         }
         self.continue_on_switch_to.set(None);
         self.work_epoch.set(self.work_epoch.get().wrapping_add(1));
         self.emit(Envelope::new(Event::Notice {
-            text: CONTINUE_NOTICE.to_owned(),
+            text: notice.to_owned(),
         }));
-        ContinueOutcome::Started
+        OwnTurnOutcome::Started
     }
 }

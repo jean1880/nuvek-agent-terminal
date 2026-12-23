@@ -851,6 +851,7 @@ impl Supervisor {
                 .controls
                 .retain(|_, entry| &entry.worker != worker || is_steer(entry));
             self.drain_deferred(worker);
+            self.schedule_wake(worker);
         }
         let scoped = ScopedEnvelope {
             scope,
@@ -1065,6 +1066,7 @@ impl Supervisor {
             session.shutdown(true);
         }
         self.drain_deferred(worker);
+        self.schedule_wake(worker);
         self.notify_registry();
         self.notify_run_reports(worker);
     }

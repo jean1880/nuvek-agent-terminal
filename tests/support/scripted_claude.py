@@ -87,6 +87,8 @@ for line in sys.stdin:
             sys.exit(3)
         while bootstrap and (root / "hold-bootstrap").exists():
             time.sleep(0.01)
+        while "[until go]" in text and not bootstrap and not (root / "go").exists():
+            time.sleep(0.01)
         if "hold" not in text or bootstrap:
             done = {"type": "result", "subtype": "success", "is_error": False,
                     "session_id": "synthetic-session",

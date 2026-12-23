@@ -1987,7 +1987,7 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
 /// Continuing after a usage limit.
 #[test]
 fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent() {
-    use crate::chat::session::ContinueOutcome;
+    use crate::chat::session::OwnTurnOutcome;
     in_loop(|ctx| {
         let dir = tempfile::tempdir().expect("dir");
         let store = Rc::new(Store::open_in_memory().expect("store"));
@@ -2026,24 +2026,83 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
 
         session.send_prompt("second");
         assert!(session.status().running_turn);
-        assert_eq!(session.continue_after_limit(), ContinueOutcome::Busy);
+        assert_eq!(session.continue_after_limit(), OwnTurnOutcome::Busy);
         assert_eq!(notices(), 0);
         assert!(pump_until(ctx, 10, || idle(&session)));
 
-        assert_eq!(session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(session.continue_after_limit(), OwnTurnOutcome::Started);
         assert_eq!(notices(), 1);
         assert!(pump_until(ctx, 10, || continued() == 1));
         assert!(pump_until(ctx, 10, || idle(&session)));
 
         session.inner.stop_current();
         assert!(pump_until(ctx, 10, || !session.status().alive));
-        assert_eq!(session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(session.continue_after_limit(), OwnTurnOutcome::Started);
         assert!(pump_until(ctx, 10, || continued() == 2));
         assert!(pump_until(ctx, 10, || idle(&session)));
 
         session.inner.stopped_by_user.set(true);
-        assert_eq!(session.continue_after_limit(), ContinueOutcome::Refused);
+        assert_eq!(session.continue_after_limit(), OwnTurnOutcome::Refused);
         assert_eq!(notices(), 2);
+        session.shutdown(false);
+    });
+}
+
+/// A wake is a notice, waits for a limit and a pending switch, and restarts a gone agent.
+#[test]
+fn a_wake_waits_its_turn_restarts_a_gone_agent_and_is_never_the_users_message() {
+    use crate::chat::session::OwnTurnOutcome;
+    in_loop(|ctx| {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Rc::new(Store::open_in_memory().expect("store"));
+        let thread = fresh(&store, &dir.path().to_string_lossy());
+        let (sink, seen) = make_sink();
+        let session = ChatSession::with_env(
+            Box::new(agent_core::claude::ClaudeAdapter::new()),
+            super::idle_claude(dir.path()),
+            store,
+            thread,
+            sink,
+            minimal_env(dir.path()),
+        );
+        let wake = || session.wake_for_inbox("[agent-terminal] 1 unread", "The agent was woken");
+        let sent = || {
+            let log = std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
+            log.matches("1 unread").count()
+        };
+        let idle = |s: &ChatSession| s.status().alive && !s.status().running_turn;
+        let ended = |e: &Event| matches!(e, Event::TurnCompleted { .. });
+        assert!(pump_until(ctx, 10, || has(&seen, ended) && idle(&session)));
+
+        session.set_limit_wait(true);
+        assert_eq!(wake(), OwnTurnOutcome::Busy);
+        session.set_limit_wait(false);
+        session
+            .inner
+            .continue_on_switch_to
+            .set(Some((Driver::Codex, 1)));
+        assert_eq!(wake(), OwnTurnOutcome::Busy);
+        session.inner.continue_on_switch_to.set(None);
+
+        assert_eq!(wake(), OwnTurnOutcome::Started);
+        assert_eq!(wake(), OwnTurnOutcome::Busy, "never into a running turn");
+        assert!(pump_until(ctx, 10, || sent() == 1 && idle(&session)));
+        session.inner.stop_current();
+        assert!(pump_until(ctx, 10, || !session.status().alive));
+        assert_eq!(wake(), OwnTurnOutcome::Started);
+        assert!(pump_until(ctx, 10, || sent() == 2 && idle(&session)));
+
+        let notice = |e: &Event| matches!(e, Event::Notice { text } if text.contains("was woken"));
+        assert_eq!(seen.borrow().iter().filter(|e| notice(&e.event)).count(), 2);
+        assert!(!has(&seen, |e| matches!(
+            e,
+            Event::ItemStarted {
+                kind: ItemKind::UserMessage,
+                ..
+            }
+        )));
+        session.inner.stopped_by_user.set(true);
+        assert_eq!(wake(), OwnTurnOutcome::Refused);
         session.shutdown(false);
     });
 }
@@ -2052,7 +2111,7 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
 #[test]
 fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
     use crate::chat::session::limit::CONTINUE_PROMPT;
-    use crate::chat::session::ContinueOutcome;
+    use crate::chat::session::OwnTurnOutcome;
     in_loop(|ctx| {
         let dir = tempfile::tempdir().expect("dir");
         let store = Rc::new(Store::open_in_memory().expect("store"));
@@ -2089,7 +2148,7 @@ fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
             handoff: None,
             images: Vec::new(),
         });
-        assert_eq!(session.continue_after_limit(), ContinueOutcome::Busy);
+        assert_eq!(session.continue_after_limit(), OwnTurnOutcome::Busy);
         assert_eq!(
             kept(&session),
             vec![CONTINUE_PROMPT.to_owned()],

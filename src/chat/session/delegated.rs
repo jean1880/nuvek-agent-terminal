@@ -37,6 +37,7 @@ pub(super) fn labelled_text(input: &DelegatedInput) -> String {
             input.from_label, input.operation
         ),
         InputSource::Message { id, kind, .. } => message_label(kind, &input.from_label, id),
+        InputSource::Wake { .. } => return input.text.clone(),
     };
     format!("{label}\n{}", input.text)
 }
@@ -50,6 +51,7 @@ fn message_id(input: &DelegatedInput) -> Option<MessageId> {
             .as_str()
             .strip_prefix(OperationId::PREFIX)
             .and_then(|suffix| MessageId::from_suffix(suffix).ok()),
+        InputSource::Wake { .. } => None,
     }
 }
 
@@ -58,6 +60,7 @@ fn message_id(input: &DelegatedInput) -> Option<MessageId> {
 pub(super) enum TurnPurpose {
     LimitContinue,
     Scheduled,
+    InboxWake,
 }
 
 impl ChatSession {
@@ -184,12 +187,17 @@ impl Inner {
 
     /// What keeps a turn nobody typed, for `purpose`, from starting now.
     pub(super) fn turn_blocker(&self, purpose: TurnPurpose) -> Option<&'static str> {
-        let scheduled = purpose == TurnPurpose::Scheduled;
+        let waits_for_limit = purpose != TurnPurpose::LimitContinue;
+        let wake = purpose == TurnPurpose::InboxWake;
         let state = self.state.borrow();
         let reasons = [
             (
-                scheduled && self.limit_waiting.get(),
+                waits_for_limit && self.limit_waiting.get(),
                 "the thread waits for its usage limit",
+            ),
+            (
+                wake && self.continue_on_switch_to.get().is_some(),
+                "a switch is pending",
             ),
             (state.running_turn, "a turn is running"),
             (
@@ -236,6 +244,39 @@ impl Inner {
         self.proc.borrow().as_ref().is_some_and(|p| p.can_write())
     }
 
+    /// Returns the event a delivery is shown and stored as.
+    fn shown_input(&self, input: &DelegatedInput) -> Option<Event> {
+        let to = self.worker.borrow().clone()?;
+        let (kind, direction) = match &input.source {
+            InputSource::Wake { notice, .. } => {
+                return Some(Event::Notice {
+                    text: notice.clone(),
+                })
+            }
+            InputSource::Message {
+                kind, direction, ..
+            } => (*kind, *direction),
+            InputSource::Bootstrap | InputSource::Task => (
+                MessageKind::Instruction,
+                if self.child.is_some() {
+                    Direction::ParentToChild
+                } else {
+                    Direction::ChildToParent
+                },
+            ),
+        };
+        Some(Event::DelegatedMessage {
+            message_id: message_id(input)?,
+            direction,
+            kind,
+            from: input.from.clone(),
+            to,
+            reply_to: None,
+            text: input.text.clone(),
+            delivery: DeliveryState::Submitted,
+        })
+    }
+
     fn deliver_delegated(self: &Rc<Self>, input: DelegatedInput) -> DelegatedOutcome {
         let driver = self.adapter.borrow().driver();
         let fits = match &input.plan {
@@ -273,36 +314,13 @@ impl Inner {
         if matches!(input.plan, DeliveryPlan::SteerNow(_)) && native_turn.is_none() {
             return DelegatedOutcome::Refused(ErrorCode::StaleRun);
         }
-        let (Some(to), Some(message_id)) = (self.worker.borrow().clone(), message_id(&input))
-        else {
+        let Some(shown) = self.shown_input(&input) else {
             warn!("a delegated input arrived for a session with no worker named; refused");
             return DelegatedOutcome::Refused(ErrorCode::InternalError);
         };
         let text = labelled_text(&input);
-        let (kind, direction) = match &input.source {
-            InputSource::Message {
-                kind, direction, ..
-            } => (*kind, *direction),
-            InputSource::Bootstrap | InputSource::Task => (
-                MessageKind::Instruction,
-                if self.child.is_some() {
-                    Direction::ParentToChild
-                } else {
-                    Direction::ChildToParent
-                },
-            ),
-        };
         let generation = self.generation.get();
-        self.emit(Envelope::new(Event::DelegatedMessage {
-            message_id,
-            direction,
-            kind,
-            from: input.from.clone(),
-            to,
-            reply_to: None,
-            text: input.text.clone(),
-            delivery: DeliveryState::Submitted,
-        }));
+        self.emit(Envelope::new(shown));
         if generation != self.generation.get()
             || !self.state.borrow().alive
             || self.rebinding.get()

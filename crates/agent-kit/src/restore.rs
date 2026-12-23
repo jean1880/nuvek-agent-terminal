@@ -26,6 +26,37 @@ pub struct RestorePlan {
     pub changed: Vec<String>,
     pub deleted: Vec<String>,
     pub protected: Vec<String>,
+    pub left: Vec<String>,
+}
+
+impl RestorePlan {
+    /// Whether the restore would do nothing.
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.deleted.is_empty()
+    }
+
+    /// Leaves every changed path `alone` answers for exactly as it is, giving up the undo point when nothing else is left to do.
+    pub fn leave(&mut self, repo: &RepoInfo, alone: impl Fn(&str) -> bool) {
+        if self.is_empty() {
+            return;
+        }
+        let (left, changed): (Vec<_>, Vec<_>) =
+            self.changed.drain(..).partition(|path| alone(path));
+        self.changed = changed;
+        self.deleted.retain(|path| !left.contains(path));
+        self.protected.extend(left.iter().cloned());
+        self.left.extend(left);
+        if self.is_empty() {
+            discard(repo, &self.pinned);
+        }
+    }
+}
+
+/// The paths that differ between two states, a rename giving both names.
+pub fn differing(repo: &RepoInfo, from: &str, to: &str) -> Result<HashSet<String>, String> {
+    Ok(nul_paths(&names(repo, from, to, None)?)
+        .into_iter()
+        .collect())
 }
 
 /// Of the paths a pin skipped, those the target has, a skipped directory.
@@ -279,6 +310,7 @@ pub fn prepare(repo: &RepoInfo, key: u64, target: &str) -> Result<RestorePlan, S
         changed,
         deleted,
         protected,
+        left: Vec::new(),
     })
 }
 
@@ -314,6 +346,19 @@ pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
         text.push_str(&format!(
             "… and {} more\n",
             plan.changed.len() - LISTED_PATHS
+        ));
+    }
+    if !plan.left.is_empty() {
+        text.push_str(&format!(
+            "\nLeft as they are because another thread changed them or may have: \
+             {} file(s), such as {}.\n",
+            plan.left.len(),
+            plan.left
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     for (ignored_now, wording) in [
@@ -412,6 +457,10 @@ fn restore_checked(
     let mut refused = Vec::new();
     let mut emptied = Vec::new();
     for rel in nul_paths_raw(&added) {
+        let name = rel.to_string_lossy();
+        if plan.protected.iter().any(|p| covers(p, &name)) {
+            continue;
+        }
         let Some(path) = contained(&toplevel, &rel) else {
             refused.push(rel.display().to_string());
             continue;
@@ -496,6 +545,7 @@ mod tests {
             changed: vec!["a.rs".into(), "new.rs".into()],
             deleted: vec!["new.rs".into()],
             protected: Vec::new(),
+            left: Vec::new(),
         };
         let text = summary(&plan, "how they were before the last turn", false);
         assert!(text.starts_with(
@@ -537,6 +587,7 @@ mod tests {
             changed: vec!["a.rs".into()],
             deleted: Vec::new(),
             protected: vec!["data.bin".into()],
+            left: vec!["theirs.rs".into()],
         };
         let text = summary(&plan, "the checkpoint", false);
         assert!(text.contains(
@@ -784,6 +835,43 @@ mod tests {
                 fs::read_to_string(dir.join("data.bin")).unwrap(),
                 "pinned current\n"
             );
+        }
+
+        #[test]
+        fn files_left_alone_are_neither_restored_nor_deleted() {
+            let Some(tmp) = new_repo() else { return };
+            let dir = tmp.path();
+            let repo = discover(dir).unwrap().unwrap();
+            let head = sh(dir, &["rev-parse", "HEAD"]);
+            for path in ["keep.txt", "mine.txt", "theirs.txt"] {
+                fs::write(dir.join(path), "later\n").unwrap();
+            }
+            let mut plan = prepare(&repo, 4, &head).unwrap();
+            plan.leave(&repo, |path| path != "mine.txt");
+            assert_eq!(plan.changed, ["mine.txt"]);
+            assert_eq!(plan.deleted, ["mine.txt"]);
+            assert_eq!(plan.left, ["keep.txt", "theirs.txt"]);
+            assert!(summary(&plan, "x", false).contains("2 file(s), such as keep.txt, theirs.txt"));
+            let done = apply(&repo, &plan).unwrap();
+            assert!(done.mismatched.is_empty(), "{done:?}");
+            assert!(!dir.join("mine.txt").exists());
+            for path in ["keep.txt", "theirs.txt"] {
+                assert_eq!(fs::read_to_string(dir.join(path)).unwrap(), "later\n");
+            }
+            assert_eq!(
+                differing(&repo, &plan.pinned.commit, &head).unwrap().len(),
+                3
+            );
+
+            let mut none = prepare(&repo, 4, &head).unwrap();
+            none.leave(&repo, |_| true);
+            assert!(none.is_empty());
+            let gone = std::process::Command::new("git")
+                .args(["-C", &dir.to_string_lossy(), "rev-parse", "-q", "--verify"])
+                .arg(&none.pinned.refname)
+                .output()
+                .unwrap();
+            assert!(!gone.status.success(), "its undo point is given up");
         }
 
         #[test]

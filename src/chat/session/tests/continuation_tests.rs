@@ -1,6 +1,6 @@
 use super::super::scripted_tests::minimal_env;
 use super::*;
-use crate::chat::session::ContinueOutcome;
+use crate::chat::session::OwnTurnOutcome;
 use crate::delegation::seam::SessionOptions;
 use agent_core::delegation::ProcessGeneration;
 
@@ -182,7 +182,7 @@ fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
             t.session.scheduled_busy_reason(),
             Some("the thread waits for its usage limit")
         );
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Started);
         assert!(pump_until(ctx, 10, || t
             .sent_old()
             .contains("Your usage limit has reset")));
@@ -203,13 +203,13 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
         t.session.set_limit_wait(true);
 
         t.session.interrupt();
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Refused);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Refused);
         assert!(!t.sent_old().contains("Your usage limit has reset"));
 
         t.session.send_prompt("again");
         assert!(pump_until(ctx, 10, || t.idle() && t.sent_old().contains("again")));
         t.session.set_limit_wait(true);
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Started);
         t.session.shutdown(false);
     });
 }
@@ -383,7 +383,7 @@ fn the_continuation_after_a_limit_carries_and_spends_a_pending_handoff() {
             carried: 1,
             total: 1,
         });
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Started);
         assert!(pump_until(ctx, 10, || t
             .sent_old()
             .contains("Your usage limit has reset")));
@@ -456,7 +456,7 @@ fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
         t.session.interrupt_for_switch();
         assert!(!t.session.is_stopped_by_user());
         t.session.set_limit_wait(true);
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Started);
         assert!(pump_until(ctx, 10, || t.idle()));
 
         t.session.inner.stopped_by_user.set(true);
@@ -511,7 +511,7 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
         t.session.set_limit_wait(true);
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Started);
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("Your usage limit has reset")));
 
@@ -540,7 +540,7 @@ fn a_continue_in_confirmed_after_the_work_finished_continues_nothing() {
         let asked = t.session.work_epoch();
 
         t.session.set_limit_wait(true);
-        assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
+        assert_eq!(t.session.continue_after_limit(), OwnTurnOutcome::Started);
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("Your usage limit has reset")));
 

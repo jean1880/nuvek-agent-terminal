@@ -103,6 +103,8 @@ mod tests {
             last_activity: Some("read /srv/app/main.rs".into()),
             created_at: 0,
             updated_at: 0,
+            wake: "needs_me".into(),
+            woken_seq: 0,
         }
     }
 

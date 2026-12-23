@@ -830,6 +830,18 @@ in a terminal instead. The branch and the worktree are always kept: afterwards t
 the command that deletes the branch, for you to run once the worktree is removed, and **Close
 Thread** closes the thread, which offers **Remove** as usual.
 
+### Messages from sub-agents
+
+A thread that starts sub-agents is told of them through its inbox: a finished run's final
+reply, a question, a blocked notice, a progress report, or a failure (a failed run, a dead
+process, a usage limit). The sidebar row counts the ones the agent has not read. Depending on
+what the agent chose when it started the sub-agent (`wake`: `needs_me`, the default, `all` or
+`none`), an unread message can also start a turn in the idle thread, shown as a notice such as
+"The agent was woken: 2 unread messages from your workers: …". Several messages start one turn,
+the same messages never start a second one, a thread you stopped is left alone until you write
+to it, and one stopped by its usage limit until the limit has reset or you write to it. See the
+[delegation guide](delegation/user-guide.md).
+
 
 ### Theme
 

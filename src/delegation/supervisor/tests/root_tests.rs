@@ -17,14 +17,14 @@ impl Root {
     }
 
     /// Lines sent to the agent as a user turn.
-    fn user_turns(&self) -> usize {
+    pub(super) fn user_turns(&self) -> usize {
         self.prompts()
             .lines()
             .filter(|l| l.contains("\"type\":\"user\""))
             .count()
     }
 
-    fn notices(&self) -> Vec<String> {
+    pub(super) fn notices(&self) -> Vec<String> {
         self.seen
             .borrow()
             .iter()
@@ -37,7 +37,44 @@ impl Root {
             .collect()
     }
 
-    fn turns_ended(&self) -> usize {
+    /// The prompts that woke the root.
+    pub(super) fn wakes(&self) -> Vec<String> {
+        let prompts = self.prompts();
+        let woke = prompts.lines().filter(|l| l.contains("[agent-terminal]"));
+        woke.map(str::to_owned).collect()
+    }
+
+    /// The notices that say the root was woken.
+    pub(super) fn woken_notices(&self) -> usize {
+        let seen = self.seen.borrow();
+        let woken = |e: &&Envelope| matches!(&e.event, Event::Notice { text } if text.starts_with("The agent was woken"));
+        seen.iter().filter(woken).count()
+    }
+
+    /// Makes the next turns run until [`Root::release`].
+    pub(super) fn hold(&self) {
+        std::fs::write(self.dir.join("hold"), "").unwrap();
+    }
+
+    pub(super) fn release(&self) {
+        std::fs::remove_file(self.dir.join("hold")).unwrap();
+    }
+
+    /// Makes the next turns fail over a usage limit, or work again.
+    pub(super) fn limit(&self, on: bool) {
+        let file = self.dir.join("limit");
+        if on {
+            std::fs::write(file, "").unwrap();
+        } else {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        !self.session.status().running_turn && self.user_turns() < self.turns_ended()
+    }
+
+    pub(super) fn turns_ended(&self) -> usize {
         self.seen
             .borrow()
             .iter()
@@ -63,7 +100,9 @@ pub(super) async fn root_session(
          while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$D/prompts.log\"; \
          case \"$line\" in *'\"type\":\"user\"'*) \
          while [ -e \"$D/hold\" ]; do sleep 0.02; done; \
-         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}';; esac; done\n",
+         if [ -e \"$D/limit\" ]; then \
+         echo '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"usage limit reached\"]}'; else \
+         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'; fi;; esac; done\n",
     )
     .unwrap();
     let thread = sup.state.borrow().roots[root].row.root_thread_id.clone();
@@ -88,7 +127,13 @@ pub(super) async fn root_session(
     let seen: Seen = Rc::default();
     let sink = {
         let seen = seen.clone();
-        Rc::new(move |e: &Envelope| seen.borrow_mut().push(e.clone()))
+        let (sup, thread) = (Rc::downgrade(sup), thread.clone());
+        Rc::new(move |e: &Envelope| {
+            seen.borrow_mut().push(e.clone());
+            if let (Event::TurnCompleted { .. }, Some(sup)) = (&e.event, sup.upgrade()) {
+                sup.on_root_turn_end(&thread);
+            }
+        })
     };
     let session = ChatSession::with_options(
         Box::new(agent_core::claude::ClaudeAdapter::new()),
@@ -135,9 +180,9 @@ async fn completed(sup: &Rc<Supervisor>, worker: &WorkerId) {
     .await;
 }
 
-/// Checks that a child's finished run and its report to an idle root reach the root's mailbox.
+/// Checks that a finished run and a progress report wait in the mailbox and wake nobody by default.
 #[test]
-fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
+fn a_finish_and_a_report_wait_unread_unless_the_parent_asked_for_finishes() {
     in_context(async {
         let (dir, sup, root) = harness();
         let r = root_session(&sup, dir.path(), &root).await;
@@ -161,6 +206,7 @@ fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
                 kind: agent_core::delegation::mailbox::MessageKind::Report,
                 reply_to: None,
                 delivery: Delivery::NextTurn,
+                wake: None,
                 expected_run_id: None,
                 expected_authority_epoch: None,
                 idempotency_key: IdempotencyKey::parse("quiet-report").unwrap(),
@@ -171,6 +217,7 @@ fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
         assert_eq!(r.user_turns(), before, "{}", r.prompts());
         assert_eq!(r.turns_ended(), turns);
         assert!(r.notices().is_empty(), "{:?}", r.notices());
+        assert_eq!(r.woken_notices(), 0);
         assert!(!r.session.status().running_turn);
         let read = tool(
             &sup,
@@ -220,6 +267,7 @@ fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_sh
                 kind,
                 reply_to: None,
                 delivery: Delivery::NextTurn,
+                wake: None,
                 expected_run_id: None,
                 expected_authority_epoch: None,
                 idempotency_key: IdempotencyKey::parse(key).unwrap(),

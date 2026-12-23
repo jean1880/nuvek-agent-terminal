@@ -1729,6 +1729,7 @@ pub(crate) mod tests {
             last_activity: None,
             waiting_on_user: false,
             usage: None,
+            wake: None,
             updated_at: "2026-10-15T00:00:00Z".into(),
         }
     }

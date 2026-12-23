@@ -19,6 +19,7 @@ use crate::heal_tail::{HealTails, LastRows};
 
 mod compare;
 pub mod delegation;
+mod delegation_inbox;
 pub mod delegation_typed;
 mod health;
 mod images;
@@ -29,6 +30,7 @@ mod schedules;
 mod schema_v11;
 mod schema_v12;
 mod schema_v13;
+mod schema_v14;
 mod schema_v8;
 mod search;
 mod spend;
@@ -36,6 +38,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use delegation_inbox::Inbox;
 pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
@@ -55,7 +58,7 @@ pub type ProviderThreadId = String;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const SYNC_FULL: i64 = 2;
 const DISMISSED_KEY: &str = "dismissed_natives";
 const FORGOTTEN_FOLDERS_KEY: &str = "thread_folders_forgotten";
@@ -4478,6 +4481,9 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
     }
     if current < 13 && target >= 13 {
         schema_v13::migrate(conn)?;
+    }
+    if current < 14 && target >= 14 {
+        schema_v14::migrate(conn)?;
     }
     let broken: Option<String> = conn
         .query_row(

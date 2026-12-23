@@ -18,7 +18,7 @@ use crate::agent_proc::AgentEnv;
 use crate::availability::{
     classify, probe_targets, unavailable_banner, AgentAvailability, Availability,
 };
-use crate::chat::session::ContinueOutcome;
+use crate::chat::session::OwnTurnOutcome;
 use crate::chat::session::{build_handoff, retired_notice, AgentLaunch, ChatSession, RetiredModel};
 use crate::chat::view::model::{reset_clock, reset_epoch};
 use crate::chat::view::usage::UsageIndicator;
@@ -3494,6 +3494,9 @@ impl AgentTerminalWindow {
                         obj.imp().refresh_sidebar();
                     }
                     obj.imp().continue_after_limits();
+                    if let Some(supervisor) = crate::delegation::supervisor() {
+                        supervisor.wake_parents();
+                    }
                     glib::ControlFlow::Continue
                 }
             ),
@@ -3639,13 +3642,13 @@ impl AgentTerminalWindow {
         }
         for (thread, session) in due {
             match session.continue_after_limit() {
-                ContinueOutcome::Started => {
+                OwnTurnOutcome::Started => {
                     info!("thread {thread} continues: its usage limit has reset");
                     self.with_chat_mut(&thread, |c| c.limit.continued());
                     self.end_limit_wait_of(&thread);
                 }
-                ContinueOutcome::Busy => {}
-                ContinueOutcome::Refused => self.end_limit_wait_of(&thread),
+                OwnTurnOutcome::Busy => {}
+                OwnTurnOutcome::Refused => self.end_limit_wait_of(&thread),
             }
         }
     }

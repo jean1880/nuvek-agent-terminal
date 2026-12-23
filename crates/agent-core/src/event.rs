@@ -16,8 +16,20 @@ pub struct Envelope {
     pub event: Event,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<MessagePhase>,
     #[serde(skip)]
     pub at: Option<i64>,
+}
+
+/// What an agent says one of its messages is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Commentary,
+    FinalAnswer,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Envelope {
@@ -27,6 +39,7 @@ impl Envelope {
             request: None,
             event,
             raw: None,
+            phase: None,
             at: None,
         }
     }

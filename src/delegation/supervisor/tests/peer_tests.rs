@@ -35,6 +35,7 @@ fn peer_send(
         kind,
         reply_to: None,
         delivery,
+        wake: None,
         expected_run_id: None,
         expected_authority_epoch: None,
         idempotency_key: IdempotencyKey::parse(key).unwrap(),

@@ -1012,6 +1012,9 @@ impl CodexAdapter {
         }
         let (status, output, error) = item_result(item);
         self.complete_item(out, id, status, output, error);
+        if let Some(done) = out.last_mut() {
+            done.phase = s(item, "phase").and_then(crate::serde_name::parse_lenient);
+        }
     }
 
     fn on_text_delta(
@@ -4938,6 +4941,27 @@ mod tests {
         }
         assert!(wrote.is_empty(), "unmatched writes: {wrote:?}");
         events
+    }
+
+    #[test]
+    fn a_finished_message_carries_its_phase() {
+        let mut a = started(Mode::Ask);
+        let mut phases = Vec::new();
+        for phase in [
+            json!("commentary"),
+            json!("final_answer"),
+            json!("new"),
+            json!(null),
+        ] {
+            let done = json!({"method": "item/completed", "params": {"threadId": "th-1",
+                "turnId": "tu", "item": {"type": "agentMessage", "id": phase.to_string(),
+                "text": "words", "phase": phase}}});
+            let out = a.feed(&done.to_string());
+            phases.push(out.last().and_then(|e| e.phase));
+        }
+        use crate::event::MessagePhase::{Commentary, FinalAnswer, Unknown};
+        let said = [Some(Commentary), Some(FinalAnswer), Some(Unknown), None];
+        assert_eq!(phases, said);
     }
 
     #[test]

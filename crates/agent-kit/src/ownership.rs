@@ -34,28 +34,28 @@ impl Place {
         }
     }
 
-    /// `dir` below the worktree's top; `None` when it is outside or in a repository of its own.
+    /// `dir` below the worktree's top; `None` when it is outside, in a repository of its own or cannot be followed.
     fn dir(&mut self, dir: &Path) -> Option<PathBuf> {
         if let Some(known) = self.dirs.get(dir) {
             return known.clone();
         }
-        let real = resolved(dir);
-        let below = real.strip_prefix(&self.top).ok().map(Path::to_path_buf);
-        let found = below.filter(|_| {
+        let found = followed(dir).and_then(|real| {
+            let below = real.strip_prefix(&self.top).ok()?.to_path_buf();
             real.ancestors()
                 .take_while(|a| *a != self.top)
                 .all(|a| !a.join(".git").exists())
+                .then_some(below)
         });
         self.dirs.insert(dir.to_path_buf(), found.clone());
         found
     }
 
-    /// The name git gives the file at `path`, a link followed to its target; `None` outside the worktree.
+    /// The name git gives the file at `path`, a link followed to its target; `None` outside the worktree or when it cannot be followed.
     fn file(&mut self, path: &Path) -> Option<String> {
-        let path = normalised(path);
-        let path = match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_symlink() => path.canonicalize().unwrap_or(path),
-            _ => path,
+        let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+        let path = match path.file_name() {
+            Some(_) if !link => path.to_path_buf(),
+            _ => path.canonicalize().ok()?,
         };
         let dir = self.dir(path.parent()?)?;
         Some(dir.join(path.file_name()?).to_string_lossy().into_owned())
@@ -67,34 +67,36 @@ impl Place {
     }
 }
 
-/// `path` with its `.` and `..` taken out by name alone.
-fn normalised(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+/// The absolute `path` as the system follows it, each link before the `..` after it; a tail not there is kept, `None` when a part cannot be followed.
+fn followed(path: &Path) -> Option<PathBuf> {
+    let mut real = PathBuf::new();
+    let mut missing = false;
     for part in path.components() {
         match part {
             Component::CurDir => {}
+            Component::ParentDir if missing => return None,
             Component::ParentDir => {
-                out.pop();
+                real.pop();
             }
-            other => out.push(other),
+            Component::Normal(name) => {
+                real.push(name);
+                if missing {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&real) {
+                    Ok(meta) if meta.is_symlink() => {
+                        real = real.canonicalize().ok()?;
+                    }
+                    Ok(meta) if !meta.is_dir() => return None,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+                    Err(_) => return None,
+                }
+            }
+            other => real.push(other),
         }
     }
-    out
-}
-
-/// `dir` with the links of its nearest existing ancestor followed.
-fn resolved(dir: &Path) -> PathBuf {
-    let dir = normalised(dir);
-    for ancestor in dir.ancestors() {
-        if let (Ok(real), Ok(rest)) = (ancestor.canonicalize(), dir.strip_prefix(ancestor)) {
-            return if rest.as_os_str().is_empty() {
-                real
-            } else {
-                real.join(rest)
-            };
-        }
-    }
-    dir
+    real.is_absolute().then_some(real)
 }
 
 /// A turn being read: when it began, and whether it worked in the worktree.
@@ -499,6 +501,7 @@ mod tests {
         let top = tmp.path().canonicalize().unwrap();
         let away = top.join("sub/repo");
         std::fs::create_dir_all(away.join(".git")).unwrap();
+        std::fs::create_dir(top.join("sub/x")).unwrap();
         let work = thread(
             &top.join("sub"),
             vec![
@@ -532,6 +535,32 @@ mod tests {
             ],
         );
         assert_eq!(read(&top, vec![visits]).turns, [span(10, 20)]);
+    }
+
+    #[test]
+    fn an_edits_path_is_followed_as_the_system_follows_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(top.join("dir/deep")).unwrap();
+        std::fs::write(top.join("x"), "theirs").unwrap();
+        std::os::unix::fs::symlink("dir/deep", top.join("link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", top.join("dangling")).unwrap();
+        let edited = |path: &str| {
+            let rows = vec![(11, edit("a", path)), (12, done("a", true))];
+            let mut files: Vec<_> = read(&top, vec![thread(&top, rows)])
+                .edits
+                .into_keys()
+                .collect();
+            files.sort();
+            files
+        };
+        assert_eq!(edited("link/../x"), ["dir/x"]);
+        assert_eq!(edited("dir/../x"), ["x"]);
+        assert_eq!(edited("link/new.rs"), ["dir/deep/new.rs"]);
+        assert_eq!(edited("made/later/new.rs"), ["made/later/new.rs"]);
+        for unknown in ["gone/../x", "x/../x", "dangling", "dangling/x"] {
+            assert!(edited(unknown).is_empty(), "{unknown}");
+        }
     }
 
     #[test]

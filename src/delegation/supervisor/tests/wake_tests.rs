@@ -227,6 +227,117 @@ fn a_root_waiting_for_its_limit_is_woken_once_it_works_again() {
     });
 }
 
+/// Checks that a look held since before the root read its messages starts no turn.
+#[test]
+fn a_look_that_began_before_the_messages_were_read_wakes_nobody() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        connect(&sup, &root, ConnId(72)).await;
+        let asks = start(&sup, &root, "hold", None, "asks").await;
+        r.hold();
+        r.session.send_prompt("a long task");
+        pump_until(|| r.user_turns() == 1).await;
+        let gate = Rc::new(std::cell::Cell::new(true));
+        sup.state.borrow_mut().hold_wake = Some(gate.clone());
+        tell(&sup, &asks, MessageKind::Question, "question").await;
+        pump_until(|| Rc::strong_count(&gate) == 3).await;
+        sup.state.borrow_mut().hold_wake = None;
+        let read = ToolRequest::Read(ReadRequest::default());
+        tool(&sup, ConnId(72), 1, read).await;
+        pump_until(|| unread(&sup, &root) == 0).await;
+        r.release();
+        pump_until(|| r.idle()).await;
+        look(&sup, &root).await;
+        assert_eq!(r.user_turns(), 1, "the later look found nothing");
+        gate.set(false);
+        pump_until(|| Rc::strong_count(&gate) == 1).await;
+        woken(&sup, &root, &r, 0, "the earlier look is stale").await;
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+/// Checks that a stop, a setting or a read while a worker's process is prepared ends its wake.
+#[test]
+fn a_worker_is_not_woken_for_what_changed_while_its_process_was_prepared() {
+    for change in ["stop", "setting", "read", "nothing"] {
+        in_context(async move {
+            let (dir, sup, root) = harness();
+            let r = root_session(&sup, dir.path(), &root).await;
+            let lead = start(&sup, &root, "do it", None, "lead").await;
+            let hand = start(&sup, &lead, "do it", None, "hand").await;
+            for w in [&lead, &hand] {
+                pump_until(|| sup.state.borrow().workers[w].row.state == "completed").await;
+            }
+            let session = sup.state.borrow().workers[&lead].session().unwrap();
+            session.shutdown(true);
+            pump_until(|| sup.state.borrow().workers[&lead].generations.is_empty()).await;
+            pump_until(|| !sup.state.borrow().roots[&root].revoking).await;
+            let gate = Rc::new(std::cell::Cell::new(true));
+            sup.state.borrow_mut().hold_wake_delivery = Some(gate.clone());
+            tell(&sup, &hand, MessageKind::Question, "question").await;
+            pump_until(|| sup.state.borrow().workers[&lead].dispatching).await;
+            match change {
+                "stop" => r.session.interrupt(),
+                "setting" => {
+                    let mut quiet = instruction(&hand, "carry on", "quiet");
+                    quiet.wake = Some(WakePolicy::None);
+                    sup.send_worker(&lead, quiet).await.unwrap();
+                }
+                "read" => {
+                    let reader = sup.services.handle.reader();
+                    let inbox = reader.delegation_inbox(&lead, &[]).unwrap();
+                    let ids: Vec<_> = inbox
+                        .unread
+                        .messages
+                        .into_iter()
+                        .map(|m| m.message_id)
+                        .collect();
+                    reader.mark_delegation_presented(&lead, &ids).unwrap();
+                    sup.notify_reports(&lead);
+                }
+                _ => {}
+            }
+            gate.set(false);
+            pump_until(|| !sup.state.borrow().workers[&lead].dispatching).await;
+            if change == "nothing" {
+                pump_until(|| worker_wakes(dir.path()) == 1).await;
+            } else {
+                look(&sup, &lead).await;
+                pump_until(|| !sup.state.borrow().workers[&lead].dispatching).await;
+                look(&sup, &lead).await;
+                assert_eq!(worker_wakes(dir.path()), 0, "{change}");
+                assert!(sup.state.borrow().workers[&lead].run.is_none(), "{change}");
+            }
+            r.session.shutdown(false);
+            stop(&sup).await;
+        });
+    }
+}
+
+/// Checks that a root its limit stopped, waiting for nothing, is left alone until the user speaks.
+#[test]
+fn a_root_stopped_by_its_limit_is_not_woken_until_the_user_speaks() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        let asks = start(&sup, &root, "hold", None, "asks").await;
+        r.limit(true);
+        r.session.send_prompt("a long task");
+        pump_until(|| r.user_turns() == 1 && r.idle()).await;
+        tell(&sup, &asks, MessageKind::Question, "question").await;
+        look(&sup, &root).await;
+        assert_eq!(r.user_turns(), 1, "its limit still holds");
+        assert_eq!(unread(&sup, &root), 1);
+        r.limit(false);
+        r.session.send_prompt("go on");
+        woken(&sup, &root, &r, 1, "after the user's own turn").await;
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
 #[test]
 fn a_root_closed_while_its_messages_are_read_is_left_alone() {
     in_context(async {
@@ -339,6 +450,7 @@ fn a_wake_that_was_overtaken_is_tried_again_and_a_failed_one_is_not() {
         let source = crate::delegation::seam::InputSource::Wake {
             notice: "woken".into(),
             seq: 9,
+            moves: 0,
         };
         let seq = || sup.state.borrow().workers[&root].row.woken_seq;
         for (code, left) in [

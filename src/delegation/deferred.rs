@@ -181,6 +181,7 @@ impl Supervisor {
             if let Some(w) = self.state.borrow_mut().workers.get_mut(&target) {
                 w.row.wake = super::supervisor::enum_value(&wake);
             }
+            self.inbox_moved(caller);
         }
         self.notify_spoke(caller, &target);
         self.state_changed(caller);
@@ -401,6 +402,10 @@ impl Supervisor {
             }
             return;
         }
+        if let Some(e) = self.wake_overtaken(&entry.worker, &entry.input.source) {
+            self.fail_dispatch(&entry, &used, e);
+            return;
+        }
         let session = self.child_session(&entry.worker);
         let Some(session) = session else {
             self.fail_dispatch(
@@ -494,10 +499,21 @@ impl Supervisor {
                 w.dispatching = true;
             }
             let ready = sup.ensure_child(&worker, &mut entry.input).await;
+            #[cfg(test)]
+            {
+                let hold = sup.state.borrow().hold_wake_delivery.clone();
+                while hold.as_ref().is_some_and(|h| h.get()) {
+                    gtk4::glib::timeout_future(std::time::Duration::from_millis(1)).await;
+                }
+            }
             if let Some(w) = sup.state.borrow_mut().workers.get_mut(&worker) {
                 w.end_dispatch();
             }
             if let Err(e) = ready {
+                sup.fail_undispatched(&entry, e);
+                return;
+            }
+            if let Some(e) = sup.wake_overtaken(&worker, &entry.input.source) {
                 sup.fail_undispatched(&entry, e);
                 return;
             }

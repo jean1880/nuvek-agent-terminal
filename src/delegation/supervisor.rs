@@ -3049,6 +3049,7 @@ pub(super) struct Runtime {
     pub registry_dirty: bool,
     pub reports_dirty: bool,
     pub wakes: HashSet<WorkerId>,
+    pub inbox_moves: HashMap<WorkerId, u64>,
     #[cfg(test)]
     pub registry_builds: usize,
     pub changes: HashMap<WorkerId, super::waits::Waiters>,
@@ -3066,6 +3067,8 @@ pub(super) struct Runtime {
     pub hold_launch: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_wake: Option<Rc<std::cell::Cell<bool>>>,
+    #[cfg(test)]
+    pub hold_wake_delivery: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_before_insert: Option<Rc<std::cell::Cell<bool>>>,
 }

@@ -307,6 +307,7 @@ pub(crate) enum InputSource {
     Wake {
         notice: String,
         seq: u64,
+        moves: u64,
     },
 }
 

@@ -1,6 +1,6 @@
 use super::deferred::Delivery;
 use super::seam::{DelegatedInput, InputSource};
-use super::supervisor::Supervisor;
+use super::supervisor::{error, Supervisor};
 use crate::chat::session::{ChatSession, OwnTurnOutcome};
 use crate::chat::ChatBackend;
 use agent_core::delegation::mailbox::DeliveryPlan;
@@ -102,6 +102,7 @@ impl Supervisor {
             return;
         }
         let of = parent.clone();
+        let moves = self.inbox_moves(parent);
         let read = self
             .services
             .read(move |s| s.delegation_inbox(&of, &[]))
@@ -113,6 +114,10 @@ impl Supervisor {
                 glib::timeout_future(std::time::Duration::from_millis(1)).await;
             }
         }
+        if self.inbox_moves(parent) != moves {
+            self.schedule_wake(parent);
+            return;
+        }
         let mut groups = match read {
             Some(Ok(inbox)) => inbox.groups,
             Some(Err(e)) => {
@@ -123,9 +128,6 @@ impl Supervisor {
         };
         let woken = {
             let state = self.state.borrow();
-            if state.wakes.contains(parent) {
-                return;
-            }
             for group in &mut groups {
                 if let Some(child) = state.workers.get(&group.from) {
                     group.policy = child.row.wake_policy();
@@ -151,12 +153,25 @@ impl Supervisor {
                     self.save_woken(parent, point);
                 }
             }
-            Some(Sleeper::Worker) => self.wake_worker(parent, point, prompt, notice),
+            Some(Sleeper::Worker) => {
+                let source = InputSource::Wake {
+                    notice,
+                    seq: point,
+                    moves,
+                };
+                self.wake_worker(parent, point, prompt, source);
+            }
         }
     }
 
     /// Starts a run in an idle worker for its unread messages.
-    fn wake_worker(self: &Rc<Self>, worker: &WorkerId, seq: u64, prompt: String, notice: String) {
+    fn wake_worker(
+        self: &Rc<Self>,
+        worker: &WorkerId,
+        seq: u64,
+        prompt: String,
+        source: InputSource,
+    ) {
         let suffix = glib::uuid_string_random().replace('-', "");
         let (Ok(epoch), Ok(operation)) = (self.epoch(worker), OperationId::from_suffix(&suffix))
         else {
@@ -178,7 +193,7 @@ impl Supervisor {
                 tag: operation.to_string(),
                 operation,
                 epoch,
-                source: InputSource::Wake { notice, seq },
+                source,
                 from: worker.clone(),
                 from_label: label,
                 text: prompt,
@@ -202,6 +217,45 @@ impl Supervisor {
             .write("record a delegation wake", None, true, move |s| {
                 s.set_delegation_woken(&worker, seq)
             });
+    }
+
+    /// Notes that what a wake of `parent` would be judged on changed.
+    pub(super) fn inbox_moved(&self, parent: &WorkerId) {
+        let mut state = self.state.borrow_mut();
+        let moves = state.inbox_moves.entry(parent.clone()).or_default();
+        *moves = moves.wrapping_add(1);
+    }
+
+    /// Returns the count that rises whenever a parent's inbox or its children's settings change.
+    fn inbox_moves(&self, parent: &WorkerId) -> u64 {
+        let state = self.state.borrow();
+        state.inbox_moves.get(parent).copied().unwrap_or_default()
+    }
+
+    /// Returns why a worker's wake must not be written any more.
+    pub(super) fn wake_overtaken(
+        &self,
+        worker: &WorkerId,
+        source: &InputSource,
+    ) -> Option<ToolError> {
+        let InputSource::Wake { moves, .. } = source else {
+            return None;
+        };
+        let stopped = {
+            let state = self.state.borrow();
+            let root = state.workers.get(worker).map(|w| &w.root);
+            let session = root.and_then(|r| state.workers.get(r)?.session());
+            session.is_none_or(|s| s.is_stopped_by_user())
+        };
+        let why = if stopped {
+            "the thread was stopped or closed"
+        } else if self.inbox_moves(worker) != *moves {
+            self.schedule_wake(worker);
+            "what the worker was to be woken for changed"
+        } else {
+            return None;
+        };
+        Some(error(ErrorCode::StaleRun, why))
     }
 
     /// Lets a wake that something else overtook be tried again.

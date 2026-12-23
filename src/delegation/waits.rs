@@ -26,6 +26,7 @@ impl Supervisor {
 
     /// Notifies that a recipient's messages changed.
     pub(super) fn notify_reports(&self, recipient: &WorkerId) {
+        self.inbox_moved(recipient);
         self.state_changed(recipient);
         self.schedule_wake(recipient);
         {

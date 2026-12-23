@@ -60,6 +60,16 @@ impl Root {
         std::fs::remove_file(self.dir.join("hold")).unwrap();
     }
 
+    /// Makes the next turns fail over a usage limit, or work again.
+    pub(super) fn limit(&self, on: bool) {
+        let file = self.dir.join("limit");
+        if on {
+            std::fs::write(file, "").unwrap();
+        } else {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
     pub(super) fn idle(&self) -> bool {
         !self.session.status().running_turn && self.user_turns() < self.turns_ended()
     }
@@ -90,7 +100,9 @@ pub(super) async fn root_session(
          while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$D/prompts.log\"; \
          case \"$line\" in *'\"type\":\"user\"'*) \
          while [ -e \"$D/hold\" ]; do sleep 0.02; done; \
-         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}';; esac; done\n",
+         if [ -e \"$D/limit\" ]; then \
+         echo '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"usage limit reached\"]}'; else \
+         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'; fi;; esac; done\n",
     )
     .unwrap();
     let thread = sup.state.borrow().roots[root].row.root_thread_id.clone();

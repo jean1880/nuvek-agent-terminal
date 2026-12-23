@@ -142,6 +142,36 @@ fn followed(path: &Path) -> Option<PathBuf> {
     real.is_absolute().then_some(real)
 }
 
+/// Where the file at `path` really is, every link followed; `None` when it cannot be followed.
+fn real_file(path: &Path) -> Option<PathBuf> {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    match path.file_name() {
+        Some(name) if !link => Some(followed(path.parent()?)?.join(name)),
+        _ => path.canonicalize().ok(),
+    }
+}
+
+/// Where each edited file really is, one that cannot be followed left out.
+#[derive(Debug, Clone, Default)]
+pub struct EditTargets(HashMap<PathBuf, PathBuf>);
+
+impl EditTargets {
+    /// Follows every link of `paths`; blocking.
+    pub fn follow(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self(
+            paths
+                .into_iter()
+                .filter_map(|path| real_file(&path).map(|real| (path, real)))
+                .collect(),
+        )
+    }
+
+    /// Where the file edited at `path` really is.
+    pub(crate) fn of(&self, path: &Path) -> Option<&Path> {
+        self.0.get(path).map(PathBuf::as_path)
+    }
+}
+
 /// A turn being read: when it began, and whether it worked in the worktree.
 #[derive(Clone, Copy)]
 struct Open {

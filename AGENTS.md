@@ -307,8 +307,11 @@ Architectural mandates, standards, and workflows for this codebase.
     none of its own, no line is drawn or exported).
     `delete_thread` keeps the thread's and its workers' work under `deleted_work:<ended>:<thread>`
     in `meta` (`keep_deleted_work`: folder, times and redacted paths, never content; at most
-    256 KiB each, the newest 200 within 4 MiB), read by `work_history` as that of a thread that
-    ended. Whatever drops any of it (the limits, an unreadable record, the sweep) records in
+    256 KiB each, the newest 200 within 4 MiB). Each edited path is kept as named and where its
+    links led when the thread was deleted (`EditTargets`, followed off the main thread before the
+    writer is asked, for at most 5 s: `thread_menu::edit_targets`); one that could not be followed
+    makes the time until then uncertain everywhere. It is read by `work_history` as that of a
+    thread that ended. Whatever drops any of it (the limits, an unreadable record, the sweep) records in
     the same transaction that it is lost (`deleted_work_lost`, `LostWork`: until when, by folder,
     `everywhere` only when no folder is known or there are over 1,000), and nothing in such a
     folder from before then is certain; never delete a record another way. Threads deleted

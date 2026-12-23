@@ -16,6 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::heal_tail::{HealTails, LastRows};
+use crate::ownership::EditTargets;
 
 mod compare;
 pub mod delegation;
@@ -2228,8 +2229,14 @@ impl Store {
         Ok(stmt.query_row(params![thread], summary_row).optional()?)
     }
 
-    /// Deletes a thread with its events and rows.
+    /// Deletes a thread with its events and rows, following the links of its edits itself; blocking.
     pub fn delete_thread(&self, thread: &str) -> Result<()> {
+        let targets = EditTargets::follow(self.edited_files(thread)?);
+        self.delete_thread_followed(thread, &targets)
+    }
+
+    /// Deletes a thread with its events and rows, its edits having led where `targets` says.
+    pub fn delete_thread_followed(&self, thread: &str, targets: &EditTargets) -> Result<()> {
         let tx = self.write_txn()?;
         let delegated = self.spend_delegated_before_delete(thread)?;
         self.ensure_lost_work()?;
@@ -2241,7 +2248,7 @@ impl Store {
         self.fold_spend_for_delete(&all, &delegated, &local_day)?;
         let mut folders: Vec<String> = Vec::new();
         for t in &all {
-            self.keep_deleted_work(t, &places)?;
+            self.keep_deleted_work(t, &places, targets)?;
             let cwd: Option<String> = self
                 .conn
                 .query_row("SELECT cwd FROM threads WHERE id = ?1", params![t], |r| {

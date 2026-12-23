@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{schema_v11, Result, Store};
+use crate::ownership::EditTargets;
 use crate::session_worktrees::{edited_paths, item_base, lease_of};
 
 const MAX_OTHER_THREADS: usize = 200;
@@ -429,8 +430,20 @@ impl Store {
         })
     }
 
-    /// Keeps what a thread about to be deleted did and where, without any content.
-    pub(super) fn keep_deleted_work(&self, thread: &str, places: &WorkPlaces) -> Result<()> {
+    /// The files a thread and its workers edited, as each edit named them.
+    pub fn edited_files(&self, thread: &str) -> Result<HashSet<PathBuf>> {
+        let places = self.work_places()?;
+        let mut out = HashSet::new();
+        for (id, _) in self.own_threads(thread)? {
+            if let Some(work) = self.whole_work(&id, &places)? {
+                out.extend(files_edited(&work));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Everything one local thread did, as far as it is read; `None` for one on another machine or not stored.
+    fn whole_work(&self, thread: &str, places: &WorkPlaces) -> Result<Option<ThreadWork>> {
         let stored: Option<(String, i64)> = self
             .conn
             .query_row(
@@ -440,7 +453,7 @@ impl Store {
             )
             .optional()?;
         let Some((cwd, last_at)) = stored.filter(|(cwd, _)| !is_remote_cwd(cwd)) else {
-            return Ok(());
+            return Ok(None);
         };
         let folder = places
             .leases
@@ -448,10 +461,24 @@ impl Store {
             .cloned()
             .or_else(|| absolute(&cwd));
         let mut budget = Budget(MAX_THREAD_ROWS);
-        let read = self.thread_work(thread, folder, last_at, i64::MIN, &mut budget)?;
+        self.thread_work(thread, folder, last_at, i64::MIN, &mut budget)
+            .map(Some)
+    }
+
+    /// Keeps what a thread about to be deleted did and where, without any content, an edit missing from `targets` having been anywhere.
+    pub(super) fn keep_deleted_work(
+        &self,
+        thread: &str,
+        places: &WorkPlaces,
+        targets: &EditTargets,
+    ) -> Result<()> {
+        let Some(read) = self.whole_work(thread, places)? else {
+            return Ok(());
+        };
+        let astray = files_edited(&read).iter().any(|p| targets.of(p).is_none());
         let mut kept = DeletedWork {
             root: places.roots.get(thread).cloned(),
-            work: compact(read, live_since(), crate::git::now_ms()),
+            work: compact(read, targets, live_since(), crate::git::now_ms()),
         };
         if !kept
             .work
@@ -460,6 +487,9 @@ impl Store {
             .any(|r| !matches!(r.work, Work::SessionStarted(_) | Work::SessionEnded))
         {
             return Ok(());
+        }
+        if astray {
+            self.lose(HashSet::new(), kept.work.last_at)?;
         }
         if kept.work.whole_from > i64::MIN {
             self.lose(HashSet::new(), kept.work.whole_from)?;
@@ -593,8 +623,27 @@ fn deleted_at(key: &str) -> i64 {
         .unwrap_or(i64::MAX - 1)
 }
 
-/// `work` with each edit as its paths only, a turn cut off by an earlier end of the app closed there.
-fn compact(work: ThreadWork, live_since: i64, now: i64) -> ThreadWork {
+/// The files the edits of `work` name.
+fn files_edited(work: &ThreadWork) -> HashSet<PathBuf> {
+    let mut cwd = work.folder.clone();
+    let mut out = HashSet::new();
+    for row in &work.rows {
+        match &row.work {
+            Work::SessionStarted(folder) => {
+                cwd = folder.as_deref().and_then(absolute).or(cwd);
+            }
+            Work::Edit { input, .. } => {
+                let base = item_base(input, cwd.as_deref().unwrap_or(Path::new("/")));
+                out.extend(edited_paths(input, &base));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `work` with each edit as its paths only, as named and where `targets` says they led, a turn cut off by an earlier end of the app closed there.
+fn compact(work: ThreadWork, targets: &EditTargets, live_since: i64, now: i64) -> ThreadWork {
     let mut cwd = work.folder.clone();
     let mut edits: HashMap<String, (i64, Vec<PathBuf>)> = HashMap::new();
     let mut rows: Vec<WorkRow> = Vec::new();
@@ -607,6 +656,8 @@ fn compact(work: ThreadWork, live_since: i64, now: i64) -> ThreadWork {
                 let base = item_base(&input, cwd.as_deref().unwrap_or(Path::new("/")));
                 let mut paths: Vec<PathBuf> = edited_paths(&input, &base)
                     .iter()
+                    .flat_map(|p| [Some(p.as_path()), targets.of(p)])
+                    .flatten()
                     .map(|p| PathBuf::from(redact(&p.to_string_lossy())))
                     .collect();
                 paths.sort();
@@ -953,10 +1004,13 @@ mod tests {
                 row(1_020, Work::TurnStarted),
             ],
         };
-        let kept = compact(work.clone(), 1_000, 2_000);
+        let kept = compact(work.clone(), &EditTargets::default(), 1_000, 2_000);
         assert_eq!(kept.last_at, 2_000, "it may have written until now");
         assert!(kept.rows.contains(&row(20, Work::SessionEnded)));
-        assert_eq!(compact(work, 5_000, 6_000).last_at, 1_020);
+        assert_eq!(
+            compact(work, &EditTargets::default(), 5_000, 6_000).last_at,
+            1_020
+        );
     }
 
     #[test]
@@ -1004,6 +1058,79 @@ mod tests {
     }
 
     #[test]
+    fn a_trimmed_or_swept_edit_is_lost_where_its_link_led() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let top = tmp.path().canonicalize().expect("real");
+        let real = top.join("repo");
+        std::fs::create_dir(&real).expect("folder");
+        std::fs::write(real.join("x.rs"), "x").expect("file");
+        let away = top.join("away");
+        for trimmed in [true, false] {
+            let s = Store::open_in_memory().expect("open");
+            live_since();
+            std::fs::create_dir(&away).expect("folder");
+            let link = away.join("link.rs");
+            std::os::unix::fs::symlink(real.join("x.rs"), &link).expect("link");
+            let gone = s.create_thread(&away.to_string_lossy(), None).expect("new");
+            turn(&s, &gone, 10, 20);
+            edit(&s, &gone, "link.rs", 12);
+            if trimmed {
+                let paths: Vec<String> = (0..500).map(|n| format!("{n:0>400}")).collect();
+                for at in 0..4 {
+                    let record = ChangeRecord {
+                        toplevel: "/w".into(),
+                        since: 10,
+                        until: 20,
+                        paths: paths.clone(),
+                        states: Vec::new(),
+                    };
+                    put(&s, &gone, &changes(Some(record)), 21 + at);
+                }
+            }
+            s.delete_thread(&gone).expect("delete");
+            std::fs::remove_dir_all(&away).expect("remove");
+            let found = s.deleted_work_folders().expect("read").remove(0);
+            if !trimmed {
+                assert!(!found.gone(), "where the link led is still there");
+                s.forget_deleted_work(&[found.key]).expect("forget");
+            }
+            let lost = s.lost_work().expect("read");
+            assert!(lost.folders.contains_key(&real), "{trimmed}: {lost:?}");
+            assert_eq!(lost.everywhere, None);
+        }
+    }
+
+    #[test]
+    fn an_edit_that_cannot_be_followed_leaves_its_time_unknown_everywhere() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = tmp.path().join("link.rs");
+        let edited = |s: &Store| {
+            let gone = s.create_thread(&tmp.path().to_string_lossy(), None);
+            let gone = gone.expect("new");
+            turn(s, &gone, 10, 20);
+            edit(s, &gone, "link.rs", 12);
+            gone
+        };
+        live_since();
+        let s = Store::open_in_memory().expect("open");
+        s.delete_thread(&edited(&s)).expect("delete");
+        assert_eq!(s.lost_work().expect("read").everywhere, None, "a file gone");
+        let late = edited(&s);
+        assert_eq!(
+            s.edited_files(&late).expect("read"),
+            HashSet::from([link.clone()])
+        );
+        s.delete_thread_followed(&late, &EditTargets::default())
+            .expect("delete");
+        assert!(s.lost_work().expect("read").everywhere.is_some());
+
+        let s = Store::open_in_memory().expect("open");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere/x.rs"), &link).expect("link");
+        s.delete_thread(&edited(&s)).expect("delete");
+        assert!(s.lost_work().expect("read").everywhere.is_some());
+    }
+
+    #[test]
     fn a_deleted_workers_work_stays_its_root_threads_own() {
         let s = Store::open_in_memory().expect("open");
         live_since();
@@ -1015,7 +1142,8 @@ mod tests {
             leases: HashMap::from([(worker.clone(), PathBuf::from("/leased"))]),
             roots: HashMap::from([(worker.clone(), own.clone())]),
         };
-        s.keep_deleted_work(&worker, &places).expect("keep");
+        s.keep_deleted_work(&worker, &places, &EditTargets::default())
+            .expect("keep");
         s.conn
             .execute("DELETE FROM threads WHERE id = ?1", params![worker])
             .expect("delete");
@@ -1076,7 +1204,7 @@ mod tests {
                 row(26, edit("b")),
             ],
         };
-        let kept = compact(work, 1_000, 2_000).rows;
+        let kept = compact(work, &EditTargets::default(), 1_000, 2_000).rows;
         assert_eq!(kept[1], row(20, Work::Reached(vec!["/w/a".into()])));
         assert_eq!(kept[2], row(20, Work::TurnEnded));
         assert_eq!(kept[4], row(26, Work::Reached(vec!["/w/b".into()])));

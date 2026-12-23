@@ -11298,6 +11298,109 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_forgotten_edit_through_a_link_counts_where_the_link_led() {
+        use super::super::ownership::{live_since, Attribution};
+        use crate::diff::DiffBase;
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        live_since();
+        for (link, removed) in [
+            ("link.rs", false),
+            ("link.rs", true),
+            ("src", false),
+            ("src", true),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let installed = InstalledStore::at(state.path().join("threads.db"));
+            let store = &installed.reader;
+            let since = super::super::diffs::now_ms();
+            let page = || {
+                let tree = tempfile::tempdir().unwrap();
+                init_repo_at(tree.path(), &[("x.rs", b"a\n")]);
+                let head = git(tree.path(), &["rev-parse", "HEAD"]);
+                let folder = tree.path().to_string_lossy().into_owned();
+                let thread = store.create_thread(&folder, None).unwrap();
+                store_turn(store, &thread, Some(&tree.path().join("x.rs")));
+                let asked = Attribution {
+                    thread: Some(thread),
+                    session_since: Some(since),
+                    ..Attribution::default()
+                };
+                (tree, head, asked)
+            };
+            let (tree, head, asked) = page();
+            let (other_tree, other_head, other_asked) = page();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let link = elsewhere.path().join(link);
+            let (target, edited) = if link.ends_with("src") {
+                (tree.path().to_path_buf(), link.join("x.rs"))
+            } else {
+                (tree.path().join("x.rs"), link.clone())
+            };
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let theirs = store
+                .create_thread(&elsewhere.path().to_string_lossy(), None)
+                .unwrap();
+            store_turn(store, &theirs, Some(&edited));
+            store.delete_thread(&theirs).unwrap();
+            if removed {
+                std::fs::remove_file(&link).unwrap();
+            }
+            let left = undone(&asked, tree.path(), &head, DiffBase::ThisTab);
+            assert!(left.is_empty(), "kept, {link:?} {removed}: {left:?}");
+            for _ in 0..201 {
+                let away = store.create_thread("/elsewhere", None).unwrap();
+                store_turn(store, &away, None);
+                store.delete_thread(&away).unwrap();
+            }
+            let left = undone(&asked, tree.path(), &head, DiffBase::ThisTab);
+            assert!(left.is_empty(), "forgotten, {link:?} {removed}: {left:?}");
+            assert_eq!(
+                undone(
+                    &other_asked,
+                    other_tree.path(),
+                    &other_head,
+                    DiffBase::ThisTab
+                ),
+                ["x.rs"],
+                "nobody else worked in this folder"
+            );
+        }
+    }
+
+    #[test]
+    fn edited_files_that_take_too_long_to_follow_are_left_unknown() {
+        use super::super::thread_menu::edit_targets;
+        use agent_kit::ownership::EditTargets;
+        use std::time::Duration;
+        let state = tempfile::tempdir().unwrap();
+        let installed = InstalledStore::at(state.path().join("threads.db"));
+        let store = &installed.reader;
+        let folder = state.path().to_string_lossy().into_owned();
+        let uncertain = |wait: Duration, gate: Option<std::sync::mpsc::Receiver<()>>| {
+            let thread = store.create_thread(&folder, None).unwrap();
+            store_turn(store, &thread, Some(&state.path().join("x.rs")));
+            let follow = move |files| {
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
+                EditTargets::follow(files)
+            };
+            let targets = glib::MainContext::new().block_on(edit_targets(&thread, wait, follow));
+            store.delete_thread_followed(&thread, &targets).unwrap();
+            let lost = store.meta("deleted_work_lost").unwrap().unwrap();
+            let lost: serde_json::Value = serde_json::from_str(&lost).unwrap();
+            !lost["everywhere"].is_null()
+        };
+        assert!(!uncertain(Duration::from_secs(60), None));
+        let (release, held) = std::sync::mpsc::channel();
+        assert!(uncertain(Duration::from_millis(50), Some(held)));
+        drop(release);
+    }
+
+    #[test]
     fn work_forgotten_with_its_folder_never_becomes_another_threads() {
         use super::super::ownership::{live_since, Attribution};
         use crate::diff::{DiffBase, SessionStart};

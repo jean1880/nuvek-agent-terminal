@@ -74,7 +74,7 @@ lists each enabled Local server with a headroom probe by profile id: `headroom`,
 last `value` read, `low_below`, `read_at` and `probe_failed` (never the probe's command).
 
 A sub-agent's messages wait in its parent's inbox. When a run finishes, the parent gets its
-final summary (the text after its last tool call), not the commentary along the way, which stays
+final reply (its last message), not the commentary along the way, which stays
 in the sub-agent's own transcript. A run that fails, a process that dies and a usage limit each
 leave one failure message saying why, and a sub-agent can send a question, a progress report or
 a notice that it is blocked. Every tool reply tells the parent how many messages it has not read,
@@ -95,7 +95,7 @@ Each wake is a turn that rereads the parent's context, so it costs tokens. A pro
 wakes anyone, nor does a sub-agent waiting for you to approve something: that card is yours. A
 busy parent is woken after its turn ends, once for everything still unread, and not at all if it
 has read those messages by then. A thread you stopped is not woken until you write to it again,
-one waiting for its usage limit is woken once it works again, and a thread that is not open is
+one stopped by its usage limit is woken once the limit has reset or you write to it, and a thread that is not open is
 not opened: it is woken when you next open it.
 
 Children appear beside native workers in the activity panel. Select one to inspect its

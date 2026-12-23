@@ -783,9 +783,10 @@ Architectural mandates, standards, and workflows for this codebase.
   "Open in Image Viewer" hands another app a private copy under `$XDG_RUNTIME_DIR/agent-terminal/
   open`, removed at quit. No image is ever fetched from the network.
 - **A parent chooses which of a child's messages wake it**: everything a child has to say goes to
-  its parent's mailbox: a finished run's final summary (`publish.rs`: the assistant text after
-  the last tool call, else the last there was, its end kept when it is too long; the commentary
-  stays in the child's transcript), what it sends (`report`, `question`, `reply`, `blocked`, the
+  its parent's mailbox: a finished run's final reply alone (`publish.rs`: the last message its agent
+  marked as final, `Envelope::phase`, which Codex gives, else its last message, with every text
+  block of that one message, `Driver::message_of`; its own sub-agents' messages left out, its end
+  kept when it is too long; the commentary stays in the child's transcript), what it sends (`report`, `question`, `reply`, `blocked`, the
   last to a parent only) and exactly one app-written `failure` for a failed run, a dead process or
   a usage limit (`report_trouble`; `MessageKind::Failure` cannot be sent by an agent). `wake` on
   `cross_agent_spawn`, or later on `cross_agent_send` from the direct parent alone
@@ -798,15 +799,20 @@ Architectural mandates, standards, and workflows for this codebase.
   for when a message commits or is shown, a turn or run ends, a session attaches or starts, a
   revocation commits, and by the window's minute sweep (`wake_parents`), reads the unread messages
   from the store (`Store::delegation_inbox`) and judges the setting then, not when the message
-  arrived; nothing pending is kept only in memory. `woken_seq`, on the parent's row, is the newest
+  arrived; nothing pending is kept only in memory. What it read is stale once the parent is shown a
+  message or a child's setting changes (`inbox_moved`, a count taken before the read): a look that
+  finds the count moved starts nothing and looks again, and a worker's wake is judged once more,
+  by that count and the user's Stop, right before its prompt is written (`wake_overtaken`). `woken_seq`, on the parent's row, is the newest
   message it was woken for: the same messages never start a second turn, and those that came
   while it was busy start one turn together. The prompt (`wake_prompt`) gives counts, kinds and
   redacted names, never a message's text, and is stored and shown as a notice, never as the user's
   message. A root's goes through `ChatSession::wake_for_inbox` (`TurnPurpose::InboxWake`), which
   starts a gone process again; a worker's is a run of its own (`InputSource::Wake`, with no
   stored operation, so nothing records a dispatch for it). Never into a running turn, never a root
-  the user stopped (nor a worker under it) until they speak, one waiting for its usage limit, or
-  one closed, revoking, transferring or with a switch or start pending; never a worker whose last
+  the user stopped (nor a worker under it) until they speak, one its usage limit stopped,
+  whether or not it continues on its own (`Inner::limit_holds`: until the reset it reported, or,
+  with none, until its agent works again, the user speaks or it moves to another agent), or one
+  closed, revoking, transferring or with a switch or start pending; never a worker whose last
   run was cancelled or failed; and a thread that is not open is not opened. A run is never stopped
   for its length, and no timer reports a long one. Do not add another path that starts a parent's
   turn on a child's behalf; `supervisor::tests::wake_tests` guard this one. The sign shown to the
@@ -821,9 +827,12 @@ Architectural mandates, standards, and workflows for this codebase.
   null when it cannot be read. Pages and lists leave `UNREAD_RESERVE` of the output budget for it.
   `messages_only` makes `cross_agent_read` and `cross_agent_wait` cover the caller's inbox alone
   (messages from its direct children), with a cursor of its own that starts at the messages not
-  acknowledged; `order` lists the whole inbox, and `mark_all_read` marks exactly what the reply
-  carried, only once that reply was delivered, once per idempotency key (a replay returns the same
-  messages). `supervisor::tests::inbox_tests` prove these.
+  acknowledged; `order` lists the whole inbox, and a page cut short gives a cursor that goes on in
+  that order after what it returned (`InboxWalk`, over the inbox as it was at the start), while one
+  read to the end gives the inbox's newest message. `mark_all_read` reserves the messages it
+  chose under its idempotency key before the page is returned (`Store::reserve_delegation_read`),
+  so a call that overlaps or replays it returns the same ones, and marks exactly those, only once
+  a reply carrying them was delivered. `supervisor::tests::inbox_tests` prove these.
   Root-to-descendant messages (direct child or deeper descendant, such as root → grandchild) are
   classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling). Peer
   messages (`Direction::Peer`) go between any two non-root workers under the same

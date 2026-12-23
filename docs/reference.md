@@ -580,6 +580,9 @@ changes, its sub-agents' included, whatever the base:
 
 - A file the thread edited, or that changed during one of its turns while no other thread was
   working in the folder, is the thread's.
+- A file the thread edited that another thread may have changed too is still listed and counted,
+  but an undo leaves it alone. That is so while another thread's turn in the folder is unfinished
+  or was never recorded, or when its work is no longer known.
 - A file only another thread changed is not listed; a line below the files says how many.
 - A file both changed is listed and counted in both, marked **also another thread**.
 - A file that cannot be tied to either is in a closed group, **May be from another thread**: one
@@ -592,12 +595,16 @@ from the stored conversations, so it is the same after a restart. An agent in a 
 counts as another thread while it is printing; other programs and agents started outside the app
 are not known. On **Uncommitted** and **Target branch**, work that may already be in a commit is
 not taken for certain, whatever the commit's date: next to another thread's work, such a file is
-in **May be from another thread**.
+in **May be from another thread**. The same goes, on every base, for work from before a checkout
+or reset the app noticed: what the thread wrote then may be gone.
 
 Deleting a thread keeps a small record of its work, so its files never become another thread's:
 the folder, the times of its turns and edits and the names of the files, never what was written.
-The newest 200 are kept, and one goes once its folders are gone. It is in the thread store, so
-uninstalling with your data removes it too. When the conversations cannot be read, the panel
+The newest 200 are kept, and one goes once its folders and their repository are gone. From then
+on, what was done in those folders up to that thread's end counts as unknown, never as another
+thread's own; other folders are not affected. Threads deleted before these records were kept are
+treated the same way. It is all in the thread store, so uninstalling with your data removes it
+too. When the conversations cannot be read, the panel
 says so and calls no file the thread's.
 
 The **Changed … files** line at the end of a turn counts and names only the thread's own files

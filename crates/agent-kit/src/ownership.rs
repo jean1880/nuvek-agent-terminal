@@ -10,9 +10,11 @@ use crate::git::{
     discover, git_raw, TabDiff, AUTHOR_EMAIL, QUERY_TIMEOUT_SECS, SNAPSHOT_TIMEOUT_SECS,
 };
 use crate::session_worktrees::{edited_paths, item_base};
-use crate::store::ownership::{ThreadWork, Work, WorkHistory};
+use crate::store::ownership::{LostWork, ThreadWork, Work, WorkHistory};
 
 const MAX_FLOOR_COMMITS: usize = 500;
+const MAX_LINE_COMMITS: usize = 5_000;
+const MAX_LINE_HEADS: usize = 200;
 
 /// A stretch of work in a folder by something that is no stored thread, such as an agent in a terminal page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,14 @@ pub struct Visit {
 struct Place {
     top: PathBuf,
     dirs: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+/// Where a folder is, seen from a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Where {
+    Inside,
+    Outside,
+    Unknown,
 }
 
 impl Place {
@@ -51,6 +61,36 @@ impl Place {
         });
         self.dirs.insert(dir.to_path_buf(), found.clone());
         found
+    }
+
+    /// Where `dir` is.
+    fn relation(&mut self, dir: &Path) -> Where {
+        match self.dir(dir) {
+            Some(_) => Where::Inside,
+            None if followed(dir).is_none() => Where::Unknown,
+            None => Where::Outside,
+        }
+    }
+
+    /// The files of `paths` in the worktree, and whether any was or may have been in it.
+    fn files(&mut self, paths: &[PathBuf]) -> (Vec<String>, bool) {
+        let mut files = Vec::new();
+        let mut here = false;
+        for path in paths {
+            match self.file(path) {
+                Some(file) => files.push(file),
+                None => {
+                    let dangling = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+                        && path.canonicalize().is_err();
+                    here |= dangling
+                        || path
+                            .parent()
+                            .is_none_or(|p| self.relation(p) == Where::Unknown);
+                }
+            }
+        }
+        here |= !files.is_empty();
+        (files, here)
     }
 
     /// The name git gives the file at `path`, a link followed to its target; `None` outside the worktree or when it cannot be followed.
@@ -109,6 +149,13 @@ struct Open {
     here: bool,
 }
 
+/// Marks the open turn as having worked in the worktree when `here` is set.
+fn reach_here(open: &mut Option<Open>, here: bool) {
+    if let Some(turn) = open {
+        turn.here |= here;
+    }
+}
+
 /// Adds a finished edit of `files` to `party`, the turn it was made in then working here.
 fn add_edits(
     party: &mut Party,
@@ -117,9 +164,7 @@ fn add_edits(
     since: i64,
     until: i64,
 ) {
-    if let Some(turn) = open.as_mut().filter(|_| !files.is_empty()) {
-        turn.here = true;
-    }
+    reach_here(open, !files.is_empty());
     for file in files {
         let edits = party.edits.entry(file).or_default();
         edits.push(Span { since, until });
@@ -128,7 +173,9 @@ fn add_edits(
 
 /// Adds what one thread did in `place` to `party`, a turn from before `live_since` ending with the app that ran it.
 fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_since: i64) {
-    party.known_since = party.known_since.max(work.whole_from);
+    if !work.gone {
+        party.known_since = party.known_since.max(work.whole_from);
+    }
     let mut cwd = work.folder.clone();
     let mut inside = cwd.as_deref().is_some_and(|c| place.dir(c).is_some());
     let mut edits: HashMap<&str, (i64, Vec<String>)> = HashMap::new();
@@ -192,10 +239,8 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
             }
             Work::Edit { item, input } => {
                 let base = item_base(input, cwd.as_deref().unwrap_or(Path::new("/")));
-                let files = edited_paths(input, &base)
-                    .iter()
-                    .filter_map(|p| place.file(p))
-                    .collect();
+                let (files, here) = place.files(&edited_paths(input, &base));
+                reach_here(&mut open, here);
                 edits.insert(item, (row.at, files));
             }
             Work::Done { item, completed } => {
@@ -204,9 +249,11 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
                 }
             }
             Work::Edited { since, paths } => {
-                let files = paths.iter().filter_map(|p| place.file(p)).collect();
+                let (files, here) = place.files(paths);
+                reach_here(&mut open, here);
                 add_edits(party, &mut open, files, *since, row.at);
             }
+            Work::Reached(paths) => reach_here(&mut open, place.files(paths).1),
             Work::Changes(record) => {
                 if place.is(Path::new(&record.toplevel)) {
                     let span = Span {
@@ -221,6 +268,7 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
                             .first()
                             .map_or(record.since, |s| s.at.saturating_add(1)),
                         seen: record.states.last().map_or(record.until, |s| s.at),
+                        whole: record.paths.len() < CHANGE_RECORD_PATHS,
                         paths: record.paths.iter().cloned().collect(),
                     });
                 }
@@ -237,6 +285,17 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
     close(party, &mut open, until);
 }
 
+/// From when no work done in `place` was lost with its threads.
+fn lost_since(place: &mut Place, lost: &LostWork) -> i64 {
+    lost.folders
+        .iter()
+        .filter(|(folder, _)| place.relation(folder) != Where::Outside)
+        .map(|(_, until)| *until)
+        .chain(lost.everywhere)
+        .max()
+        .map_or(i64::MIN, |until| until.saturating_add(1))
+}
+
 /// What `history` and `visits` say of who worked in the worktree at `toplevel`; blocking.
 pub fn evidence(
     toplevel: &Path,
@@ -246,10 +305,14 @@ pub fn evidence(
     alone_is_own: bool,
 ) -> Evidence {
     let mut place = Place::new(toplevel);
+    let lost = lost_since(&mut place, &history.lost);
     let mut found = Evidence {
-        own: Party::default(),
+        own: Party {
+            known_since: lost,
+            ..Party::default()
+        },
         others: Party {
-            known_since: history.others_from,
+            known_since: history.others_from.max(lost),
             ..Party::default()
         },
         alone_is_own,
@@ -320,25 +383,15 @@ impl Floors {
 
     /// The floors with the states `history` recorded of the worktree at `toplevel` and `live` ones; blocking.
     pub fn seen(mut self, toplevel: &Path, history: &WorkHistory, live: &[FolderState]) -> Self {
-        let place = Place::new(toplevel);
-        let stored = history
-            .own
-            .iter()
-            .chain(&history.others)
-            .flat_map(|w| &w.rows)
-            .filter_map(|row| match &row.work {
-                Work::Changes(record) if place.is(Path::new(&record.toplevel)) => Some(record),
-                _ => None,
-            })
-            .flat_map(|record| &record.states);
+        let states = states_of(toplevel, history, live);
         let mut reaches: HashMap<&str, Arc<Vec<bool>>> = HashMap::new();
-        for state in stored.chain(live) {
+        for state in &states {
             let Some(start) = self.commits.get(&state.head) else {
                 continue;
             };
             let reach = reaches
                 .entry(&state.head)
-                .or_insert_with(|| Arc::new(self.reach(*start)))
+                .or_insert_with(|| Arc::new(reach(&self.commits, &self.parents, *start)))
                 .clone();
             self.seen.push(Seen {
                 state: state.clone(),
@@ -347,18 +400,98 @@ impl Floors {
         }
         self
     }
+}
 
-    /// Which commits are `start` or behind it.
-    fn reach(&self, start: usize) -> Vec<bool> {
-        let mut found = vec![false; self.parents.len()];
-        let mut next = vec![start];
-        while let Some(at) = next.pop() {
-            if !std::mem::replace(&mut found[at], true) {
-                next.extend(self.parents[at].iter().filter_map(|p| self.commits.get(p)));
-            }
+/// Which commits are `start` or behind it.
+fn reach(commits: &HashMap<String, usize>, parents: &[Vec<String>], start: usize) -> Vec<bool> {
+    let mut found = vec![false; parents.len()];
+    let mut next = vec![start];
+    while let Some(at) = next.pop() {
+        if !std::mem::replace(&mut found[at], true) {
+            next.extend(parents[at].iter().filter_map(|p| commits.get(p)));
         }
-        found
     }
+    found
+}
+
+/// The states `history` recorded of the worktree at `toplevel` and `live` ones, oldest first; blocking.
+fn states_of(toplevel: &Path, history: &WorkHistory, live: &[FolderState]) -> Vec<FolderState> {
+    let place = Place::new(toplevel);
+    let mut states: Vec<FolderState> = history
+        .own
+        .iter()
+        .chain(&history.others)
+        .flat_map(|w| &w.rows)
+        .filter_map(|row| match &row.work {
+            Work::Changes(record) if place.is(Path::new(&record.toplevel)) => Some(record),
+            _ => None,
+        })
+        .flat_map(|record| &record.states)
+        .chain(live)
+        .cloned()
+        .collect();
+    states.sort_by_key(|s| s.at);
+    states
+}
+
+/// When the worktree at `toplevel` was first seen after its last checkout or reset off the commit it had out, up to `until`: work from before may be gone; blocking.
+pub fn moved(
+    toplevel: &Path,
+    history: &WorkHistory,
+    live: &[FolderState],
+    until: i64,
+) -> Result<i64, String> {
+    let mut seen: Vec<(i64, String)> = Vec::new();
+    for state in states_of(toplevel, history, live) {
+        let known = seen.last().is_some_and(|(_, head)| *head == state.head);
+        if state.at <= until && !known && crate::filediff::is_object_id(&state.head) {
+            seen.push((state.at, state.head));
+        }
+    }
+    if seen.is_empty() {
+        return Ok(i64::MIN);
+    }
+    if until == i64::MAX {
+        let head = discover(toplevel)?.and_then(|repo| repo.head);
+        let Some(head) = head else {
+            return Ok(i64::MAX);
+        };
+        if seen.last().is_some_and(|(_, last)| *last != head) {
+            seen.push((i64::MAX, head));
+        }
+    }
+    let older = seen.len().saturating_sub(MAX_LINE_HEADS);
+    let cut = if older > 0 { seen[older].0 } else { i64::MIN };
+    let seen = &seen[older..];
+    if seen.len() < 2 {
+        return Ok(cut);
+    }
+    let count = MAX_LINE_COMMITS.to_string();
+    let mut args = vec!["rev-list", "--ignore-missing", "--parents", "-n", &count];
+    args.extend(seen.iter().map(|(_, head)| head.as_str()));
+    args.push("--");
+    let log = git_raw(toplevel, args, &[], SNAPSHOT_TIMEOUT_SECS)?;
+    Ok(cut.max(last_move(&String::from_utf8_lossy(&log), seen)))
+}
+
+/// When the last of the commits `seen` out in turn does not have the one before it behind it, as far as the parents in `log` say.
+fn last_move(log: &str, seen: &[(i64, String)]) -> i64 {
+    let mut commits = HashMap::new();
+    let mut parents = Vec::new();
+    for line in log.lines() {
+        let mut ids = line.split_whitespace().map(str::to_owned);
+        let commit = ids.next().unwrap_or_default();
+        commits.insert(commit, parents.len());
+        parents.push(ids.collect());
+    }
+    let behind = |head: &str, before: &str| match (commits.get(head), commits.get(before)) {
+        (Some(head), Some(before)) => reach(&commits, &parents, *head)[*before],
+        _ => false,
+    };
+    seen.windows(2)
+        .rev()
+        .find(|pair| !behind(&pair[1].1, &pair[0].1))
+        .map_or(i64::MIN, |pair| pair[1].0)
 }
 
 /// The commits up to `rev` of the worktree at `toplevel`, at most a fixed number; blocking.
@@ -473,7 +606,10 @@ impl Judge {
         };
         let mut range = self.range;
         if let Some(floors) = &self.floors {
-            (range.since, range.settled) = floors.of(names);
+            let (since, settled) = floors.of(names);
+            range.since = since;
+            range.base = since;
+            range.settled = range.settled.max(settled);
         }
         owner(names, range, evidence)
     }
@@ -580,6 +716,7 @@ mod tests {
             own,
             others,
             others_from: i64::MIN,
+            lost: LostWork::default(),
             created_at: None,
         }
     }
@@ -765,6 +902,68 @@ mod tests {
         assert_eq!(found.others.turns, [span(1, 2)]);
     }
 
+    #[test]
+    fn an_edit_that_may_have_been_here_makes_its_turn_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        std::fs::write(top.join("x"), "").unwrap();
+        let turns = |work: Vec<(i64, Work)>| {
+            let mut rows = vec![(10, Work::TurnStarted)];
+            rows.extend(work);
+            rows.push((20, Work::TurnEnded));
+            read(&top, vec![thread(Path::new("/elsewhere"), rows)]).turns
+        };
+        let at = |path: &str| top.join(path).to_string_lossy().into_owned();
+        let here = [span(10, 20)];
+        assert_eq!(turns(vec![(11, edit("a", &at("gone/../x")))]), here);
+        assert_eq!(turns(vec![(11, edit("a", &at("x")))]), here, "cut off");
+        assert_eq!(turns(vec![(11, Work::Reached(vec![top.join("x")]))]), here);
+        assert!(turns(vec![(11, edit("a", "/elsewhere/x"))]).is_empty());
+    }
+
+    #[test]
+    fn work_lost_in_the_worktree_is_unknown_and_elsewhere_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let known = |lost: LostWork| {
+            let mut history = history(vec![], vec![]);
+            history.lost = lost;
+            let found = evidence(&top, &history, &[], LIVE, true);
+            assert_eq!(found.own.known_since, found.others.known_since);
+            found.others.known_since
+        };
+        let folder = |folder: PathBuf| LostWork {
+            everywhere: None,
+            folders: [(folder, 70)].into(),
+        };
+        assert_eq!(known(folder("/elsewhere".into())), i64::MIN);
+        assert_eq!(known(folder(top.join("gone/sub"))), 71);
+        assert_eq!(known(folder(top.clone())), 71);
+        let everywhere = LostWork {
+            everywhere: Some(80),
+            ..folder(top.clone())
+        };
+        assert_eq!(known(everywhere), 81);
+    }
+
+    #[test]
+    fn a_commit_no_longer_behind_the_one_out_is_a_move() {
+        let log = "d c\ne c\nc b\nb a\na\n";
+        let at = |heads: &[&str]| {
+            let seen: Vec<(i64, String)> = heads
+                .iter()
+                .zip(1..)
+                .map(|(head, at)| (at, (*head).to_owned()))
+                .collect();
+            last_move(log, &seen)
+        };
+        assert_eq!(at(&["a", "b", "d"]), i64::MIN, "commits only");
+        assert_eq!(at(&["d", "c"]), 2, "a reset");
+        assert_eq!(at(&["d", "c", "d"]), 2, "and back");
+        assert_eq!(at(&["d", "e", "e"]), 2, "another branch");
+        assert_eq!(at(&["a", "gone", "b"]), 3, "a commit git no longer has");
+    }
+
     fn state(at: i64, head: &str, dirty: &[&str]) -> FolderState {
         FolderState {
             at,
@@ -862,7 +1061,7 @@ mod tests {
         Judge {
             evidence: Some(Evidence {
                 own: turn(100, 200, &[("mine", 110), ("both", 120)]),
-                others: turn(150, 250, &[("theirs", 160), ("both", 170)]),
+                others: turn(105, 250, &[("theirs", 160), ("both", 170)]),
                 alone_is_own: true,
             }),
             range: Range::from(100),

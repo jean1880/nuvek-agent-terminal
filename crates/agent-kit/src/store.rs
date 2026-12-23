@@ -2232,6 +2232,7 @@ impl Store {
     pub fn delete_thread(&self, thread: &str) -> Result<()> {
         let tx = self.write_txn()?;
         let delegated = self.spend_delegated_before_delete(thread)?;
+        self.ensure_lost_work()?;
         let places = self.work_places()?;
         let hidden = self.release_delegation_for_delete(thread)?;
         let all: Vec<&str> = std::iter::once(thread)

@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use agent_core::event::ChangeRecord;
 use agent_core::redact::redact;
@@ -17,9 +17,10 @@ const MAX_OWN_ROWS: usize = 40_000;
 const MAX_OTHER_ROWS: usize = 60_000;
 const DELETED_PREFIX: &str = "deleted_work:";
 const DELETED_END: &str = "deleted_work;";
-const DELETED_FROM_KEY: &str = "deleted_work_from";
+const LOST_KEY: &str = "deleted_work_lost";
+const MAX_LOST_FOLDERS: usize = 1_000;
 const MAX_DELETED: usize = 200;
-const MAX_DELETED_BYTES: usize = 256 * 1024;
+const MAX_DELETED_BYTES: usize = 248 * 1024;
 const MAX_ALL_DELETED_BYTES: usize = 4 * 1024 * 1024;
 
 /// When this run of the app began, in milliseconds: a turn from before it is no longer running.
@@ -38,6 +39,7 @@ pub enum Work {
     Edit { item: String, input: Value },
     Done { item: String, completed: bool },
     Edited { since: i64, paths: Vec<PathBuf> },
+    Reached(Vec<PathBuf>),
     Changes(ChangeRecord),
 }
 
@@ -57,6 +59,38 @@ pub struct ThreadWork {
     #[serde(default)]
     pub gone: bool,
     pub rows: Vec<WorkRow>,
+}
+
+/// Until when work that is no longer known was done, by folder and, where the folder is not known, anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LostWork {
+    #[serde(default)]
+    pub everywhere: Option<i64>,
+    #[serde(default)]
+    pub folders: BTreeMap<PathBuf, i64>,
+}
+
+impl LostWork {
+    /// Adds work done in `folders` until `until`, or anywhere when there is none, the oldest folders of too many no longer told apart.
+    fn add(&mut self, folders: impl IntoIterator<Item = PathBuf>, until: i64, most: usize) {
+        let mut placed = false;
+        for folder in folders {
+            placed = true;
+            let known = self.folders.entry(folder).or_insert(until);
+            *known = until.max(*known);
+        }
+        if !placed {
+            self.everywhere = self.everywhere.max(Some(until));
+        }
+        let excess = self.folders.len().saturating_sub(most);
+        if excess > 0 {
+            let mut times: Vec<i64> = self.folders.values().copied().collect();
+            times.sort_unstable();
+            let oldest = times[excess - 1];
+            self.folders.retain(|_, until| *until > oldest);
+            self.everywhere = self.everywhere.max(Some(oldest));
+        }
+    }
 }
 
 /// What is kept of a deleted thread: its work, and the thread it was a worker of.
@@ -80,30 +114,32 @@ pub struct DeletedFolders {
 }
 
 impl DeletedFolders {
-    /// Whether every folder is gone, one on a disk that may only be unmounted taken as still there; blocking.
+    /// Whether every folder is gone with the repository it was in, one on a disk that may only be unmounted taken as still there; blocking.
     pub fn gone(&self) -> bool {
+        let missing = |p: &Path| {
+            std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
         self.folders.iter().all(|folder| {
-            let missing = |p: &std::path::Path| {
-                std::fs::symlink_metadata(p)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            };
+            let mut above = folder.ancestors().skip(1).filter(|p| !missing(p));
             missing(folder)
-                && folder
-                    .ancestors()
-                    .skip(1)
-                    .find(|p| !missing(p))
+                && above
+                    .clone()
+                    .all(|p| std::fs::symlink_metadata(p.join(".git")).is_err())
+                && above
+                    .next()
                     .and_then(|p| std::fs::read_dir(p).ok())
                     .is_some_and(|mut entries| entries.next().is_some())
         })
     }
 }
 
-/// What a thread with its workers and every other thread did, the others all read from `others_from` on.
+/// What a thread with its workers and every other thread did, the others all read from `others_from` on but for what is `lost`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkHistory {
     pub own: Vec<ThreadWork>,
     pub others: Vec<ThreadWork>,
     pub others_from: i64,
+    pub lost: LostWork,
     pub created_at: Option<i64>,
 }
 
@@ -183,14 +219,13 @@ impl Store {
         }
         drop(rows);
         drop(stmt);
-        let deleted_from =
-            self.deleted_work(ask.thread.as_deref(), lower, &mut own, &mut others)?;
-        others_from = others_from.max(deleted_from);
+        let lost = self.deleted_work(ask.thread.as_deref(), lower, &mut own, &mut others)?;
         scope.commit()?;
         Ok(WorkHistory {
             own,
             others,
             others_from,
+            lost,
             created_at,
         })
     }
@@ -294,18 +329,15 @@ impl Store {
         })
     }
 
-    /// Adds the kept work of deleted threads done since `lower`, a worker's to `own` when `thread` was its root, and answers from when none is missing.
+    /// Adds the kept work of deleted threads done since `lower`, a worker's to `own` when `thread` was its root, and answers what is lost.
     fn deleted_work(
         &self,
         thread: Option<&str>,
         lower: i64,
         own: &mut Vec<ThreadWork>,
         others: &mut Vec<ThreadWork>,
-    ) -> Result<i64> {
-        let mut from = self
-            .meta(DELETED_FROM_KEY)?
-            .and_then(|at| at.parse().ok())
-            .unwrap_or(i64::MIN);
+    ) -> Result<LostWork> {
+        let mut lost = self.lost_work()?;
         let mut stmt = self
             .conn
             .prepare_cached("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")?;
@@ -320,20 +352,64 @@ impl Store {
                 Ok(kept) => others.push(kept.work),
                 Err(e) => {
                     tracing::warn!("A deleted thread's work could not be read: {e}");
-                    from = from.max(deleted_at(&key).saturating_add(1));
+                    lost.add([], deleted_at(&key), MAX_LOST_FOLDERS);
                 }
             }
         }
-        if from > i64::MIN && thread.is_some() {
-            own.push(ThreadWork {
-                folder: None,
-                last_at: i64::MIN,
-                whole_from: from,
-                gone: true,
-                rows: Vec::new(),
-            });
+        Ok(lost)
+    }
+
+    /// What is no longer known of who worked where; before any record, whatever the threads deleted until now did.
+    fn lost_work(&self) -> Result<LostWork> {
+        let now = crate::git::now_ms();
+        let mut lost = LostWork::default();
+        match self.meta(LOST_KEY)?.map(|raw| serde_json::from_str(&raw)) {
+            Some(Ok(kept)) => return Ok(kept),
+            Some(Err(e)) => {
+                tracing::warn!("What was lost of deleted threads' work could not be read: {e}");
+                lost.add([], now, MAX_LOST_FOLDERS);
+            }
+            None => match self.forgotten_folders() {
+                Ok(folders) if folders.is_empty() => {}
+                Ok(folders) => {
+                    let mut folders = folders.iter().filter_map(|f| absolute(f)).peekable();
+                    if folders.peek().is_some() {
+                        lost.add(folders, now, MAX_LOST_FOLDERS);
+                    }
+                }
+                Err(_) => lost.add([], now, MAX_LOST_FOLDERS),
+            },
         }
-        Ok(from)
+        Ok(lost)
+    }
+
+    /// Records what is already lost of deleted threads' work, once.
+    pub fn ensure_lost_work(&self) -> Result<()> {
+        let tx = self.write_txn()?;
+        let kept = self.meta(LOST_KEY)?;
+        if kept.is_none_or(|raw| serde_json::from_str::<LostWork>(&raw).is_err()) {
+            self.set_meta(LOST_KEY, &serde_json::to_string(&self.lost_work()?)?)?;
+        }
+        tx.commit()
+    }
+
+    /// Records that work done in `folders` until `until` is no longer known, anywhere when there is no folder.
+    fn lose(&self, folders: HashSet<PathBuf>, until: i64) -> Result<()> {
+        let mut lost = self.lost_work()?;
+        lost.add(folders, until, MAX_LOST_FOLDERS);
+        self.set_meta(LOST_KEY, &serde_json::to_string(&lost)?)
+    }
+
+    /// Deletes the kept work under `key`, recording that it is lost.
+    fn drop_deleted_work(&self, key: &str) -> Result<()> {
+        let Some(value) = self.meta(key)? else {
+            return Ok(());
+        };
+        let folders = serde_json::from_str::<DeletedWork>(&value)
+            .map(|kept| folders_of(kept.work.folder.as_deref(), &kept.work.rows))
+            .unwrap_or_default();
+        self.lose(folders, deleted_at(key))?;
+        self.delete_meta(key)
     }
 
     /// Where every worker's backing thread worked and for whom.
@@ -385,11 +461,29 @@ impl Store {
         {
             return Ok(());
         }
+        if kept.work.whole_from > i64::MIN {
+            self.lose(HashSet::new(), kept.work.whole_from)?;
+        }
         let mut value = serde_json::to_string(&kept)?;
+        let mut dropped = Vec::new();
         while value.len() > MAX_DELETED_BYTES && !kept.work.rows.is_empty() {
             let cut = kept.work.rows.len().div_ceil(2);
-            if let Some(last) = kept.work.rows.drain(..cut).next_back() {
-                kept.work.whole_from = last.at.saturating_add(1);
+            dropped.extend(kept.work.rows.drain(..cut));
+            value = serde_json::to_string(&kept)?;
+        }
+        if let Some(last) = dropped.last() {
+            kept.work.whole_from = last.at.saturating_add(1);
+            self.lose(folders_of(kept.work.folder.as_deref(), &dropped), last.at)?;
+            let cwd = dropped.iter().rev().find_map(|row| match &row.work {
+                Work::SessionStarted(Some(cwd)) => Some(cwd.clone()),
+                _ => None,
+            });
+            if let Some(cwd) = cwd {
+                let row = WorkRow {
+                    at: last.at,
+                    work: Work::SessionStarted(Some(cwd)),
+                };
+                kept.work.rows.insert(0, row);
             }
             value = serde_json::to_string(&kept)?;
         }
@@ -397,7 +491,7 @@ impl Store {
         self.prune_deleted_work(MAX_DELETED, MAX_ALL_DELETED_BYTES)
     }
 
-    /// Keeps the newest deleted threads' work within `count` and `bytes`, and records from when none is missing.
+    /// Keeps the newest deleted threads' work within `count` and `bytes`, and records what is lost with the rest.
     fn prune_deleted_work(&self, count: usize, bytes: usize) -> Result<()> {
         let sizes: Vec<(String, usize)> = self
             .conn
@@ -419,17 +513,8 @@ impl Store {
                 total <= bytes
             })
             .count();
-        let Some((newest, _)) = sizes.get(kept) else {
-            return Ok(());
-        };
-        let known: i64 = self
-            .meta(DELETED_FROM_KEY)?
-            .and_then(|at| at.parse().ok())
-            .unwrap_or(i64::MIN);
-        let from = known.max(deleted_at(newest).saturating_add(1));
-        self.set_meta(DELETED_FROM_KEY, &from.to_string())?;
         for (key, _) in &sizes[kept..] {
-            self.delete_meta(key)?;
+            self.drop_deleted_work(key)?;
         }
         Ok(())
     }
@@ -448,30 +533,17 @@ impl Store {
             let Ok(kept) = serde_json::from_str::<DeletedWork>(&value) else {
                 continue;
             };
-            let mut folders: HashSet<PathBuf> = kept.work.folder.into_iter().collect();
-            for row in kept.work.rows {
-                match row.work {
-                    Work::SessionStarted(Some(cwd)) => folders.extend(absolute(&cwd)),
-                    Work::Changes(record) => folders.extend(absolute(&record.toplevel)),
-                    Work::Edited { paths, .. } => folders.extend(
-                        paths
-                            .iter()
-                            .filter_map(|p| p.parent())
-                            .map(std::path::Path::to_path_buf),
-                    ),
-                    _ => {}
-                }
-            }
+            let folders = folders_of(kept.work.folder.as_deref(), &kept.work.rows);
             out.push(DeletedFolders { key, folders });
         }
         Ok(out)
     }
 
-    /// Forgets the kept work under `keys`.
+    /// Forgets the kept work under `keys`, recording that it is lost.
     pub fn forget_deleted_work(&self, keys: &[String]) -> Result<()> {
         let tx = self.write_txn()?;
         for key in keys.iter().filter(|k| k.starts_with(DELETED_PREFIX)) {
-            self.delete_meta(key)?;
+            self.drop_deleted_work(key)?;
         }
         tx.commit()
     }
@@ -487,6 +559,27 @@ impl Store {
     }
 }
 
+/// Every folder `rows` say was worked in, and `folder`.
+fn folders_of(folder: Option<&Path>, rows: &[WorkRow]) -> HashSet<PathBuf> {
+    let mut folders: HashSet<PathBuf> = folder.map(Path::to_path_buf).into_iter().collect();
+    for row in rows {
+        match &row.work {
+            Work::SessionStarted(Some(cwd)) => folders.extend(absolute(cwd)),
+            Work::Changes(record) => folders.extend(absolute(&record.toplevel)),
+            Work::Edited { paths, .. } | Work::Reached(paths) => {
+                folders.extend(
+                    paths
+                        .iter()
+                        .filter_map(|p| p.parent())
+                        .map(Path::to_path_buf),
+                );
+            }
+            _ => {}
+        }
+    }
+    folders
+}
+
 /// The meta key of the work of a deleted `thread` that ended at `ended`, in the order of its end.
 fn deleted_key(ended: i64, thread: &str) -> String {
     format!("{DELETED_PREFIX}{:015}:{thread}", ended.max(0))
@@ -500,7 +593,7 @@ fn deleted_at(key: &str) -> i64 {
         .unwrap_or(i64::MAX - 1)
 }
 
-/// `work` with each finished edit as its paths only, a turn cut off by an earlier end of the app closed there.
+/// `work` with each edit as its paths only, a turn cut off by an earlier end of the app closed there.
 fn compact(work: ThreadWork, live_since: i64, now: i64) -> ThreadWork {
     let mut cwd = work.folder.clone();
     let mut edits: HashMap<String, (i64, Vec<PathBuf>)> = HashMap::new();
@@ -511,7 +604,7 @@ fn compact(work: ThreadWork, live_since: i64, now: i64) -> ThreadWork {
         let at = row.at;
         let kept = match row.work {
             Work::Edit { item, input } => {
-                let base = item_base(&input, cwd.as_deref().unwrap_or(std::path::Path::new("/")));
+                let base = item_base(&input, cwd.as_deref().unwrap_or(Path::new("/")));
                 let mut paths: Vec<PathBuf> = edited_paths(&input, &base)
                     .iter()
                     .map(|p| PathBuf::from(redact(&p.to_string_lossy())))
@@ -523,8 +616,14 @@ fn compact(work: ThreadWork, live_since: i64, now: i64) -> ThreadWork {
             }
             Work::Done { item, completed } => edits
                 .remove(&item)
-                .filter(|(_, paths)| completed && !paths.is_empty())
-                .map(|(since, paths)| Work::Edited { since, paths }),
+                .filter(|(_, paths)| !paths.is_empty())
+                .map(|(since, paths)| {
+                    if completed {
+                        Work::Edited { since, paths }
+                    } else {
+                        Work::Reached(paths)
+                    }
+                }),
             Work::SessionStarted(folder) => {
                 if let Some(ended) = previous.filter(|p| running && *p < live_since) {
                     if at >= live_since {
@@ -538,17 +637,27 @@ fn compact(work: ThreadWork, live_since: i64, now: i64) -> ThreadWork {
                 cwd = folder.as_deref().and_then(absolute).or(cwd);
                 Some(Work::SessionStarted(folder))
             }
-            other => {
-                match other {
-                    Work::TurnStarted => running = true,
-                    Work::TurnEnded | Work::SessionEnded => running = false,
-                    _ => {}
+            Work::TurnEnded | Work::SessionEnded => {
+                running = false;
+                let unfinished: Vec<PathBuf> = edits.drain().flat_map(|(_, e)| e.1).collect();
+                if !unfinished.is_empty() {
+                    let work = Work::Reached(unfinished);
+                    rows.push(WorkRow { at, work });
                 }
+                Some(row.work)
+            }
+            other => {
+                running |= other == Work::TurnStarted;
                 Some(other)
             }
         };
         previous = Some(at);
         rows.extend(kept.map(|work| WorkRow { at, work }));
+    }
+    let unfinished: Vec<PathBuf> = edits.into_values().flat_map(|e| e.1).collect();
+    if let Some(at) = previous.filter(|_| !unfinished.is_empty()) {
+        let work = Work::Reached(unfinished);
+        rows.push(WorkRow { at, work });
     }
     ThreadWork {
         folder: work.folder,
@@ -863,11 +972,15 @@ mod tests {
         s.prune_deleted_work(2, usize::MAX).expect("prune");
         let history = s.work_history(&ask(&own, 0)).expect("read");
         assert_eq!(history.others.len(), 2);
-        assert_eq!(history.others_from, 151);
-        assert_eq!(history.own.last().map(|w| w.whole_from), Some(151));
+        let lost = |until| LostWork {
+            everywhere: None,
+            folders: [(PathBuf::from("/w"), until)].into(),
+        };
+        assert_eq!(history.lost, lost(150));
+        assert_eq!(history.others_from, i64::MIN);
         s.prune_deleted_work(9, 1).expect("prune");
         let history = s.work_history(&ask(&own, 0)).expect("read");
-        assert_eq!((history.others.len(), history.others_from), (0, 351));
+        assert_eq!((history.others.len(), history.lost), (0, lost(350)));
 
         let long = s.create_thread("/w", None).expect("long");
         turn(&s, &long, 400, 401);
@@ -884,9 +997,10 @@ mod tests {
         }
         s.delete_thread(&long).expect("delete");
         let rows = kept(&s);
-        assert!(rows[0].1.len() <= MAX_DELETED_BYTES);
+        assert!(rows[0].1.len() <= MAX_DELETED_BYTES + 8 * 1024);
         let history = s.work_history(&ask(&own, 0)).expect("read");
         assert!(history.others[0].whole_from > 401);
+        assert!(history.lost.folders[Path::new("/w")] > 401);
     }
 
     #[test]
@@ -914,12 +1028,70 @@ mod tests {
     }
 
     #[test]
+    fn too_many_lost_folders_leave_the_oldest_unknown_everywhere() {
+        let mut lost = LostWork::default();
+        for n in 1..=5 {
+            lost.add([PathBuf::from(format!("/{n}"))], n * 10, 3);
+        }
+        assert_eq!(lost.everywhere, Some(20));
+        assert_eq!(lost.folders.len(), 3);
+        lost.add([PathBuf::from("/5")], 1, 3);
+        assert_eq!(lost.folders[Path::new("/5")], 50, "never lowered");
+    }
+
+    #[test]
+    fn threads_deleted_before_any_record_was_kept_are_lost_in_their_folders() {
+        let s = Store::open_in_memory().expect("open");
+        assert_eq!(s.lost_work().expect("read"), LostWork::default());
+        s.remember_folders(&["/w".into()]).expect("remember");
+        s.ensure_lost_work().expect("record");
+        let lost = s.lost_work().expect("read");
+        assert_eq!(lost.everywhere, None);
+        assert!(lost.folders[Path::new("/w")] > 0);
+        s.remember_folders(&["/later".into()]).expect("remember");
+        s.ensure_lost_work().expect("again");
+        assert_eq!(s.lost_work().expect("read"), lost, "recorded once");
+        s.set_meta(LOST_KEY, "{").expect("write");
+        s.ensure_lost_work().expect("again");
+        assert!(s.lost_work().expect("read").everywhere.is_some());
+    }
+
+    #[test]
+    fn an_edit_that_did_not_finish_is_kept_as_a_place_reached() {
+        let row = |at, work| WorkRow { at, work };
+        let edit = |item: &str| Work::Edit {
+            item: item.into(),
+            input: serde_json::json!({ "file_path": format!("/w/{item}") }),
+        };
+        let work = ThreadWork {
+            folder: None,
+            last_at: 30,
+            whole_from: i64::MIN,
+            gone: false,
+            rows: vec![
+                row(10, Work::TurnStarted),
+                row(11, edit("a")),
+                row(20, Work::TurnEnded),
+                row(25, Work::TurnStarted),
+                row(26, edit("b")),
+            ],
+        };
+        let kept = compact(work, 1_000, 2_000).rows;
+        assert_eq!(kept[1], row(20, Work::Reached(vec!["/w/a".into()])));
+        assert_eq!(kept[2], row(20, Work::TurnEnded));
+        assert_eq!(kept[4], row(26, Work::Reached(vec!["/w/b".into()])));
+    }
+
+    #[test]
     fn kept_work_that_cannot_be_read_leaves_its_time_unknown() {
         let s = Store::open_in_memory().expect("open");
         let own = s.create_thread("/w", None).expect("own");
         s.set_meta(&deleted_key(70, "t"), "{").expect("write");
         let history = s.work_history(&ask(&own, 0)).expect("read");
-        assert_eq!(history.others_from, 71);
+        assert_eq!(history.lost.everywhere, Some(70));
+        s.prune_deleted_work(0, 0).expect("prune");
+        let history = s.work_history(&ask(&own, 0)).expect("read");
+        assert_eq!(history.lost.everywhere, Some(70));
     }
 
     #[test]
@@ -939,6 +1111,10 @@ mod tests {
         let read = || s.deleted_work_folders().expect("read").remove(0);
         assert!(!read().gone());
         std::fs::remove_dir_all(&folder).expect("remove");
+        let above = tmp.path().join(".git");
+        std::fs::create_dir(&above).expect("repository");
+        assert!(!read().gone(), "its changes may be elsewhere in it");
+        std::fs::remove_dir(&above).expect("remove");
         assert!(read().gone());
         std::fs::remove_file(tmp.path().join("beside")).expect("remove");
         assert!(!read().gone(), "an empty parent may be an unmounted disk");
@@ -946,6 +1122,9 @@ mod tests {
         s.forget_deleted_work(&[read().key, "other".into()])
             .expect("forget");
         assert!(kept(&s).is_empty());
+        let lost = s.lost_work().expect("read");
+        assert_eq!(lost.folders.get(&folder), Some(&13));
+        assert_eq!(lost.everywhere, None);
         assert!(s.meta("other").expect("read").is_some());
     }
 

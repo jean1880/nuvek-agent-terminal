@@ -123,7 +123,9 @@ Architectural mandates, standards, and workflows for this codebase.
     from the turns, edits and per-turn records of the thread and of every other: `Own`,
     `OwnAtLeast` (its own, maybe another's too), `Shared`, `Other` or `Uncertain`; certain only by an edit naming the file or by a turn's record no
     rival's turn overlaps, begun after the diff's `Range::settled` (before it the work may be in a
-    commit, so it is only possible), and a file with neither is the thread's only while it is alone in the
+    commit, so it is only possible), and `Own` alone, which undo needs, only when the others'
+    work is known whole since the diff's base and each of their turns was recorded as leaving
+    the file alone or had the thread's own edit of it inside; and a file with neither is the thread's only while it is alone in the
     folder) and `thread_error` (`ErrorMark`: whether a thread's
     work ended on an error, its last turn to end failed or its process exited unexpectedly and
     none started since; a completed turn clears it, an interrupted one changes nothing; the
@@ -234,7 +236,8 @@ Architectural mandates, standards, and workflows for this codebase.
     Uncommitted and Target branch, from when a file's work may be and certainly is in the diff,
     from the folder states the app recorded at each turn's start and end (`FolderState`: the
     commit out and the files that differed from it), never from a commit's date, which anyone may
-    set; an edit's path is followed as the system follows it, each link before the `..` after it,
+    set; `moved` ends certainty, on every base, at the first state seen after a checkout or reset
+    off the commit that was out (the one before no longer behind it); an edit's path is followed as the system follows it, each link before the `..` after it,
     and one that cannot be followed is no evidence; no evidence is "unknown", never the
     thread's),
     `paths` (`~` expansion), `provider_models` (a model server's model list), `local_agent` and
@@ -305,9 +308,14 @@ Architectural mandates, standards, and workflows for this codebase.
     `delete_thread` keeps the thread's and its workers' work under `deleted_work:<ended>:<thread>`
     in `meta` (`keep_deleted_work`: folder, times and redacted paths, never content; at most
     256 KiB each, the newest 200 within 4 MiB), read by `work_history` as that of a thread that
-    ended. What is dropped raises `deleted_work_from`, before which nothing is certain. The
-    start-up sweep (`threads::sweep_deleted_work`) forgets one whose folders are all gone, never
-    under an empty parent, which may be an unmounted disk.
+    ended. Whatever drops any of it (the limits, an unreadable record, the sweep) records in
+    the same transaction that it is lost (`deleted_work_lost`, `LostWork`: until when, by folder,
+    `everywhere` only when no folder is known or there are over 1,000), and nothing in such a
+    folder from before then is certain; never delete a record another way. Threads deleted
+    before records were kept are lost in their folders (`ensure_lost_work`, by the writer at its
+    start). The start-up sweep (`threads::sweep_deleted_work`) forgets one whose folders are all
+    gone with the repository they were in, never under an empty parent, which may be an
+    unmounted disk.
     `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer when
     first idle: the attachment sweep and `Store::thread_images` read through it (only slower
     without it), repeating its WHERE term.
@@ -618,6 +626,9 @@ Architectural mandates, standards, and workflows for this codebase.
   guess: with no readable evidence every file is uncertain and the count is left as it was.
   `two_threads_in_one_folder_each_count_show_and_undo_only_their_own_files`,
   `a_deleted_threads_files_never_become_another_threads`,
+  `work_forgotten_by_a_limit_keeps_a_threads_edit_from_being_its_alone`,
+  `work_forgotten_with_its_folder_never_becomes_another_threads`,
+  `a_reset_ends_what_is_certain_of_the_work_before_it`,
   `a_turns_changed_files_line_counts_only_the_threads_own` and `change_owner::tests` prove these.
 - **Live GUI checks run in an isolated session**: use
   `dbus-run-session -- ./target/debug/agent-terminal`, or a Broadway display with its own

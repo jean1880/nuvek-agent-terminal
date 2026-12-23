@@ -142,6 +142,14 @@ impl Attribution {
 
     /// The judge of a measured diff; blocking.
     fn judge_of(&self, measured: Measured, history: &WorkHistory) -> Judge {
+        let settled = match owned::moved(&measured.toplevel, history, &self.states, measured.until)
+        {
+            Ok(settled) => settled,
+            Err(e) => {
+                tracing::warn!("Could not read what was checked out: {e}");
+                return Judge::unknown();
+            }
+        };
         let evidence = owned::evidence(
             &measured.toplevel,
             history,
@@ -155,10 +163,10 @@ impl Attribution {
             measured.since
         };
         let mut range = Range {
-            since: measured.since,
             until: measured.until,
-            settled: i64::MIN,
+            settled,
             started,
+            ..Range::from(measured.since)
         };
         if measured.from_turn && measured.floors.is_none() {
             range = range.from_turn_start(&evidence.own);
@@ -232,15 +240,13 @@ impl Attribution {
     ) -> Judge {
         let evidence = owned::evidence(toplevel, history, &self.visits, live_since(), times.alone);
         let mut floors = None;
-        let range = match base {
+        let mut range = match base {
             DiffBase::ThisTab if times.since_creation() => Range::from(self.started(history)),
             DiffBase::ThisTab => Range::from(times.since),
             DiffBase::LastTurn => match times.turn {
                 Some((since, until)) => Range {
-                    since,
                     until,
-                    settled: i64::MIN,
-                    started: since,
+                    ..Range::from(since)
                 }
                 .from_turn_start(&evidence.own),
                 None => return Judge::unknown(),
@@ -254,13 +260,18 @@ impl Attribution {
                     }
                 }
                 Range {
-                    since: 0,
-                    until: i64::MAX,
-                    settled: i64::MIN,
                     started: self.started(history),
+                    ..Range::from(0)
                 }
             }
         };
+        match owned::moved(toplevel, history, &[], range.until) {
+            Ok(settled) => range.settled = settled,
+            Err(e) => {
+                tracing::warn!("Could not read what was checked out: {e}");
+                return Judge::unknown();
+            }
+        }
         Judge {
             evidence: Some(evidence),
             range,
@@ -363,7 +374,7 @@ impl Attribution {
         let me = self.clone();
         off_main("reading who changed the files", move || {
             let toplevel = PathBuf::from(&record.toplevel);
-            let range = Range {
+            let mut range = Range {
                 until: record.until,
                 ..Range::from(record.since)
             };
@@ -373,6 +384,7 @@ impl Attribution {
                     work: Work::Changes(record),
                 });
             }
+            range.settled = owned::moved(&toplevel, &history, &[], range.until)?;
             let evidence = owned::evidence(&toplevel, &history, &me.visits, live_since(), true);
             let judge = Judge {
                 evidence: Some(evidence),

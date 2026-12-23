@@ -11207,6 +11207,229 @@ pub(super) mod tests {
         assert!(plan.is_empty(), "{plan:?}");
     }
 
+    /// Stores one finished turn of `thread` that edited `file` when there is one.
+    fn store_turn(store: &Store, thread: &str, file: Option<&std::path::Path>) {
+        use agent_core::event::{ItemKind, ItemStatus, TurnState};
+        let mut rows = vec![Envelope::new(Event::TurnStarted { model: None })];
+        if let Some(file) = file {
+            let input = serde_json::json!({ "file_path": file });
+            let kind = ItemKind::FileChange;
+            rows.push(Envelope::item_started("e", kind, "Edit", Some(input), None));
+            rows.push(Envelope::item_completed(
+                "e",
+                ItemStatus::Completed,
+                None,
+                None,
+            ));
+            std::fs::write(file, format!("{thread}\n")).unwrap();
+        }
+        rows.push(Envelope::turn_completed(TurnState::Completed, None));
+        for row in rows {
+            store.append_event(thread, None, &row).unwrap();
+        }
+    }
+
+    /// The files an undo of everything since `head` in `tree` would put back for `asked`.
+    fn undone(
+        asked: &super::super::ownership::Attribution,
+        tree: &std::path::Path,
+        head: &str,
+        base: crate::diff::DiffBase,
+    ) -> Vec<String> {
+        use super::super::ownership::UndoScope;
+        let repo = crate::git::discover(tree).unwrap().unwrap();
+        let plan = agent_kit::restore::prepare(&repo, 1, head).unwrap();
+        glib::MainContext::new()
+            .block_on(asked.leave_others(repo, plan, UndoScope::Own(base)))
+            .unwrap()
+            .1
+            .changed
+    }
+
+    #[test]
+    fn work_forgotten_by_a_limit_keeps_a_threads_edit_from_being_its_alone() {
+        use super::super::ownership::{live_since, Attribution};
+        use crate::diff::DiffBase;
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        live_since();
+        let state = tempfile::tempdir().unwrap();
+        let installed = InstalledStore::at(state.path().join("threads.db"));
+        let store = &installed.reader;
+        let since = super::super::diffs::now_ms();
+        let page = || {
+            let tree = tempfile::tempdir().unwrap();
+            init_repo_at(tree.path(), &[("x.rs", b"a\n")]);
+            let head = git(tree.path(), &["rev-parse", "HEAD"]);
+            let folder = tree.path().to_string_lossy().into_owned();
+            let thread = store.create_thread(&folder, None).unwrap();
+            store_turn(store, &thread, Some(&tree.path().join("x.rs")));
+            let asked = Attribution {
+                thread: Some(thread),
+                session_since: Some(since),
+                ..Attribution::default()
+            };
+            (tree, head, folder, asked)
+        };
+        let (tree, head, folder, asked) = page();
+        let (other_tree, other_head, _, other_asked) = page();
+        let theirs = store.create_thread(&folder, None).unwrap();
+        store_turn(store, &theirs, Some(&tree.path().join("x.rs")));
+        store.delete_thread(&theirs).unwrap();
+        for _ in 0..201 {
+            let away = store.create_thread("/elsewhere", None).unwrap();
+            store_turn(store, &away, None);
+            store.delete_thread(&away).unwrap();
+        }
+        let left = undone(&asked, tree.path(), &head, DiffBase::ThisTab);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(
+            undone(
+                &other_asked,
+                other_tree.path(),
+                &other_head,
+                DiffBase::ThisTab
+            ),
+            ["x.rs"],
+            "nobody else worked in this folder"
+        );
+    }
+
+    #[test]
+    fn work_forgotten_with_its_folder_never_becomes_another_threads() {
+        use super::super::ownership::{live_since, Attribution};
+        use crate::diff::{DiffBase, SessionStart};
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        live_since();
+        let state = tempfile::tempdir().unwrap();
+        let installed = InstalledStore::at(state.path().join("threads.db"));
+        let store = &installed.reader;
+        let tree = tempfile::tempdir().unwrap();
+        init_repo_at(tree.path(), &[("x.rs", b"a\n")]);
+        let head = git(tree.path(), &["rev-parse", "HEAD"]);
+        let folder = tree.path().to_string_lossy().into_owned();
+        let sub = tree.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let since = super::super::diffs::now_ms();
+        let mine = store.create_thread(&folder, None).unwrap();
+        let theirs = store.create_thread(&sub.to_string_lossy(), None).unwrap();
+        store_turn(store, &theirs, None);
+        std::fs::write(tree.path().join("x.rs"), "by a command\n").unwrap();
+        store.delete_thread(&theirs).unwrap();
+        std::fs::remove_dir(&sub).unwrap();
+        let gone: Vec<String> = store
+            .deleted_work_folders()
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.gone())
+            .map(|k| k.key)
+            .collect();
+        store.forget_deleted_work(&gone).unwrap();
+        let asked = Attribution {
+            thread: Some(mine),
+            session_since: Some(since),
+            ..Attribution::default()
+        };
+        let counted = glib::MainContext::new()
+            .block_on(asked.count(folder, 1, SessionStart::At(head.clone()), Vec::new()))
+            .unwrap();
+        assert_eq!(counted.map(|c| c.files), Some(0));
+        let left = undone(&asked, tree.path(), &head, DiffBase::ThisTab);
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_reset_ends_what_is_certain_of_the_work_before_it() {
+        use super::super::diffs::now_ms;
+        use super::super::ownership::{live_since, Attribution};
+        use crate::diff::{DiffBase, SessionStart};
+        use agent_core::event::{ChangeRecord, FolderState};
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        live_since();
+        let state = tempfile::tempdir().unwrap();
+        let installed = InstalledStore::at(state.path().join("threads.db"));
+        let store = &installed.reader;
+        let tree = tempfile::tempdir().unwrap();
+        let top = tree.path();
+        init_repo_at(top, &[("x.rs", b"a\n")]);
+        let first = git(top, &["rev-parse", "HEAD"]);
+        let folder = top.to_string_lossy().into_owned();
+        let mine = store.create_thread(&folder, None).unwrap();
+        let theirs = store.create_thread(&folder, None).unwrap();
+        let since = now_ms();
+        let seen = |dirty: &[&str]| FolderState {
+            head: git(top, &["rev-parse", "HEAD"]),
+            at: now_ms(),
+            dirty: Some(dirty.iter().map(|d| (*d).to_owned()).collect()),
+        };
+        let record = |thread: &str, from: FolderState, to: FolderState| {
+            let record = ChangeRecord {
+                toplevel: folder.clone(),
+                since: from.at,
+                until: now_ms(),
+                paths: vec!["x.rs".into()],
+                states: vec![from, to],
+            };
+            let row = Envelope::new(Event::TurnChanges {
+                files: 1,
+                added: 1,
+                deleted: 1,
+                paths: vec!["x.rs".into()],
+                after: None,
+                record: Some(record),
+                unsure: false,
+            });
+            store.append_event(thread, None, &row).unwrap();
+        };
+        let start = seen(&[]);
+        store_turn(store, &mine, Some(&top.join("x.rs")));
+        git(top, &["add", "x.rs"]);
+        git(
+            top,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "second",
+            ],
+        );
+        record(&mine, start, seen(&[]));
+        let start = seen(&[]);
+        git(top, &["reset", "-q", "--hard", &first]);
+        store_turn(store, &theirs, Some(&top.join("x.rs")));
+        record(&theirs, start, seen(&["x.rs"]));
+
+        let asked = Attribution {
+            thread: Some(mine),
+            session_since: Some(since),
+            ..Attribution::default()
+        };
+        let context = glib::MainContext::new();
+        let session = SessionStart::At(first.clone());
+        for base in [DiffBase::Uncommitted, DiffBase::ThisTab] {
+            let whole = crate::git::tab_diff(top, 1, base, &session);
+            let (_, shares) = context.block_on(asked.divided(top.to_path_buf(), base, whole));
+            assert!(shares.maybe.iter().eq(["x.rs"]), "{base:?} {shares:?}");
+            assert!(shares.shared.is_empty());
+            assert!(undone(&asked, top, &first, base).is_empty());
+        }
+        let counted = context
+            .block_on(asked.count(folder.clone(), 1, session, Vec::new()))
+            .unwrap();
+        assert_eq!(counted.map(|c| c.files), Some(0));
+    }
+
     #[test]
     fn a_search_made_before_the_writer_built_its_index_still_searches() {
         let dir = tempfile::tempdir().expect("tempdir");

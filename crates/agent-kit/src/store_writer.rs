@@ -860,6 +860,13 @@ fn ensure_search_index(store: &Store) {
     }
 }
 
+/// Records what is already lost of deleted threads' work, before any more is.
+fn mark_lost_work(store: &Store) {
+    if let Err(e) = store.ensure_lost_work() {
+        tracing::error!(error = %e, "could not record what is lost of deleted threads' work");
+    }
+}
+
 /// Records where per-turn costs begin ([`Store::ensure_spend_cost_marker`]), before any.
 fn mark_trusted_costs(store: &Store) {
     if let Err(e) = store.ensure_spend_cost_marker() {
@@ -904,6 +911,7 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
     loop {
         let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
             mark_trusted_costs(&store);
+            mark_lost_work(&store);
             run(&store, rx, shared, &mut stop, &mut build_due, restarts > 0);
         }));
         if ran.is_ok() {

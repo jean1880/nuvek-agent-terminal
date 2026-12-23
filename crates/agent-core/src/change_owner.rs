@@ -13,12 +13,13 @@ impl Span {
     }
 }
 
-/// The files two snapshots taken around a turn found changed in a folder, the first taken no sooner than `begun` and the second than `seen`.
+/// The files two snapshots taken around a turn found changed in a folder, all of them when `whole`, the first taken no sooner than `begun` and the second than `seen`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
     pub span: Span,
     pub begun: i64,
     pub seen: i64,
+    pub whole: bool,
     pub paths: BTreeSet<String>,
 }
 
@@ -50,10 +51,11 @@ pub struct Evidence {
     pub alone_is_own: bool,
 }
 
-/// The stretch a diff covers, from when work in it is certain to be in the diff, and from when being alone in the folder makes its files the thread's.
+/// The stretch a diff covers, from when what others did can be in it, from when work in it is certain to be in the diff, and from when being alone in the folder makes its files the thread's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     pub since: i64,
+    pub base: i64,
     pub until: i64,
     pub settled: i64,
     pub started: i64,
@@ -64,6 +66,7 @@ impl Range {
     pub fn from(since: i64) -> Self {
         Self {
             since,
+            base: since,
             until: i64::MAX,
             settled: i64::MIN,
             started: since,
@@ -122,12 +125,13 @@ pub fn owner(names: &[&str], range: Range, evidence: &Evidence) -> Owner {
     match (mine, theirs) {
         (Sure::Yes, Sure::Yes) => Owner::Shared,
         (Sure::Yes, Sure::Maybe) => Owner::OwnAtLeast,
-        (Sure::Yes, Sure::No) => Owner::Own,
-        (Sure::No, Sure::Yes) if range.since >= own.known_since => Owner::Other,
+        (Sure::Yes, Sure::No) if explained(names, range, own, others) => Owner::Own,
+        (Sure::Yes, Sure::No) => Owner::OwnAtLeast,
+        (Sure::No, Sure::Yes) if range.base >= own.known_since => Owner::Other,
         (_, Sure::Yes | Sure::Maybe) => Owner::Uncertain,
         (_, Sure::No) => {
             let alone = evidence.alone_is_own
-                && range.started >= others.known_since
+                && range.started.max(range.base) >= others.known_since
                 && !worked(
                     others,
                     Span {
@@ -165,7 +169,7 @@ fn changed(names: &[&str], range: Range, party: &Party, rivals: &Party) -> Sure 
         .iter()
         .filter(|record| {
             record.seen >= range.since
-                && record.span.since >= rivals.known_since
+                && record.begun.max(range.base) >= rivals.known_since
                 && record.span.since <= range.until
                 && names.iter().any(|name| record.paths.contains(*name))
                 && !rivals.turns.iter().any(|turn| turn.overlaps(record.span))
@@ -173,6 +177,37 @@ fn changed(names: &[&str], range: Range, party: &Party, rivals: &Party) -> Sure 
         .map(|record| sure(record.begun, range.settled.max(range.since)))
         .max();
     edited.max(recorded).unwrap_or(Sure::No)
+}
+
+const TURN_START_SLACK: i64 = 1_000;
+
+/// Whether everything `others` did since the diff's base is known not to have changed the file, but for turns in which `own` edited it.
+fn explained(names: &[&str], range: Range, own: &Party, others: &Party) -> bool {
+    let span = Span {
+        since: range.base,
+        until: range.until,
+    };
+    let edited = |turn: Span| {
+        names
+            .iter()
+            .filter_map(|name| own.edits.get(*name))
+            .flatten()
+            .any(|edit| edit.overlaps(turn))
+    };
+    let left_alone = |turn: Span| {
+        others.records.iter().any(|record| {
+            record.span.since <= turn.since.saturating_add(TURN_START_SLACK)
+                && record.span.until >= turn.until
+                && (record.seen < range.base
+                    || (record.whole && !names.iter().any(|n| record.paths.contains(*n))))
+        })
+    };
+    others.known_since <= range.base
+        && others
+            .turns
+            .iter()
+            .filter(|turn| turn.overlaps(span))
+            .all(|turn| edited(*turn) || left_alone(*turn))
 }
 
 /// Whether `party` did anything in the folder during `span`.
@@ -197,6 +232,7 @@ mod tests {
                 span: span(since, until),
                 begun: since,
                 seen: until,
+                whole: true,
                 paths: paths.iter().map(|p| (*p).to_owned()).collect(),
             }],
             ..Party::default()
@@ -251,7 +287,7 @@ mod tests {
     fn an_edit_in_overlapping_turns_belongs_to_who_made_it() {
         let paths = ["a.rs", "b.rs"];
         let both = evidence(
-            edit(turn(100, 300, &paths), "a.rs", 150),
+            edit(turn(100, 300, &paths), "a.rs", 220),
             edit(turn(200, 400, &paths), "b.rs", 250),
         );
         assert_eq!(of("a.rs", &both), Owner::Own);
@@ -309,7 +345,13 @@ mod tests {
         assert_eq!(of("a.rs", &part), Owner::Uncertain);
         assert_eq!(of("by-hand.rs", &part), Owner::Uncertain);
         part.own = edit(Party::default(), "c.rs", 300);
-        assert_eq!(of("c.rs", &part), Owner::Own, "its own edit was read");
+        assert_eq!(
+            of("c.rs", &part),
+            Owner::OwnAtLeast,
+            "its own edit was read, another's may not have been"
+        );
+        part.others.known_since = 100;
+        assert_eq!(of("c.rs", &part), Owner::Own);
 
         let mut cut = evidence(unrecorded(300, 400), Party::default());
         cut.own.known_since = 150;
@@ -334,10 +376,8 @@ mod tests {
         assert_eq!(owner(&["old.rs"], late, &both), Owner::Uncertain);
         assert_eq!(owner(&["a.rs"], late, &both), Owner::Uncertain);
         let ended = Range {
-            since: 100,
             until: 220,
-            settled: i64::MIN,
-            started: 100,
+            ..Range::from(100)
         };
         assert_eq!(owner(&["x.rs"], ended, &both), Owner::Own);
         assert_eq!(owner(&["b.rs"], ended, &both), Owner::Own);
@@ -351,6 +391,25 @@ mod tests {
         assert_eq!(at(301), 300);
         assert_eq!(at(250), 250);
         assert_eq!(Range::from(301).from_turn_start(&own).started, 300);
+    }
+
+    #[test]
+    fn an_edit_is_the_threads_alone_only_while_the_others_turns_are_accounted_for() {
+        let mine = || edit(turn(100, 200, &["a.rs"]), "a.rs", 150);
+        let with = |others| of("a.rs", &evidence(mine(), others));
+        assert_eq!(with(turn(300, 400, &["b.rs"])), Owner::Own);
+        assert_eq!(with(unrecorded(300, 400)), Owner::OwnAtLeast);
+        assert_eq!(with(unrecorded(300, i64::MAX)), Owner::OwnAtLeast);
+        assert_eq!(with(unrecorded(120, 400)), Owner::Own, "edited during it");
+        assert_eq!(with(unrecorded(10, 90)), Owner::Own, "before the diff");
+        let named = turn(180, 400, &["a.rs"]);
+        assert_eq!(with(named), Owner::OwnAtLeast, "after the edit");
+        let mut part = turn(300, 400, &["b.rs"]);
+        part.records[0].whole = false;
+        assert_eq!(with(part), Owner::OwnAtLeast, "it had too many files");
+        let mut late = turn(300, 400, &["b.rs"]);
+        late.turns.push(span(410, 420));
+        assert_eq!(with(late), Owner::OwnAtLeast, "its second turn is unknown");
     }
 
     #[test]

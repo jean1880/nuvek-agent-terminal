@@ -749,10 +749,32 @@ impl Supervisor {
     }
     /// Fails a delivery that failed before it reserved a run.
     fn fail_undispatched(self: &Rc<Self>, entry: &Delivery, e: ToolError) {
+        self.tell_undelivered(entry, &e);
         self.record_fact(entry.input.operation.clone(), DispatchFact::Failed(e));
         if !matches!(entry.input.source, InputSource::Task) {
             self.drain_deferred(&entry.worker);
         }
+    }
+    /// Tells a worker's parent that a message could not reach it, unless its end says so.
+    fn tell_undelivered(self: &Rc<Self>, entry: &Delivery, e: &ToolError) {
+        let gone = self
+            .state
+            .borrow()
+            .workers
+            .get(&entry.worker)
+            .is_none_or(|w| matches!(w.row.state.as_str(), "closed" | "failed"));
+        let refused = matches!(
+            e.code,
+            ErrorCode::StaleEpoch
+                | ErrorCode::StaleRun
+                | ErrorCode::WorkerClosed
+                | ErrorCode::AuthorityDenied
+                | ErrorCode::NotFound
+        );
+        if gone || refused || !matches!(entry.input.source, InputSource::Message { .. }) {
+            return;
+        }
+        self.report_trouble(&entry.worker, undelivered(e));
     }
     fn end_failed_dispatch(self: &Rc<Self>, entry: &Delivery, used: &Dispatch, e: ToolError) {
         warn!(
@@ -831,6 +853,9 @@ impl Supervisor {
             None,
             None,
         );
+        if self.claim_run_end(&entry.worker, &run) {
+            self.report_trouble(&entry.worker, undelivered(&e));
+        }
         let reason = e.code.as_str().to_owned();
         let operation = entry.input.operation.clone();
         let fact = DispatchFact::Failed(e);
@@ -905,6 +930,13 @@ impl Supervisor {
             sup.send_worker(&caller, r).await
         });
     }
+}
+/// What a parent is told of a message its worker never got.
+fn undelivered(e: &ToolError) -> String {
+    format!(
+        "[A message to this worker could not be delivered: {}]",
+        e.message
+    )
 }
 /// A correlation tag no earlier attempt of `operation` used.
 fn fresh_tag(operation: &agent_core::delegation::OperationId) -> String {

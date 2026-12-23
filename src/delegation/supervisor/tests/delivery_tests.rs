@@ -797,7 +797,7 @@ fn an_answer_past_eight_parts_is_cut() {
         for part in &parts {
             assert!(part.len() <= cap, "{} bytes", part.len());
         }
-        assert!(parts[MAX_RESULT_PARTS - 1].contains("were cut"));
+        assert!(parts[0].contains("were cut"));
         stop(&sup).await;
     });
 }
@@ -1459,18 +1459,73 @@ fn items_released_at_the_turns_end_keep_their_order() {
 /// A run's result keeps each assistant item's text in order.
 #[test]
 fn a_snapshot_replaces_only_its_own_items_text() {
-    use crate::delegation::publish::{accumulate, take_result};
-    let mut items = Vec::new();
-    accumulate(&mut items, Some("a"), "first draft", true, 1024);
-    accumulate(&mut items, Some("b"), "second ", false, 1024);
-    accumulate(&mut items, Some("b"), "item", false, 1024);
-    accumulate(&mut items, Some("a"), "first, healed", true, 1024);
+    use crate::delegation::publish::RunResult;
+    let mut result = RunResult::default();
+    result.accumulate(Some("a"), "first draft", true, 1024);
+    result.accumulate(Some("b"), "second ", false, 1024);
+    result.accumulate(Some("b"), "item", false, 1024);
+    result.accumulate(Some("a"), "first, healed", true, 1024);
+    assert_eq!(result.take(), ("first, healed\n\nsecond item".into(), 0));
+    assert_eq!(result.take(), (String::new(), 0));
+}
+
+/// A run's result is what it said after its last tool call.
+#[test]
+fn a_result_is_the_text_after_the_last_tool_call() {
+    use crate::delegation::publish::RunResult;
+    use agent_core::event::ItemKind;
+    let mut result = RunResult::default();
+    result.accumulate(Some("a"), "Let me look.", true, 1024);
+    result.item_started(Some("t1"), ItemKind::Command, false);
+    result.accumulate(Some("b"), "Now the edit.", true, 1024);
+    result.item_started(Some("t2"), ItemKind::FileChange, false);
+    result.item_started(Some("think"), ItemKind::Reasoning, false);
+    result.accumulate(Some("c"), "Done: ", false, 1024);
+    result.accumulate(Some("d"), "two files changed.", true, 1024);
+    result.item_started(Some("t1"), ItemKind::Command, false);
+    result.item_started(Some("n1"), ItemKind::Command, true);
+    result.item_started(Some("n2"), ItemKind::AssistantMessage, true);
+    result.accumulate(Some("n2"), "a sub-agent's words", true, 1024);
     assert_eq!(
-        take_result(&mut items),
-        ("first, healed\n\nsecond item".into(), 0)
+        result.clone().take().0,
+        "Done: \n\ntwo files changed.",
+        "a call seen before, or a sub-agent's, moves nothing"
     );
-    accumulate(&mut items, None, &"x".repeat(30), false, 20);
-    assert_eq!(take_result(&mut items), ("x".repeat(20), 10));
+    result.item_started(None, ItemKind::Tool, false);
+    assert_eq!(
+        result.clone().take().0,
+        "two files changed.",
+        "nothing after the last call: the last words"
+    );
+    result.accumulate(None, "nameless", false, 1024);
+    result.item_started(None, ItemKind::Tool, false);
+    result.accumulate(None, "the end", false, 1024);
+    assert_eq!(result.take().0, "the end");
+}
+
+/// Long commentary never crowds out the end of a run.
+#[test]
+fn a_long_commentary_never_crowds_out_the_final_reply() {
+    use crate::delegation::publish::RunResult;
+    use agent_core::event::ItemKind;
+    let mut result = RunResult::default();
+    for i in 0..50 {
+        result.accumulate(Some(&format!("c{i}")), &"chatter ".repeat(10), true, 200);
+    }
+    result.item_started(Some("t"), ItemKind::Tool, false);
+    result.accumulate(Some("end"), "the final reply", true, 200);
+    assert_eq!(result.take(), ("the final reply".into(), 0));
+    for word in 0..500 {
+        result.accumulate(Some("long"), &format!("w{word} "), false, 200);
+    }
+    let (text, cut) = result.take();
+    assert!(text.ends_with("w498 w499 "), "{text}");
+    assert!(
+        text.len() <= 400 && cut > 0,
+        "{} kept, {cut} cut",
+        text.len()
+    );
+    assert!(text.starts_with(' '), "it starts at a word: {text:?}");
 }
 
 /// Each run's result starts at its turn.
@@ -1503,22 +1558,22 @@ fn a_runs_result_starts_with_its_turn() {
 /// A secret straddling the result's bound is redacted whole before the cut.
 #[test]
 fn a_secret_at_the_results_bound_is_redacted_before_it_is_cut() {
-    use crate::delegation::publish::{
-        accumulate, result_bound, result_messages, take_result, RESULT_LOOKAHEAD,
-    };
+    use crate::delegation::publish::{result_bound, result_messages, RunResult, RESULT_LOOKAHEAD};
     in_context(async {
         let (_dir, sup, _root) = harness();
         let bound = result_bound(&sup);
         let secret = format!("{}_{}", "ghp", "Ab3D".repeat(9));
-        let text = format!("{}{secret} trailing words", "x".repeat(bound - 8));
-        let mut items = Vec::new();
-        accumulate(&mut items, None, &text, false, bound + RESULT_LOOKAHEAD);
-        let (whole, cut) = take_result(&mut items);
-        let parts = result_messages(&sup, &whole, cut);
-        assert!(
-            parts.iter().all(|p| !p.contains("ghp_Ab3D")),
-            "a piece of the secret survived the cut"
-        );
+        for words in [1, 3] {
+            let text = format!("start {secret} {}", "x".repeat(bound * words - 8));
+            let mut result = RunResult::default();
+            result.accumulate(None, &text, false, bound + RESULT_LOOKAHEAD);
+            let (whole, cut) = result.take();
+            let parts = result_messages(&sup, &whole, cut);
+            assert!(
+                parts.iter().all(|p| !p.contains("Ab3D")),
+                "a piece of the secret survived the cut"
+            );
+        }
         stop(&sup).await;
     });
 }

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -77,6 +78,13 @@ for line in sys.stdin:
             if (root / "task-result").exists():
                 answer["uuid"] = f"u-{turn}"
             emit(answer)
+        failure = re.search(r"\[fail: (.*?)\]", text)
+        if failure and not bootstrap:
+            emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                  "session_id": "synthetic-session", "errors": [failure.group(1)]})
+            continue
+        if "[die]" in text and not bootstrap:
+            sys.exit(3)
         while bootstrap and (root / "hold-bootstrap").exists():
             time.sleep(0.01)
         if "hold" not in text or bootstrap:

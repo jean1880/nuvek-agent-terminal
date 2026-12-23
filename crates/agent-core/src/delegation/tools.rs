@@ -122,7 +122,7 @@ impl ToolName {
             ToolName::CrossAgentSend => {
                 "agent-terminal cross-agent delegation: send a message to a child worker or \
                  descendant (instruction or reply; root to any descendant), to your parent \
-                 (report, question or reply), or to another non-root worker in the same root's \
+                 (report, question, reply, or blocked when you cannot go on without it), or to another non-root worker in the same root's \
                  tree (instruction, report, question or reply; your mode is the ceiling, an \
                  instruction also requires your effective capabilities to cover the recipient's, \
                  and the recipient's parent sees it via cross_agent_read/wait on its child; \
@@ -281,6 +281,14 @@ fn task_mode() -> Value {
     enum_of(&TaskMode::ALL)
 }
 
+const SENDABLE_KINDS: [MessageKind; 5] = [
+    MessageKind::Instruction,
+    MessageKind::Report,
+    MessageKind::Question,
+    MessageKind::Reply,
+    MessageKind::Blocked,
+];
+
 fn message_kind() -> Value {
     enum_of(&MessageKind::ALL)
 }
@@ -358,7 +366,9 @@ fn input_schema_with(tool: ToolName, l: &Limits) -> Value {
                 "target": {"type": "string", "pattern": "^(parent|w_[A-Za-z0-9]{8,40})$"},
                 "text": {"type": "string", "minLength": 1,
                          "description": format!("At most {} bytes of UTF-8.", l.max_message_bytes)},
-                "kind": message_kind(),
+                "kind": {"type": "string", "enum": names(&SENDABLE_KINDS),
+                         "description": "blocked: you cannot go on without your parent; to your \
+                                         parent only."},
                 "reply_to": handle("m_"),
                 "delivery": {"type": "string", "enum": ["auto", "this_run", "next_turn"]},
                 "expected_run_id": handle("r_"),

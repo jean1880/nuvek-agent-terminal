@@ -29,6 +29,7 @@ mod schedules;
 mod schema_v11;
 mod schema_v12;
 mod schema_v13;
+mod schema_v14;
 mod schema_v8;
 mod search;
 mod spend;
@@ -55,7 +56,7 @@ pub type ProviderThreadId = String;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const SYNC_FULL: i64 = 2;
 const DISMISSED_KEY: &str = "dismissed_natives";
 const FORGOTTEN_FOLDERS_KEY: &str = "thread_folders_forgotten";
@@ -4478,6 +4479,9 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
     }
     if current < 13 && target >= 13 {
         schema_v13::migrate(conn)?;
+    }
+    if current < 14 && target >= 14 {
+        schema_v14::migrate(conn)?;
     }
     let broken: Option<String> = conn
         .query_row(

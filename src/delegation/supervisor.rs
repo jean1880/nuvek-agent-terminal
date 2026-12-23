@@ -2822,6 +2822,7 @@ mod tests {
     mod delivery_tests;
     mod local_tests;
     mod peer_tests;
+    mod report_tests;
     mod root_tests;
     mod stall_tests;
     mod status_tests;
@@ -2965,6 +2966,8 @@ pub(super) struct WorkerRt {
     pub dispatching: bool,
     pub readback: super::readback::Readback,
     pub opened_run: Option<RunId>,
+    pub told_run: Option<RunId>,
+    pub told_generation: Option<ProcessGeneration>,
     pub cwd: PathBuf,
     pub open_requests: OpenRequests,
     pub child_mcp: Rc<RefCell<agent_core::delegation::launch::ChildMcpGrants>>,
@@ -3661,6 +3664,8 @@ impl Supervisor {
             dispatching: false,
             readback: super::readback::Readback::default(),
             opened_run: None,
+            told_run: None,
+            told_generation: None,
             cwd,
             open_requests: OpenRequests::default(),
             child_mcp: Rc::new(RefCell::new(

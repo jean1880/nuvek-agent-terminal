@@ -8,7 +8,7 @@ use super::lifecycle::LifecycleError;
 use super::route::DelegationCaps;
 use super::wire::{Delivery, ThisRunSupport};
 use crate::adapter::Driver;
-use crate::event::WorkerState;
+use crate::event::{TurnState, WorkerState};
 
 /// A message's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -18,14 +18,18 @@ pub enum MessageKind {
     Report,
     Question,
     Reply,
+    Blocked,
+    Failure,
 }
 
 impl MessageKind {
-    pub const ALL: [MessageKind; 4] = [
+    pub const ALL: [MessageKind; 6] = [
         MessageKind::Instruction,
         MessageKind::Report,
         MessageKind::Question,
         MessageKind::Reply,
+        MessageKind::Blocked,
+        MessageKind::Failure,
     ];
 }
 
@@ -62,11 +66,15 @@ pub fn resolve_direction(
 /// Returns whether a message kind is allowed in a direction.
 pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
     match (dir, kind) {
+        (_, MessageKind::Failure) => false,
         (Direction::ParentToChild, MessageKind::Instruction | MessageKind::Reply) => true,
-        (Direction::ParentToChild, MessageKind::Report | MessageKind::Question) => false,
+        (
+            Direction::ParentToChild,
+            MessageKind::Report | MessageKind::Question | MessageKind::Blocked,
+        ) => false,
         (
             Direction::ChildToParent,
-            MessageKind::Report | MessageKind::Question | MessageKind::Reply,
+            MessageKind::Report | MessageKind::Question | MessageKind::Reply | MessageKind::Blocked,
         ) => true,
         (Direction::ChildToParent, MessageKind::Instruction) => false,
         (
@@ -76,6 +84,7 @@ pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
             | MessageKind::Question
             | MessageKind::Reply,
         ) => true,
+        (Direction::Peer, MessageKind::Blocked) => false,
     }
 }
 
@@ -277,12 +286,12 @@ fn part_header(i: usize, n: usize) -> String {
     format!("[part {i}/{n}]\n")
 }
 
-/// Builds the note the last part ends with.
+/// Builds the note the first part begins with.
 fn omission_note(bytes: usize) -> String {
-    format!("\n[… {bytes} more bytes of the result were cut; read the worker's transcript]")
+    format!("[… {bytes} earlier bytes of the result were cut; read the worker's transcript]\n")
 }
 
-/// Splits a run's result into mailbox messages.
+/// Splits a run's result into mailbox messages, keeping its end.
 pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
     if text.len() <= cap && already_cut == 0 {
         return ResultParts {
@@ -290,48 +299,92 @@ pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
             omitted: 0,
         };
     }
-    let header = part_header(MAX_RESULT_PARTS, MAX_RESULT_PARTS).len();
+    let room = cap.saturating_sub(part_header(MAX_RESULT_PARTS, MAX_RESULT_PARTS).len());
     let note = omission_note(text.len().saturating_add(already_cut)).len();
-    let mut chunks: Vec<&str> = Vec::new();
+    let mut chunks: VecDeque<&str> = VecDeque::new();
     let mut rest = text;
     while !rest.is_empty() && chunks.len() < MAX_RESULT_PARTS {
-        let take = crate::text::truncate_bytes(rest, cap.saturating_sub(header));
+        let take = crate::text::truncate_bytes(rest, room);
         if take.is_empty() {
             break;
         }
-        chunks.push(take);
+        chunks.push_back(take);
         rest = &rest[take.len()..];
     }
-    let mut omitted = rest.len().saturating_add(already_cut);
-    if omitted > 0 {
-        while let Some(last) = chunks.pop() {
-            let keep = crate::text::truncate_bytes(last, cap.saturating_sub(header + note));
-            omitted += last.len() - keep.len();
+    let mut omitted = already_cut;
+    if omitted > 0 || !rest.is_empty() {
+        chunks.clear();
+        rest = text;
+        while !rest.is_empty() && chunks.len() < MAX_RESULT_PARTS {
+            let take = crate::text::truncate_start_bytes(rest, room);
+            if take.is_empty() {
+                break;
+            }
+            chunks.push_front(take);
+            rest = &rest[..rest.len() - take.len()];
+        }
+        omitted = omitted.saturating_add(rest.len());
+        while let Some(first) = chunks.pop_front() {
+            let keep = crate::text::truncate_start_bytes(first, room.saturating_sub(note));
+            omitted += first.len() - keep.len();
             if !keep.is_empty() {
-                chunks.push(keep);
+                chunks.push_front(keep);
                 break;
             }
         }
     }
     let n = chunks.len().max(1);
+    let note = if omitted > 0 {
+        omission_note(omitted)
+    } else {
+        String::new()
+    };
     let mut parts: Vec<String> = chunks
         .iter()
         .enumerate()
-        .map(|(i, c)| format!("{}{c}", part_header(i + 1, n)))
+        .map(|(i, c)| {
+            let note = if i == 0 { note.as_str() } else { "" };
+            format!("{}{note}{c}", part_header(i + 1, n))
+        })
         .collect();
     if parts.is_empty() {
-        parts.push(part_header(1, 1));
-    }
-    if omitted > 0 {
-        if let Some(last) = parts.last_mut() {
-            last.push_str(&omission_note(omitted));
-        }
+        parts.push(format!("{}{note}", part_header(1, 1)));
     }
     for part in &mut parts {
         let end = crate::text::truncate_bytes(part, cap).len();
         part.truncate(end);
     }
     ResultParts { parts, omitted }
+}
+
+const MAX_REPORT_REASON: usize = 1024;
+
+/// Writes the report of a run's end: what it said last, and how it ended unless it completed.
+pub fn run_report(state: TurnState, text: &str, reason: Option<&str>) -> String {
+    let reason = reason.map(crate::redact::redact);
+    let reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| crate::text::truncate_bytes(r, MAX_REPORT_REASON));
+    let ended = match state {
+        TurnState::Completed if !text.trim().is_empty() => return text.to_owned(),
+        TurnState::Completed => "The run completed without a closing message",
+        TurnState::Interrupted => "The run was interrupted before it finished",
+        TurnState::Failed if reason.is_some_and(crate::quota::is_quota_exhausted) => {
+            "The run stopped because its agent reached its usage limit"
+        }
+        TurnState::Failed => "The run failed",
+    };
+    let ended = match reason {
+        Some(reason) => format!("[{ended}: {reason}]"),
+        None => format!("[{ended}.]"),
+    };
+    if text.trim().is_empty() {
+        ended
+    } else {
+        format!("{text}\n\n{ended}")
+    }
 }
 
 pub const ECHO_QUEUE_CAP: usize = 256;
@@ -715,7 +768,9 @@ mod tests {
                 Instruction => Some(Report),
                 Report => Some(Question),
                 Question => Some(Reply),
-                Reply => None,
+                Reply => Some(Blocked),
+                Blocked => Some(Failure),
+                Failure => None,
             }
         }
         let mut walked = vec![Instruction];
@@ -744,6 +799,7 @@ mod tests {
                 (Direction::ChildToParent, MessageKind::Report),
                 (Direction::ChildToParent, MessageKind::Question),
                 (Direction::ChildToParent, MessageKind::Reply),
+                (Direction::ChildToParent, MessageKind::Blocked),
                 (Direction::Peer, MessageKind::Instruction),
                 (Direction::Peer, MessageKind::Report),
                 (Direction::Peer, MessageKind::Question),

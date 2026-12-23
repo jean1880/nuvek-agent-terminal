@@ -1054,6 +1054,18 @@ mod tests {
                 assert_eq!(sql, loosened);
                 continue;
             }
+            if object.1 == "delegation_messages" {
+                let widened = object
+                    .2
+                    .as_deref()
+                    .map(|sql| sql.replace("'reply'))", "'reply', 'blocked', 'failure'))"));
+                let sql = after
+                    .iter()
+                    .find(|o| o.1 == "delegation_messages")
+                    .and_then(|o| o.2.clone());
+                assert_eq!(sql, widened);
+                continue;
+            }
             assert!(after.contains(object), "{object:?} is kept as it was");
         }
         let s = Store::open(&db).expect("open");

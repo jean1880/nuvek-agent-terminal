@@ -1594,35 +1594,12 @@ impl Store {
             }
             let mut parts = Vec::new();
             if let Some(parent) = &worker.parent_id {
+                let kind = match c.state {
+                    RunState::Completed | RunState::Interrupted => MessageKind::Report,
+                    _ => MessageKind::Failure,
+                };
                 for part in c.result.iter().take(MAX_RESULT_PARTS) {
-                    let message = s.new_message_id()?;
-                    let row = MessageRow {
-                        id: message.to_string(),
-                        root_id: worker.root_id.clone(),
-                        operation_id: None,
-                        sender_worker_id: worker.id.clone(),
-                        recipient_worker_id: parent.clone(),
-                        kind: name_of(&MessageKind::Report),
-                        reply_to: None,
-                        body: truncate_bytes(&redact(part), MAX_RESULT_BYTES).to_owned(),
-                        delivery_policy: name_of(&Delivery::Auto),
-                        target_run_id: None,
-                        delivery_state: name_of(&DeliveryState::Queued),
-                        recipient_run_id: None,
-                        queued_at: now,
-                        submitted_at: None,
-                        confirmed_at: None,
-                        presented_at: None,
-                        acknowledged_at: None,
-                        updated_at: now,
-                        event_seq: None,
-                    };
-                    let seq = s.insert_message_and_event(
-                        &row,
-                        Direction::ChildToParent,
-                        MessageKind::Report,
-                    )?;
-                    parts.push((message, seq));
+                    parts.push(s.insert_worker_report(&worker, parent, kind, part, now)?);
                 }
             }
             Ok(Completed {
@@ -1630,6 +1607,53 @@ impl Store {
                 notification: parts.first().cloned(),
                 parts,
             })
+        })
+    }
+
+    /// Puts one app-written report from `worker` in its parent's mailbox.
+    fn insert_worker_report(
+        &self,
+        worker: &WorkerRow,
+        parent: &str,
+        kind: MessageKind,
+        text: &str,
+        now: i64,
+    ) -> Result<(MessageId, i64)> {
+        let message = self.new_message_id()?;
+        let row = MessageRow {
+            id: message.to_string(),
+            root_id: worker.root_id.clone(),
+            operation_id: None,
+            sender_worker_id: worker.id.clone(),
+            recipient_worker_id: parent.to_owned(),
+            kind: name_of(&kind),
+            reply_to: None,
+            body: truncate_bytes(&redact(text), MAX_RESULT_BYTES).to_owned(),
+            delivery_policy: name_of(&Delivery::Auto),
+            target_run_id: None,
+            delivery_state: name_of(&DeliveryState::Queued),
+            recipient_run_id: None,
+            queued_at: now,
+            submitted_at: None,
+            confirmed_at: None,
+            presented_at: None,
+            acknowledged_at: None,
+            updated_at: now,
+            event_seq: None,
+        };
+        let seq = self.insert_message_and_event(&row, Direction::ChildToParent, kind)?;
+        Ok((message, seq))
+    }
+
+    /// Tells an open worker's parent `text` about it, and returns that parent.
+    pub fn report_worker_trouble(&self, worker: &WorkerId, text: &str) -> Result<Option<WorkerId>> {
+        self.atomically(|s| {
+            let row = s.worker_row(worker)?;
+            let Some(parent) = row.parent_id.clone().filter(|_| row.state != "closed") else {
+                return Ok(None);
+            };
+            s.insert_worker_report(&row, &parent, MessageKind::Failure, text, s.now())?;
+            worker_id(&parent).map(Some)
         })
     }
 

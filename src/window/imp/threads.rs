@@ -11037,6 +11037,98 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn two_threads_in_one_folder_each_count_show_and_undo_only_their_own_files() {
+        use super::super::ownership::{live_since, Attribution, UndoScope};
+        use crate::diff::{DiffBase, SessionStart};
+        use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, TurnState};
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+
+        if !git_or_skip() {
+            return;
+        }
+        live_since();
+        let state = tempfile::tempdir().unwrap();
+        let installed = InstalledStore::at(state.path().join("threads.db"));
+        let tree = tempfile::tempdir().unwrap();
+        init_repo_at(tree.path(), &[("a.txt", b"a\n")]);
+        let head = git(tree.path(), &["rev-parse", "HEAD"]);
+        let folder = tree.path().to_string_lossy().into_owned();
+        let store = &installed.reader;
+        let mine = store.create_thread(&folder, None).unwrap();
+        let theirs = store.create_thread(&folder, None).unwrap();
+        let since = super::super::diffs::now_ms();
+        let put = |thread: &str, row: Envelope| {
+            store.append_event(thread, None, &row).unwrap();
+        };
+        let edit = |thread: &str, file: &str| {
+            let input = serde_json::json!({ "file_path": tree.path().join(file) });
+            put(
+                thread,
+                Envelope::item_started(file, ItemKind::FileChange, "Edit", Some(input), None),
+            );
+            std::fs::write(tree.path().join(file), "new\n").unwrap();
+            put(
+                thread,
+                Envelope::item_completed(file, ItemStatus::Completed, None, None),
+            );
+        };
+        for thread in [&mine, &theirs] {
+            put(thread, Envelope::new(Event::TurnStarted { model: None }));
+        }
+        edit(&mine, "mine.rs");
+        edit(&theirs, "theirs.rs");
+        edit(&mine, "both.rs");
+        edit(&theirs, "both.rs");
+        std::fs::write(tree.path().join("odd.rs"), "new\n").unwrap();
+        for thread in [&mine, &theirs] {
+            put(thread, Envelope::turn_completed(TurnState::Completed, None));
+        }
+
+        let asked = |thread: &str| Attribution {
+            thread: Some(thread.to_owned()),
+            session_since: Some(since),
+            visits: Vec::new(),
+        };
+        let context = glib::MainContext::new();
+        for (key, thread, own, other) in [
+            (1, &mine, "mine.rs", "theirs.rs"),
+            (2, &theirs, "theirs.rs", "mine.rs"),
+        ] {
+            let start = SessionStart::At(head.clone());
+            let counted = context
+                .block_on(asked(thread).count(folder.clone(), key, start.clone(), Vec::new()))
+                .unwrap()
+                .expect("a count");
+            assert_eq!(counted.files, 2, "{own} and both.rs");
+
+            let whole = crate::git::tab_diff(tree.path(), key, DiffBase::Uncommitted, &start);
+            let (divided, shares) = context.block_on(asked(thread).divided(
+                tree.path().to_path_buf(),
+                DiffBase::Uncommitted,
+                whole,
+            ));
+            let Ok(crate::git::DiffOutcome::Ready(diff)) = divided else {
+                panic!("a diff");
+            };
+            let paths: Vec<&str> = diff.stats.iter().map(|s| s.path.as_str()).collect();
+            assert!(paths.contains(&own) && paths.contains(&"both.rs"));
+            assert!(!paths.contains(&other), "{paths:?}");
+            assert!(!diff.text.contains(other));
+            assert!(shares.maybe.iter().eq(["odd.rs"]));
+            assert!(shares.shared.iter().eq(["both.rs"]));
+            assert_eq!(shares.hidden, 1);
+        }
+
+        let repo = crate::git::discover(tree.path()).unwrap().unwrap();
+        let plan = agent_kit::restore::prepare(&repo, 1, &head).unwrap();
+        let (_, plan) = context
+            .block_on(asked(&mine).leave_others(repo, plan, UndoScope::Own(DiffBase::Uncommitted)))
+            .unwrap();
+        assert_eq!(plan.changed, ["mine.rs"]);
+        assert_eq!(plan.left.len(), 3);
+    }
+
+    #[test]
     fn a_search_made_before_the_writer_built_its_index_still_searches() {
         let dir = tempfile::tempdir().expect("tempdir");
         let _installed = InstalledStore::at(dir.path().join("threads.db"));

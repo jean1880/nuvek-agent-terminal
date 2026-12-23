@@ -144,7 +144,11 @@ fn followed(path: &Path) -> Option<PathBuf> {
 
 /// Where the file at `path` really is, every link followed; `None` when it cannot be followed.
 fn real_file(path: &Path) -> Option<PathBuf> {
-    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    let link = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_symlink(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return None,
+    };
     match path.file_name() {
         Some(name) if !link => Some(followed(path.parent()?)?.join(name)),
         _ => path.canonicalize().ok(),
@@ -848,6 +852,35 @@ mod tests {
         for unknown in ["gone/../x", "x/../x", "dangling", "dangling/x"] {
             assert!(edited(unknown).is_empty(), "{unknown}");
         }
+    }
+
+    #[test]
+    fn a_link_in_a_folder_that_cannot_be_searched_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::fsutil::effective_uid() == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let closed = top.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(top.join("x.rs"), "x").unwrap();
+        let link = closed.join("link.rs");
+        std::os::unix::fs::symlink(top.join("x.rs"), &link).unwrap();
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&closed, mode).unwrap();
+        };
+        let mut found = Vec::new();
+        for closed in [0o600, 0o000] {
+            mode(closed);
+            found.push(real_file(&link));
+        }
+        mode(0o700);
+        assert_eq!(found, [None, None]);
+        assert_eq!(real_file(&link), Some(top.join("x.rs")));
+        let removed = closed.join("removed.rs");
+        assert_eq!(real_file(&removed), Some(removed.clone()));
     }
 
     #[test]

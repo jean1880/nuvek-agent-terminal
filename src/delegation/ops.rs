@@ -25,7 +25,7 @@ use tracing::{info, warn};
 pub(super) struct PageMarks {
     caller: WorkerId,
     presented: Vec<agent_core::delegation::MessageId>,
-    read: Option<(AckRequest, Vec<agent_core::delegation::MessageId>)>,
+    read: Vec<agent_core::delegation::MessageId>,
 }
 
 /// What one page read is held to.
@@ -34,8 +34,7 @@ struct PageBounds {
     max_bytes: Option<u32>,
     within: Duration,
     order: Option<InboxOrder>,
-    only: Option<Vec<agent_core::delegation::MessageId>>,
-    mark_read: bool,
+    marking: Option<AckRequest>,
 }
 
 /// Returns the messages a reply carries.
@@ -1595,7 +1594,7 @@ impl Supervisor {
                 .filter_map(|s| serde_json::to_value(s).ok())
                 .collect::<Vec<_>>()
         };
-        let render = |workers: &[&Value], truncated: bool| json!({"api_version":1,"workers":workers,"next_cursor":if truncated{Some(encode_cursor(&CursorPayload{root:root_id.clone(),stream_epoch,last_seq:(offset+workers.len())as u64,filter_digest:filter_digest(&filter)}))}else{None},"truncated":truncated});
+        let render = |workers: &[&Value], truncated: bool| json!({"api_version":1,"workers":workers,"next_cursor":if truncated{Some(encode_cursor(&CursorPayload{root:root_id.clone(),stream_epoch,last_seq:(offset+workers.len())as u64,filter_digest:filter_digest(&filter),walk:None}))}else{None},"truncated":truncated});
         let envelope = agent_core::delegation::page::Reservation::max_envelope(&render(&[], true));
         let (page, _) = agent_core::delegation::page::assemble_list(
             envelope,
@@ -1648,24 +1647,34 @@ impl Supervisor {
             scope,
             after,
             order: bounds.order,
-            only: bounds.only,
-            mark_read: bounds.mark_read,
+            mark_read: bounds.marking.is_some(),
             max_events: bounds.max_events.unwrap_or(100),
             max_bytes: bounds.max_bytes.unwrap_or(65536),
             snapshot,
             ack,
             budget: self.page_budget(),
         };
-        let out = self
-            .services
-            .read_within(bounds.within, move |s| s.read_delegation_page(&query))
-            .await
-            .ok_or_else(|| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))?
-            .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??;
+        let mut read = Vec::new();
+        let out = if let Some(marking) = bounds.marking {
+            let out = self
+                .services
+                .durable("reserve an inbox read", move |s| {
+                    s.reserve_delegation_read(&marking, &query)
+                })
+                .await??;
+            read = out.messages();
+            out
+        } else {
+            self.services
+                .read_within(bounds.within, move |s| s.read_delegation_page(&query))
+                .await
+                .ok_or_else(|| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))?
+                .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??
+        };
         let marks = PageMarks {
             caller: caller.clone(),
             presented: out.presented,
-            read: None,
+            read,
         };
         Ok((out.page, marks))
     }
@@ -1682,15 +1691,14 @@ impl Supervisor {
             presented,
             read,
         } = marks;
-        if presented.is_empty() && read.is_none() {
+        if presented.is_empty() && read.is_empty() {
             return;
         }
         let worker = caller.clone();
+        self.inbox_moved(&worker);
         let job = move |s: &agent_kit::store::Store| {
             let newly = s.mark_delegation_presented(&caller, &presented)?;
-            if let Some((request, shown)) = &read {
-                s.mark_delegation_read(request, shown)?;
-            }
+            s.mark_delegation_read(&caller, &read)?;
             Ok(newly)
         };
         let report = self.services.report.clone();
@@ -1875,20 +1883,6 @@ impl Supervisor {
             principal: caller.clone(),
             request: ToolRequest::Read(r.clone()),
         });
-        let only = match marking.clone() {
-            None => None,
-            Some(a) => self
-                .services
-                .read(move |s| s.delegation_read_marks(&a))
-                .await
-                .and_then(Result::ok)
-                .ok_or_else(|| {
-                    error(
-                        ErrorCode::PersistenceFailed,
-                        "cannot read operation idempotency",
-                    )
-                })??,
-        };
         let ack = if r.acknowledge.is_some() {
             let a = AckRequest {
                 principal: caller.clone(),
@@ -1914,13 +1908,9 @@ impl Supervisor {
             max_bytes: r.max_bytes,
             within: agent_kit::store_writer::READ_FLUSH_WAIT,
             order: r.order,
-            mark_read: r.marks_all(),
-            only: only.clone(),
+            marking,
         };
-        let (page, mut marks) = self.page(caller, filter, r.after, bounds, ack).await?;
-        marks.read = marking
-            .filter(|_| only.is_none())
-            .map(|a| (a, carried(&page)));
+        let (page, marks) = self.page(caller, filter, r.after, bounds, ack).await?;
         self.hold_marks(conn, id, marks);
         Ok(page)
     }
@@ -1973,8 +1963,7 @@ impl Supervisor {
                 max_bytes: r.max_bytes,
                 within,
                 order: None,
-                only: None,
-                mark_read: false,
+                marking: None,
             };
             let result = self
                 .page(caller, filter, r.after.clone(), bounds, None)

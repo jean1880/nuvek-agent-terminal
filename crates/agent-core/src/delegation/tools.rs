@@ -148,8 +148,9 @@ impl ToolName {
                  cross_agent_wait). To read just your inbox pass messages_only: true, alone or \
                  with order (unread_first or newest_first); mark_all_read: true, with an \
                  idempotency_key, marks exactly the messages this reply returns as read, and \
-                 unread says what is left. A messages_only read takes no cursor to begin: \
-                 without one it starts at the messages you have not acknowledged. Its \
+                 unread says what is left. While truncated is true, pass next_cursor as after to go on \
+                 in the same order, with a new idempotency_key if you mark. A messages_only read \
+                 takes no cursor to begin: without one it starts at the messages you have not acknowledged. Its \
                  next_cursor covers messages only: pass it to later messages_only calls with the \
                  same target, never to a call without messages_only, and start again without a \
                  cursor when you change filters. The snapshot's usage sums the worker's finished \
@@ -460,9 +461,10 @@ fn input_schema_with(tool: ToolName, l: &Limits) -> Value {
                                   "description": "Only messages from your workers to you, no \
                                                   events; target then names one sender."},
                 "order": {"type": "string", "enum": names(&InboxOrder::ALL),
-                          "description": "With messages_only and without after: unread_first \
-                                          (unread oldest first, then read newest first) or \
-                                          newest_first, over the whole inbox."},
+                          "description": "With messages_only: unread_first (unread oldest first, \
+                                          then read newest first) or newest_first, over the \
+                                          whole inbox. A truncated page's next_cursor keeps \
+                                          its order."},
                 "mark_all_read": {"type": "boolean", "default": false,
                                   "description": "With messages_only: mark every message this \
                                                   reply returns as read and acknowledged."},

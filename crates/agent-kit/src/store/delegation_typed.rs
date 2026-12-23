@@ -36,13 +36,12 @@ use agent_core::redact::redact;
 use agent_core::text::json_len;
 use rusqlite::{params, OptionalExtension};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::delegation::{
     EventLinkRow, MessageRow, NativeAliasRow, OperationRow, RootRow, RunRow, WorkerRow,
 };
-use super::delegation_inbox::inbox_cursor;
 use super::spend::turn_usage;
 use super::{Result, Store, StoreError};
 
@@ -337,7 +336,6 @@ pub struct PageQuery {
     pub scope: Vec<WorkerId>,
     pub after: Option<Cursor>,
     pub order: Option<InboxOrder>,
-    pub only: Option<Vec<MessageId>>,
     pub mark_read: bool,
     pub max_events: u32,
     pub max_bytes: u32,
@@ -353,6 +351,25 @@ pub struct PageOut {
     pub last_seq: Option<u64>,
     pub truncated: bool,
     pub presented: Vec<MessageId>,
+}
+
+impl PageOut {
+    /// Returns the messages the page carries.
+    pub fn messages(&self) -> Vec<MessageId> {
+        let messages = self.page["messages"].as_array().into_iter().flatten();
+        messages
+            .filter_map(|m| m["message_id"].as_str())
+            .filter_map(|id| MessageId::parse(id).ok())
+            .collect()
+    }
+}
+
+/// The messages a `mark_all_read` key stands for, and where its page ended.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct ReadReservation {
+    acknowledged: Vec<MessageId>,
+    next_cursor: Cursor,
+    truncated: bool,
 }
 
 /// A mailbox ACK .
@@ -2092,7 +2109,7 @@ impl Store {
     /// One read or wait page.
     pub fn read_delegation_page(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
         let tx = self.scope(rusqlite::TransactionBehavior::Deferred)?;
-        let out = self.page_in_txn(q)?;
+        let out = self.page_in_txn(q, None)?;
         tx.commit()?;
         Ok(out)
     }
@@ -2100,7 +2117,7 @@ impl Store {
     /// Reads a delegation page and the presentation marks of its messages in one transaction.
     pub fn read_and_present_delegation_page(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
         self.atomically(|s| {
-            let mut out = match s.page_in_txn(q)? {
+            let mut out = match s.page_in_txn(q, None)? {
                 Ok(out) => out,
                 Err(e) => return Ok(Err(e)),
             };
@@ -2119,7 +2136,7 @@ impl Store {
     }
 
     fn present_in_txn(&self, caller: &WorkerId, ids: &[MessageId]) -> Result<Vec<MessageId>> {
-        let now = self.now();
+        let now = self.now().max(self.last_presented(caller)? + 1);
         let mut out = Vec::new();
         for id in ids {
             let mine = self
@@ -2132,7 +2149,12 @@ impl Store {
         Ok(out)
     }
 
-    fn page_in_txn(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
+    /// Reads a page, or the one `replay` was reserved for.
+    fn page_in_txn(
+        &self,
+        q: &PageQuery,
+        replay: Option<&ReadReservation>,
+    ) -> Result<Verdict<PageOut>> {
         let Some(root) = self
             .delegation_root_of_worker(&q.root_worker)?
             .filter(|r| r.root_worker_id == q.root_worker.as_str())
@@ -2140,10 +2162,10 @@ impl Store {
             return Ok(Err(ToolError::new(ErrorCode::NotFound, "unknown root")));
         };
         let stream_epoch = u64_of(root.stream_epoch);
-        let last = match &q.after {
-            None => 0,
+        let (last, walk) = match &q.after {
+            None => (0, None),
             Some(c) => match decode_cursor(c, &q.filter, stream_epoch) {
-                Ok(p) if p.root == q.root_worker => p.last_seq,
+                Ok(p) if p.root == q.root_worker => (p.last_seq, p.walk),
                 Ok(_) => return Ok(Err(ToolError::invalid("after", "root"))),
                 Err(ErrorCode::CursorExpired) => {
                     return Ok(Err(ToolError::new(
@@ -2154,6 +2176,11 @@ impl Store {
                 Err(_) => return Ok(Err(ToolError::invalid("after", "filter"))),
             },
         };
+        if let (Some(walk), Some(order)) = (&walk, q.order) {
+            if walk.part.order() != order {
+                return Ok(Err(ToolError::invalid("order", "not_the_cursors")));
+            }
+        }
         let scope: Vec<&str> = q.scope.iter().map(WorkerId::as_str).collect();
         let scope_set: HashSet<&str> = scope.iter().copied().collect();
         let caller = q.filter.caller.as_str();
@@ -2167,7 +2194,10 @@ impl Store {
         let mut json_sum = snapshot.as_ref().map_or(0, json_len);
         let mut transport_sum = 0usize;
         let inbox = if q.filter.messages_only {
-            let mut inbox = self.inbox_units(q, &root.id, last)?;
+            let mut inbox = match replay {
+                Some(r) => self.named_units(q, &r.acknowledged)?,
+                None => self.inbox_units(q, &root.id, last, walk)?,
+            };
             units = std::mem::take(&mut inbox.units);
             Some(inbox)
         } else {
@@ -2209,23 +2239,32 @@ impl Store {
                 stream_epoch,
                 last_seq: seq,
                 filter_digest: digest,
+                walk: None,
             })
         };
         let render = |parts: &PageParts<'_>| {
-            let at = match &inbox {
-                None => parts.last_seq.unwrap_or(last),
-                Some(inbox) => {
-                    let shown = parts.messages.iter().filter_map(|m| m["seq"].as_u64());
-                    inbox_cursor(q, last, inbox, shown.max(), parts.truncated)
-                }
+            let next_cursor = match (&inbox, replay) {
+                (_, Some(r)) => r.next_cursor.clone(),
+                (None, None) => cursor_at(parts.last_seq.unwrap_or(last)),
+                (Some(inbox), None) => match parts.last_seq.filter(|_| parts.truncated) {
+                    None => cursor_at(inbox.high_water),
+                    Some(seq) => encode_cursor(&CursorPayload {
+                        root: q.root_worker.clone(),
+                        stream_epoch,
+                        last_seq: seq,
+                        filter_digest: digest,
+                        walk: inbox.walk_after(parts.messages.len()),
+                    }),
+                },
             };
+            let truncated = parts.truncated || replay.is_some_and(|r| r.truncated);
             let mut page = json!({
                 "api_version": API_VERSION,
                 "snapshot": parts.snapshot,
                 "events": parts.events,
                 "messages": parts.messages,
-                "next_cursor": cursor_at(at),
-                "truncated": parts.truncated,
+                "next_cursor": next_cursor,
+                "truncated": truncated,
                 "epoch_changed": false,
                 "ack": q.ack,
             });
@@ -2245,12 +2284,16 @@ impl Store {
             "ack": q.ack,
             "marked_read": u64::MAX,
         }));
+        let (max_events, max_bytes) = match replay {
+            None => (q.max_events, q.max_bytes),
+            Some(_) => (u32::MAX, u32::MAX),
+        };
         let assembled = match assemble(
             envelope,
             snapshot.as_ref(),
             &units,
-            q.max_events,
-            q.max_bytes,
+            max_events,
+            max_bytes,
             q.budget,
             render,
         ) {
@@ -2464,74 +2507,85 @@ impl Store {
                 }),
             }
         }
-        let receipt =
-            self.record_ack(&principal, &root, read, &canonical, acknowledged, rejected)?;
+        let receipt = self.record_ack(
+            &principal,
+            &root,
+            read,
+            &canonical,
+            acknowledged,
+            rejected,
+            None,
+        )?;
         Ok(Ok(AckResult::New(receipt)))
     }
 
-    /// Returns what an earlier `mark_all_read` with this key marked, if it was used before.
-    pub fn delegation_read_marks(&self, a: &AckRequest) -> Result<Verdict<Option<Vec<MessageId>>>> {
-        let principal = self.worker_row(&a.principal)?;
-        let root = self.root_row(&principal.root_id)?;
-        let outcome =
-            match self.idempotency_front(&principal, &root, &a.request, &HashSet::new())? {
-                Front::New { .. } => return Ok(Ok(None)),
-                Front::Done(Err(e)) => return Ok(Err(e)),
-                Front::Done(Ok(outcome)) => outcome,
-            };
-        match outcome {
-            ReplayOutcome::Receipt(receipt) => {
-                let outcome: AckOutcome = serde_json::from_value(receipt)?;
-                Ok(Ok(Some(outcome.acknowledged)))
-            }
-            ReplayOutcome::Error(e) | ReplayOutcome::DeliveryUnknown(e) => Ok(Err(e)),
-            ReplayOutcome::WaitForDispatch => Ok(Err(ToolError::new(
-                ErrorCode::InternalError,
-                "an acknowledgement is never dispatched",
-            ))),
-        }
-    }
-
-    /// Marks messages a delivered page showed its caller as presented and acknowledged, once a key.
-    pub fn mark_delegation_read(&self, a: &AckRequest, ids: &[MessageId]) -> Result<()> {
+    /// Reads the page a `mark_all_read` key stands for, choosing its messages on the key's first use.
+    pub fn reserve_delegation_read(
+        &self,
+        a: &AckRequest,
+        q: &PageQuery,
+    ) -> Result<Verdict<PageOut>> {
         self.atomically(|s| {
             let ToolRequest::Read(read) = &a.request else {
                 return Err(StoreError::Failed("not a read".into()));
             };
-            let request = ToolRequest::Read(agent_core::delegation::wire::ReadRequest {
-                expected_authority_epoch: None,
-                ..read.clone()
-            });
             let principal = s.worker_row(&a.principal)?;
             let root = s.root_row(&principal.root_id)?;
-            let Front::New { canonical, .. } =
-                s.idempotency_front(&principal, &root, &request, &HashSet::new())?
-            else {
-                return Ok(());
-            };
-            s.present_in_txn(&a.principal, ids)?;
-            let now = s.now();
-            let mut marked = Vec::new();
-            for id in ids {
-                let mine = s
-                    .delegation_message(id.as_str())?
-                    .is_some_and(|m| m.recipient_worker_id == principal.id);
-                if !mine {
-                    continue;
+            let front = s.idempotency_front(&principal, &root, &a.request, &HashSet::new())?;
+            let canonical = match front {
+                Front::New { canonical, .. } => canonical,
+                Front::Done(Err(e)) => return Ok(Err(e)),
+                Front::Done(Ok(ReplayOutcome::Receipt(receipt))) => {
+                    let reserved: ReadReservation = serde_json::from_value(receipt)?;
+                    return s.page_in_txn(q, Some(&reserved));
                 }
+                Front::Done(Ok(ReplayOutcome::Error(e) | ReplayOutcome::DeliveryUnknown(e))) => {
+                    return Ok(Err(e))
+                }
+                Front::Done(Ok(ReplayOutcome::WaitForDispatch)) => {
+                    return Ok(Err(ToolError::new(
+                        ErrorCode::InternalError,
+                        "an acknowledgement is never dispatched",
+                    )))
+                }
+            };
+            let out = match s.page_in_txn(q, None)? {
+                Ok(out) => out,
+                Err(e) => return Ok(Err(e)),
+            };
+            let chosen = out.messages();
+            let page = Some(&out.page);
+            s.record_ack(
+                &principal,
+                &root,
+                read,
+                &canonical,
+                chosen,
+                Vec::new(),
+                page,
+            )?;
+            Ok(Ok(out))
+        })
+    }
+
+    /// Marks messages a delivered page showed `caller` as presented and acknowledged.
+    pub fn mark_delegation_read(&self, caller: &WorkerId, ids: &[MessageId]) -> Result<()> {
+        self.atomically(|s| {
+            s.present_in_txn(caller, ids)?;
+            let now = s.now();
+            for id in ids {
                 s.conn.execute(
-                    "UPDATE delegation_messages SET acknowledged_at = ?2, updated_at = ?2
-                     WHERE id = ?1 AND acknowledged_at IS NULL",
-                    params![id.as_str(), now],
+                    "UPDATE delegation_messages SET acknowledged_at = ?3, updated_at = ?3
+                     WHERE id = ?1 AND recipient_worker_id = ?2 AND acknowledged_at IS NULL",
+                    params![id.as_str(), caller.as_str(), now],
                 )?;
-                marked.push(id.clone());
             }
-            s.record_ack(&principal, &root, read, &canonical, marked, Vec::new())?;
             Ok(())
         })
     }
 
     /// Stores an acknowledgement as a confirmed operation and returns its receipt.
+    #[allow(clippy::too_many_arguments)]
     fn record_ack(
         &self,
         principal: &WorkerRow,
@@ -2540,6 +2594,7 @@ impl Store {
         canonical: &CanonicalRequest,
         acknowledged: Vec<MessageId>,
         rejected: Vec<AckRejection>,
+        page: Option<&Value>,
     ) -> Result<Value> {
         let now = self.now();
         let op = self.new_operation_id()?;
@@ -2555,7 +2610,11 @@ impl Store {
             acknowledged,
             rejected,
         };
-        let receipt = serde_json::to_value(&outcome)?;
+        let mut receipt = serde_json::to_value(&outcome)?;
+        if let Some(page) = page {
+            receipt["next_cursor"] = page["next_cursor"].clone();
+            receipt["truncated"] = page["truncated"].clone();
+        }
         let key = read
             .idempotency_key
             .as_ref()
@@ -3294,7 +3353,6 @@ mod tests {
             scope,
             after,
             order: None,
-            only: None,
             mark_read: false,
             max_events: 100,
             max_bytes: 64 * 1024,

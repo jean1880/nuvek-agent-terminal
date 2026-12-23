@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use agent_core::delegation::ids::{MessageId, WorkerId};
 use agent_core::delegation::mailbox::MessageKind;
-use agent_core::delegation::page::PageUnit;
+use agent_core::delegation::page::{InboxPart, InboxWalk, PageUnit};
 use agent_core::delegation::wake::{InboxGroup, WakePolicy};
 use agent_core::delegation::wire::{InboxOrder, Unread, UnreadMessage, MAX_UNREAD_LISTED};
 use agent_core::event::WorkerState;
@@ -38,11 +38,25 @@ struct UnreadRow {
     state: String,
 }
 
-/// The messages of an inbox page and the last seq of the whole inbox.
+/// The messages of an inbox page, the last seq it covers and how an ordered one goes on.
 pub(super) struct InboxUnits {
     pub units: Vec<PageUnit>,
     pub high_water: u64,
-    pub first_unacknowledged: Option<u64>,
+    walk: Option<InboxWalk>,
+    unread: usize,
+}
+
+impl InboxUnits {
+    /// Returns how an ordered read goes on once it has shown `shown` of these messages.
+    pub fn walk_after(&self, shown: usize) -> Option<InboxWalk> {
+        self.walk.map(|walk| InboxWalk {
+            part: match walk.part {
+                InboxPart::Unread if shown > self.unread => InboxPart::Read,
+                part => part,
+            },
+            ..walk
+        })
+    }
 }
 
 fn seq_of(seq: i64) -> u64 {
@@ -132,91 +146,149 @@ impl Store {
         Ok(())
     }
 
-    /// Reads the messages of a messages-only page, in the order it asks for.
-    pub(super) fn inbox_units(&self, q: &PageQuery, root: &str, last: u64) -> Result<InboxUnits> {
+    /// Returns when `caller` was last shown a message.
+    pub(super) fn last_presented(&self, caller: &WorkerId) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(presented_at), 0) FROM delegation_messages
+             WHERE recipient_worker_id = ?1",
+            params![caller.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Reads the messages `ids` names, in that order.
+    pub(super) fn named_units(&self, q: &PageQuery, ids: &[MessageId]) -> Result<InboxUnits> {
         let caller = q.filter.caller.as_str();
-        let senders: Option<HashSet<&str>> = match (&q.filter.target, &q.filter.workers) {
-            (Some(target), _) => Some([target.as_str()].into()),
-            (None, workers) if !workers.is_empty() => {
-                Some(workers.iter().map(WorkerId::as_str).collect())
-            }
-            _ => None,
-        };
-        let from_ours = |sender: &str| senders.as_ref().is_none_or(|s| s.contains(sender));
-        let mut high_water = last;
-        {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT m.sender_worker_id, MAX(m.event_seq) FROM delegation_messages m
-                 JOIN delegation_workers w ON w.id = m.sender_worker_id
-                 WHERE m.recipient_worker_id = ?1 AND m.root_id = ?2 AND w.parent_id = ?1
-                 GROUP BY m.sender_worker_id",
-            )?;
-            let rows = stmt.query_map(params![caller, root], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-            })?;
-            for row in rows {
-                let (sender, seq) = row?;
-                if from_ours(&sender) {
-                    high_water = high_water.max(seq_of(seq.unwrap_or(0)));
-                }
+        let mut units = Vec::new();
+        for id in ids {
+            let row = self.delegation_message(id.as_str())?;
+            let Some(seq) = row.and_then(|m| m.event_seq) else {
+                continue;
+            };
+            units.extend(self.page_unit(seq, &HashSet::new(), caller, true, 0)?);
+        }
+        Ok(InboxUnits {
+            units,
+            high_water: 0,
+            walk: None,
+            unread: 0,
+        })
+    }
+
+    /// Reads the messages of a messages-only page, going on with `walk` when one is under way.
+    pub(super) fn inbox_units(
+        &self,
+        q: &PageQuery,
+        root: &str,
+        last: u64,
+        walk: Option<InboxWalk>,
+    ) -> Result<InboxUnits> {
+        if let Some(walk) = walk {
+            let rest = self.walk_units(q, root, last, walk)?;
+            if !rest.units.is_empty() {
+                return Ok(rest);
             }
         }
-        let first_unacknowledged = {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT m.sender_worker_id, MIN(m.event_seq) FROM delegation_messages m
-                 JOIN delegation_workers w ON w.id = m.sender_worker_id
-                 WHERE m.recipient_worker_id = ?1 AND m.root_id = ?2 AND w.parent_id = ?1
-                   AND m.acknowledged_at IS NULL
-                 GROUP BY m.sender_worker_id",
-            )?;
-            let rows = stmt.query_map(params![caller, root], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-            })?;
-            let mut first: Option<u64> = None;
-            for row in rows {
-                let (sender, seq) = row?;
-                if let Some(seq) = seq.filter(|_| from_ours(&sender)).map(seq_of) {
-                    first = Some(first.map_or(seq, |f| f.min(seq)));
-                }
-            }
-            first
-        };
-        let fresh_only = q.after.is_none() && q.order.is_none() && q.only.is_none();
-        let order = match q.order {
-            None => "m.event_seq",
-            Some(InboxOrder::NewestFirst) => "m.event_seq DESC",
-            Some(InboxOrder::UnreadFirst) => {
-                "m.presented_at IS NOT NULL,
-                 CASE WHEN m.presented_at IS NULL THEN m.event_seq ELSE -m.event_seq END"
-            }
-        };
-        let unacknowledged = if fresh_only {
+        let last = walk.map_or(last, |w| w.high_water);
+        let high_water = last.max(self.inbox_high_water(q, root)?);
+        if let Some(order) = q.order {
+            let (part, from) = match order {
+                InboxOrder::NewestFirst => (InboxPart::Newest, u64::MAX),
+                InboxOrder::UnreadFirst => (InboxPart::Unread, 0),
+            };
+            let walk = InboxWalk {
+                part,
+                floor: last,
+                high_water,
+                read_until: seq_of(self.last_presented(&q.filter.caller)?),
+            };
+            return self.walk_units(q, root, from, walk);
+        }
+        let fresh_only = if q.after.is_none() {
             "AND m.acknowledged_at IS NULL"
         } else {
             ""
         };
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT m.event_seq, m.id, m.sender_worker_id FROM delegation_messages m
+        let sql = format!(
+            "SELECT m.event_seq, m.sender_worker_id, 0 FROM delegation_messages m
              JOIN delegation_workers w ON w.id = m.sender_worker_id
              WHERE m.recipient_worker_id = ?1 AND m.root_id = ?2 AND w.parent_id = ?1
-               AND m.event_seq > ?3 {unacknowledged}
+               AND m.event_seq > ?3 {fresh_only}
+             ORDER BY m.event_seq"
+        );
+        let from = sql_seq(last);
+        let (units, unread) =
+            self.collect_units(q, &sql, params![q.filter.caller.as_str(), root, from])?;
+        Ok(InboxUnits {
+            units,
+            high_water,
+            walk: None,
+            unread,
+        })
+    }
+
+    /// Reads what an ordered read has left after `last`.
+    fn walk_units(
+        &self,
+        q: &PageQuery,
+        root: &str,
+        last: u64,
+        walk: InboxWalk,
+    ) -> Result<InboxUnits> {
+        const READ: &str = "(m.presented_at IS NOT NULL AND m.presented_at <= ?6)";
+        let (left, order) = match walk.part {
+            InboxPart::Newest => ("m.event_seq < ?3".to_owned(), "m.event_seq DESC".to_owned()),
+            InboxPart::Unread => (
+                format!("({READ} OR m.event_seq > ?3)"),
+                format!("{READ}, CASE WHEN {READ} THEN -m.event_seq ELSE m.event_seq END"),
+            ),
+            InboxPart::Read => (
+                format!("{READ} AND m.event_seq < ?3"),
+                "m.event_seq DESC".to_owned(),
+            ),
+        };
+        let sql = format!(
+            "SELECT m.event_seq, m.sender_worker_id, {READ} FROM delegation_messages m
+             JOIN delegation_workers w ON w.id = m.sender_worker_id
+             WHERE m.recipient_worker_id = ?1 AND m.root_id = ?2 AND w.parent_id = ?1
+               AND m.event_seq > ?4 AND m.event_seq <= ?5 AND {left}
              ORDER BY {order}"
-        ))?;
-        let only: Option<HashSet<&str>> = q
-            .only
-            .as_ref()
-            .map(|ids| ids.iter().map(MessageId::as_str).collect());
-        let mut rows = stmt.query(params![
-            caller,
-            root,
-            i64::try_from(last).unwrap_or(i64::MAX)
-        ])?;
-        let mut units = Vec::new();
-        let mut bytes = 0usize;
+        );
+        let (units, unread) = self.collect_units(
+            q,
+            &sql,
+            params![
+                q.filter.caller.as_str(),
+                root,
+                sql_seq(last),
+                sql_seq(walk.floor),
+                sql_seq(walk.high_water),
+                sql_seq(walk.read_until)
+            ],
+        )?;
+        Ok(InboxUnits {
+            units,
+            high_water: walk.high_water,
+            walk: Some(walk),
+            unread,
+        })
+    }
+
+    /// Reads the page's messages from `sql`, and how many of them were unread.
+    fn collect_units(
+        &self,
+        q: &PageQuery,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<(Vec<PageUnit>, usize)> {
+        let senders = senders(q);
+        let caller = q.filter.caller.as_str();
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        let (mut units, mut unread, mut bytes) = (Vec::new(), 0, 0usize);
         while let Some(row) = rows.next()? {
-            let (seq, id, sender): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            let wanted = only.as_ref().is_none_or(|ids| ids.contains(id.as_str()));
-            if !wanted || !from_ours(&sender) {
+            let (seq, sender, read): (i64, String, bool) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if !from_ours(&senders, &sender) {
                 continue;
             }
             let Some(unit) = self.page_unit(seq, &HashSet::new(), caller, true, 0)? else {
@@ -224,33 +296,54 @@ impl Store {
             };
             bytes = bytes.saturating_add(agent_core::text::json_len(&unit.value));
             units.push(unit);
-            if units.len() > q.max_events as usize || bytes > q.max_bytes as usize {
+            unread += usize::from(!read);
+            if units.len() > q.max_events as usize
+                || units.len() > 1 && bytes > q.max_bytes as usize
+            {
                 break;
             }
         }
-        Ok(InboxUnits {
-            units,
-            high_water,
-            first_unacknowledged,
-        })
+        Ok((units, unread))
+    }
+
+    /// Returns the seq of the newest message in the page's inbox.
+    fn inbox_high_water(&self, q: &PageQuery, root: &str) -> Result<u64> {
+        let senders = senders(q);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.sender_worker_id, MAX(m.event_seq) FROM delegation_messages m
+             JOIN delegation_workers w ON w.id = m.sender_worker_id
+             WHERE m.recipient_worker_id = ?1 AND m.root_id = ?2 AND w.parent_id = ?1
+             GROUP BY m.sender_worker_id",
+        )?;
+        let rows = stmt.query_map(params![q.filter.caller.as_str(), root], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?;
+        let mut newest = 0;
+        for row in rows {
+            let (sender, seq) = row?;
+            if from_ours(&senders, &sender) {
+                newest = newest.max(seq_of(seq.unwrap_or(0)));
+            }
+        }
+        Ok(newest)
     }
 }
 
-/// Returns the seq the cursor of an inbox page stands at.
-pub(super) fn inbox_cursor(
-    q: &PageQuery,
-    last: u64,
-    inbox: &InboxUnits,
-    shown: Option<u64>,
-    truncated: bool,
-) -> u64 {
-    if q.only.is_some() {
-        return shown
-            .or(inbox.first_unacknowledged.map(|seq| seq.saturating_sub(1)))
-            .unwrap_or(inbox.high_water);
+fn sql_seq(seq: u64) -> i64 {
+    i64::try_from(seq).unwrap_or(i64::MAX)
+}
+
+/// The senders a page is limited to, if it is.
+fn senders(q: &PageQuery) -> Option<HashSet<&str>> {
+    match (&q.filter.target, &q.filter.workers) {
+        (Some(target), _) => Some([target.as_str()].into()),
+        (None, workers) if !workers.is_empty() => {
+            Some(workers.iter().map(WorkerId::as_str).collect())
+        }
+        _ => None,
     }
-    if q.order.is_none() && truncated {
-        return shown.unwrap_or(last);
-    }
-    inbox.high_water
+}
+
+fn from_ours(senders: &Option<HashSet<&str>>, sender: &str) -> bool {
+    senders.as_ref().is_none_or(|s| s.contains(sender))
 }

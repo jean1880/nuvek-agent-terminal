@@ -986,9 +986,6 @@ impl ToolRequest {
                         ));
                     }
                 }
-                if r.order.is_some() && r.after.is_some() {
-                    return Err(ToolError::invalid("order", "not_with_after"));
-                }
                 if r.marks_all() && r.acknowledge.is_some() {
                     return Err(ToolError::invalid("mark_all_read", "not_with_acknowledge"));
                 }
@@ -2361,11 +2358,8 @@ mod tests {
             json!({"mark_all_read": true, "idempotency_key": "k"}),
             "mark_all_read",
         );
-        assert_invalid(
-            read,
-            json!({"messages_only": true, "order": "newest_first", "after": "abc"}),
-            "order",
-        );
+        let on = json!({"messages_only": true, "order": "newest_first", "after": "abc"});
+        assert!(parse(read, on).is_ok());
         assert_invalid(
             read,
             with(mark, "acknowledge", json!(["m_abcdefgh"])),

@@ -231,6 +231,37 @@ fn an_inbox_read_marks_what_it_showed_and_nothing_else() {
     });
 }
 
+/// Checks that two overlapping reads with one key return and mark the same messages.
+#[test]
+fn overlapping_reads_with_one_key_mark_the_same_messages() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        connect(&sup, &root, ConnId(66)).await;
+        let a = busy(&sup, &root, "overlap").await;
+        tell(&sup, &a, "one", MessageKind::Report, "one").await;
+        let mark = || read_inbox(None, Some("both"));
+        let first = sup.call(ConnId(66), call(1, mark())).await;
+        tell(&sup, &a, "two", MessageKind::Report, "two").await;
+        let second = sup.call(ConnId(66), call(2, mark())).await;
+        for (id, reply) in [(2, second), (1, first)] {
+            let agent_core::delegation::ipc::CallOutcome::Ok(page) = reply else {
+                panic!("the read failed");
+            };
+            assert_eq!(texts(&page), ["one"]);
+            assert_eq!(page["marked_read"], 1);
+            sup.delivered(ConnId(66), id);
+        }
+        let left = || {
+            let inbox = sup.services.handle.reader().delegation_inbox(&root, &[]);
+            inbox.unwrap().unread.total
+        };
+        pump_until(|| left() == 1).await;
+        let fresh = tool(&sup, ConnId(66), 3, read_inbox(None, None)).await;
+        assert_eq!(texts(&fresh), ["two"], "only the first was acknowledged");
+        stop(&sup).await;
+    });
+}
+
 #[test]
 fn only_a_direct_parent_sets_when_a_worker_wakes_it() {
     in_context(async {

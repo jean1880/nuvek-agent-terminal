@@ -25,7 +25,6 @@ fn left_for(sup: &Rc<Supervisor>, root: &WorkerId, worker: &WorkerId) -> Vec<(St
             scope: vec![worker.clone()],
             after: None,
             order: None,
-            only: None,
             mark_read: false,
             max_events: 500,
             max_bytes: 262_144,

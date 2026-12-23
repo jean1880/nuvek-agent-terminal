@@ -289,21 +289,148 @@ fn an_ordered_read_covers_the_whole_inbox() {
         ids(&page(&f.s, &q).page),
         names(&[&m[2], &m[3], &theirs, &m[1], &m[0]])
     );
-    q.max_events = 2;
-    let cut = page(&f.s, &q);
-    assert!(cut.truncated);
-    let mut next = inbox_query(&f, Some(next_cursor(&cut.page)));
-    assert!(ids(&page(&f.s, &next).page).is_empty());
-    let new = up(&f.s, &child, "report", "new");
-    assert_eq!(ids(&page(&f.s, &next).page), names(&[&new]));
-    next.after = None;
-    next.filter.target = Some(other);
-    assert_eq!(ids(&page(&f.s, &next).page), names(&[&theirs]));
+    let mut one = inbox_query(&f, None);
+    one.filter.target = Some(other);
+    assert_eq!(ids(&page(&f.s, &one).page), names(&[&theirs]));
 }
 
-/// Checks that marking read covers exactly the shown messages, once per key.
+/// Checks that an ordered read that was cut goes on in its order, whatever happens between pages.
 #[test]
-fn marking_read_covers_only_what_was_shown_and_replays_the_same_messages() {
+fn a_cut_ordered_read_goes_on_in_its_order_and_skips_nothing() {
+    for order in InboxOrder::ALL {
+        for by_bytes in [false, true] {
+            let f = fx();
+            let child = pair(&f);
+            let me = &f.root.worker;
+            let m: Vec<MessageId> = (0..6)
+                .map(|i| up(&f.s, &child, "report", &format!("m{i}")))
+                .collect();
+            f.s.mark_delegation_presented(me, &m[..2]).expect("read");
+            let expected = match order {
+                InboxOrder::UnreadFirst => names(&[&m[2], &m[3], &m[4], &m[5], &m[1], &m[0]]),
+                InboxOrder::NewestFirst => names(&[&m[5], &m[4], &m[3], &m[2], &m[1], &m[0]]),
+            };
+            let mut q = inbox_query(&f, None);
+            q.order = Some(order);
+            if by_bytes {
+                q.max_bytes = 1;
+            } else {
+                q.max_events = 1;
+            }
+            let mut seen = Vec::new();
+            let mut late = Vec::new();
+            loop {
+                let out = page(&f.s, &q);
+                seen.extend(ids(&out.page));
+                f.s.mark_delegation_presented(me, &out.presented)
+                    .expect("delivered");
+                q.after = Some(next_cursor(&out.page));
+                q.order = (seen.len() % 2 == 0).then_some(order);
+                match seen.len() {
+                    1 => late.push(up(&f.s, &child, "question", "late")),
+                    2 => {
+                        f.s.mark_delegation_presented(me, &m[4..5]).expect("read");
+                    }
+                    _ => {}
+                }
+                if !out.truncated {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected, "{order:?}, by bytes: {by_bytes}");
+            assert_eq!(ids(&page(&f.s, &q).page), names(&[&late[0]]));
+        }
+    }
+}
+
+/// Checks that a cursor of one order is refused with the other.
+#[test]
+fn a_cut_ordered_reads_cursor_keeps_its_own_order() {
+    let f = fx();
+    let child = pair(&f);
+    up(&f.s, &child, "report", "a");
+    up(&f.s, &child, "report", "b");
+    let mut q = inbox_query(&f, None);
+    q.order = Some(InboxOrder::NewestFirst);
+    q.max_events = 1;
+    q.after = Some(next_cursor(&page(&f.s, &q).page));
+    q.order = Some(InboxOrder::UnreadFirst);
+    let refused = f.s.read_delegation_page(&q).expect("store");
+    assert_eq!(refused.expect_err("order").code, ErrorCode::InvalidArgument);
+}
+
+/// Checks that a key stands for the messages its first use chose, marked only once delivered.
+#[test]
+fn a_mark_all_key_reserves_its_messages_and_marks_only_those() {
+    let f = fx();
+    let child = pair(&f);
+    let me = &f.root.worker;
+    let a = up(&f.s, &child, "report", "a");
+    let b = up(&f.s, &child, "report", "b");
+    let ack = |args: Value| AckRequest {
+        principal: me.clone(),
+        request: req(ToolName::CrossAgentRead, args),
+    };
+    let all = |max: u32| {
+        ack(
+            json!({"messages_only": true, "mark_all_read": true, "max_events": max,
+                   "expected_authority_epoch": 0, "idempotency_key": "all"}),
+        )
+    };
+    let unread = || {
+        let inbox = f.s.delegation_inbox(me, &[]).expect("inbox");
+        inbox.unread.total
+    };
+    let mut q = inbox_query(&f, None);
+    q.max_events = 2;
+    q.mark_read = true;
+    let reserve = |a: &AckRequest, q: &PageQuery| f.s.reserve_delegation_read(a, q).expect("store");
+    let first = reserve(&all(2), &q).expect("page");
+    assert_eq!(ids(&first.page), names(&[&a, &b]));
+    let late = up(&f.s, &child, "question", "late");
+    let second = reserve(&all(2), &q).expect("page");
+    assert_eq!(second.page["messages"], first.page["messages"]);
+    assert_eq!(second.page["marked_read"], json!(2));
+    assert_eq!(second.page["next_cursor"], first.page["next_cursor"]);
+    assert_eq!(second.page["truncated"], first.page["truncated"]);
+    assert_eq!(unread(), 3, "a reservation marks nothing");
+
+    f.s.conn
+        .execute("UPDATE delegation_roots SET authority_epoch = 1", [])
+        .expect("epoch");
+    for out in [&second, &first] {
+        f.s.mark_delegation_read(me, &out.messages()).expect("read");
+        assert_eq!(unread(), 1, "the late one stays unread");
+    }
+    let read = |id: &MessageId| {
+        let row =
+            f.s.delegation_message(id.as_str())
+                .expect("q")
+                .expect("row");
+        (row.presented_at.is_some(), row.acknowledged_at.is_some())
+    };
+    assert_eq!(
+        [read(&a), read(&b), read(&late)],
+        [(true, true), (true, true), (false, false)]
+    );
+    let again = reserve(&all(2), &q).expect("page");
+    assert_eq!(ids(&again.page), names(&[&a, &b]));
+    let on = page(&f.s, &inbox_query(&f, Some(next_cursor(&again.page))));
+    assert_eq!(ids(&on.page), names(&[&late]));
+
+    let conflict = reserve(&all(3), &q).expect_err("conflict");
+    assert_eq!(conflict.code, ErrorCode::IdempotencyConflict);
+    let stale = ack(json!({"messages_only": true, "mark_all_read": true,
+                           "expected_authority_epoch": 0, "idempotency_key": "new"}));
+    assert_eq!(
+        reserve(&stale, &q).expect_err("stale").code,
+        ErrorCode::StaleEpoch
+    );
+}
+
+/// Checks that a replayed ordered page keeps the cursor its first use returned.
+#[test]
+fn a_replayed_cut_page_goes_on_where_the_first_did() {
     let f = fx();
     let child = pair(&f);
     let a = up(&f.s, &child, "report", "a");
@@ -312,68 +439,23 @@ fn marking_read_covers_only_what_was_shown_and_replays_the_same_messages() {
         principal: f.root.worker.clone(),
         request: req(
             ToolName::CrossAgentRead,
-            json!({"messages_only": true, "mark_all_read": true, "max_events": 1,
-                   "expected_authority_epoch": 0, "idempotency_key": "all"}),
+            json!({"messages_only": true, "mark_all_read": true, "order": "newest_first",
+                   "max_events": 1, "idempotency_key": "cut"}),
         ),
     };
-    let front = |a: &AckRequest| f.s.delegation_read_marks(a).expect("store");
-    assert_eq!(front(&ack), Ok(None));
     let mut q = inbox_query(&f, None);
+    q.order = Some(InboxOrder::NewestFirst);
     q.max_events = 1;
     q.mark_read = true;
-    let shown = page(&f.s, &q);
-    assert_eq!(shown.page["marked_read"], json!(1));
-    assert_eq!(ids(&shown.page), names(&[&a]));
-    let late = up(&f.s, &child, "question", "late");
-    f.s.conn
-        .execute("UPDATE delegation_roots SET authority_epoch = 1", [])
-        .expect("epoch");
-    f.s.mark_delegation_read(&ack, std::slice::from_ref(&a))
-        .expect("marked");
-    let left = f.s.delegation_inbox(&f.root.worker, &[]).expect("inbox");
-    assert_eq!(
-        left.unread.total, 2,
-        "the late one and the cut one stay unread"
-    );
-    assert_eq!(front(&ack), Ok(Some(vec![a.clone()])));
-    f.s.mark_delegation_read(&ack, &[a.clone(), b.clone(), late.clone()])
-        .expect("again");
-    let left = f.s.delegation_inbox(&f.root.worker, &[]).expect("inbox");
-    assert_eq!(left.unread.total, 2, "a used key marks nothing more");
-    q.only = front(&ack).expect("replay");
-    let replayed = page(&f.s, &q);
-    assert_eq!(ids(&replayed.page), names(&[&a]));
-    let on = page(&f.s, &inbox_query(&f, Some(next_cursor(&replayed.page))));
-    assert_eq!(ids(&on.page), names(&[&b, &late]));
-    let other = AckRequest {
-        request: req(
-            ToolName::CrossAgentRead,
-            json!({"messages_only": true, "mark_all_read": true, "max_events": 2,
-                   "idempotency_key": "all"}),
-        ),
-        ..ack.clone()
-    };
-    assert_eq!(
-        front(&other).expect_err("conflict").code,
-        ErrorCode::IdempotencyConflict
-    );
-    let stale = AckRequest {
-        request: req(
-            ToolName::CrossAgentRead,
-            json!({"messages_only": true, "mark_all_read": true, "expected_authority_epoch": 0,
-                   "idempotency_key": "new"}),
-        ),
-        ..ack
-    };
-    assert_eq!(
-        front(&stale).expect_err("stale").code,
-        ErrorCode::StaleEpoch
-    );
-    f.s.mark_delegation_read(&stale, &[])
-        .expect("nothing shown");
-    q.only = front(&stale).ok().flatten().or(Some(Vec::new()));
-    let none = page(&f.s, &q);
-    assert!(ids(&none.page).is_empty());
-    let on = page(&f.s, &inbox_query(&f, Some(next_cursor(&none.page))));
-    assert_eq!(ids(&on.page), names(&[&b, &late]), "nothing new is skipped");
+    for _ in 0..2 {
+        let out = f.s.reserve_delegation_read(&ack, &q).expect("store");
+        let out = out.expect("page");
+        assert_eq!(ids(&out.page), names(&[&b]));
+        assert_eq!(out.page["truncated"], json!(true));
+        f.s.mark_delegation_read(&f.root.worker, &out.messages())
+            .expect("read");
+        let mut next = q.clone();
+        next.after = Some(next_cursor(&out.page));
+        assert_eq!(ids(&page(&f.s, &next).page), names(&[&a]));
+    }
 }

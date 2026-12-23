@@ -4,7 +4,7 @@ use super::error::{ErrorCode, ToolError};
 use super::ids::{Cursor, WorkerId};
 use super::mailbox::fnv1a_128;
 use super::token::{b64url_decode, b64url_encode};
-use super::wire::{escaped_len, transport_cost};
+use super::wire::{escaped_len, transport_cost, InboxOrder};
 use crate::text::json_len;
 
 /// What a cursor was issued for.
@@ -17,6 +17,35 @@ pub struct PageFilter {
     pub messages_only: bool,
 }
 
+/// Which part of an inbox an ordered read has reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxPart {
+    Newest,
+    Unread,
+    Read,
+}
+
+impl InboxPart {
+    pub const ALL: [InboxPart; 3] = [InboxPart::Newest, InboxPart::Unread, InboxPart::Read];
+
+    /// Returns the order this part belongs to.
+    pub fn order(self) -> InboxOrder {
+        match self {
+            InboxPart::Newest => InboxOrder::NewestFirst,
+            InboxPart::Unread | InboxPart::Read => InboxOrder::UnreadFirst,
+        }
+    }
+}
+
+/// The inbox an ordered read began with, and the part its cursor stands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboxWalk {
+    pub part: InboxPart,
+    pub floor: u64,
+    pub high_water: u64,
+    pub read_until: u64,
+}
+
 /// What a cursor encodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorPayload {
@@ -24,9 +53,12 @@ pub struct CursorPayload {
     pub stream_epoch: u64,
     pub last_seq: u64,
     pub filter_digest: [u8; 16],
+    pub walk: Option<InboxWalk>,
 }
 
 const CURSOR_VERSION: u8 = 1;
+const WALK_CURSOR_VERSION: u8 = 2;
+const WALK_BYTES: usize = 25;
 
 fn push_field(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
@@ -61,13 +93,23 @@ pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
 /// Returns the cursor for `p`.
 pub fn encode_cursor(p: &CursorPayload) -> Cursor {
     let root = p.root.as_str().as_bytes();
-    let mut buf = Vec::with_capacity(2 + root.len() + 32);
-    buf.push(CURSOR_VERSION);
+    let mut buf = Vec::with_capacity(2 + root.len() + 32 + WALK_BYTES);
+    buf.push(if p.walk.is_some() {
+        WALK_CURSOR_VERSION
+    } else {
+        CURSOR_VERSION
+    });
     buf.push(root.len() as u8);
     buf.extend_from_slice(root);
     buf.extend_from_slice(&p.stream_epoch.to_be_bytes());
     buf.extend_from_slice(&p.last_seq.to_be_bytes());
     buf.extend_from_slice(&p.filter_digest);
+    if let Some(walk) = &p.walk {
+        buf.push(walk.part as u8);
+        for n in [walk.floor, walk.high_water, walk.read_until] {
+            buf.extend_from_slice(&n.to_be_bytes());
+        }
+    }
     Cursor::from_encoded(b64url_encode(&buf))
 }
 
@@ -75,15 +117,28 @@ fn read_u64(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
+/// Reads the part of a cursor that says how an ordered read goes on.
+fn parse_walk(bytes: &[u8]) -> Option<InboxWalk> {
+    let (&part, rest) = bytes.split_first()?;
+    Some(InboxWalk {
+        part: *InboxPart::ALL.get(usize::from(part))?,
+        floor: read_u64(rest.get(..8)?)?,
+        high_water: read_u64(rest.get(8..16)?)?,
+        read_until: read_u64(rest.get(16..)?)?,
+    })
+}
+
 fn parse_cursor(c: &Cursor) -> Option<CursorPayload> {
     let bytes = b64url_decode(c.as_str())?;
     let (&version, rest) = bytes.split_first()?;
-    if version != CURSOR_VERSION {
-        return None;
-    }
+    let walk_len = match version {
+        CURSOR_VERSION => 0,
+        WALK_CURSOR_VERSION => WALK_BYTES,
+        _ => return None,
+    };
     let (&root_len, rest) = rest.split_first()?;
     let root_len = usize::from(root_len);
-    if rest.len() != root_len + 32 {
+    if rest.len() != root_len + 32 + walk_len {
         return None;
     }
     let root = WorkerId::parse(std::str::from_utf8(&rest[..root_len]).ok()?).ok()?;
@@ -93,6 +148,10 @@ fn parse_cursor(c: &Cursor) -> Option<CursorPayload> {
         stream_epoch: read_u64(&rest[..8])?,
         last_seq: read_u64(&rest[8..16])?,
         filter_digest: rest[16..32].try_into().ok()?,
+        walk: match walk_len {
+            0 => None,
+            _ => Some(parse_walk(&rest[32..])?),
+        },
     })
 }
 
@@ -337,6 +396,7 @@ mod tests {
             stream_epoch: 7,
             last_seq: 42,
             filter_digest: filter_digest(&f),
+            walk: None,
         };
         let c = encode_cursor(&p);
         assert!(c.as_str().len() <= 256);
@@ -368,10 +428,27 @@ mod tests {
             stream_epoch: u64::MAX,
             last_seq: u64::MAX,
             filter_digest: [0xff; 16],
+            walk: None,
         };
         let lc = encode_cursor(&long);
         assert!(lc.as_str().len() <= 102);
-        assert_eq!(parse_cursor(&lc), Some(long));
+        assert_eq!(parse_cursor(&lc), Some(long.clone()));
+        for (i, part) in InboxPart::ALL.into_iter().enumerate() {
+            assert_eq!(part as usize, i);
+            let walk = InboxWalk {
+                part,
+                floor: 1,
+                high_water: u64::MAX,
+                read_until: 3,
+            };
+            let p = CursorPayload {
+                walk: Some(walk),
+                ..long.clone()
+            };
+            let c = encode_cursor(&p);
+            assert!(c.as_str().len() <= crate::delegation::ids::MAX_CURSOR_BYTES);
+            assert_eq!(parse_cursor(&c), Some(p));
+        }
     }
 
     fn unit(seq: u64, kind: UnitKind, text: &str) -> PageUnit {

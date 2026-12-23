@@ -17,6 +17,8 @@
     transition-duration: 150ms;
     transition-timing-function: ease-out;
 }
+.selection-marks { color: alpha(@accent_bg_color, 0.35); }
+.selection-menu-item { padding: 6px 12px; font-weight: normal; }
 @keyframes pulse {
     0% { opacity: 1; }
     50% { opacity: 0.35; }

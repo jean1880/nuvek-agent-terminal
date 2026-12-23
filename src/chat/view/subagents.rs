@@ -10,6 +10,7 @@ use super::cards::{label, wrap_words, wrapping, Row, RowSink};
 use super::model::ToolStatus;
 use super::model::{Body, SubagentSummary, Transcript};
 use super::panels::{follow_dialog, padded, popover_list, scrolled};
+use super::selection::{BoxRows, Marks, Rows, Selection};
 use super::transcript::CHILD_CAP;
 
 /// Returns the status text, such as `running` or `done · 12 steps`.
@@ -427,9 +428,17 @@ pub struct SubagentPanel {
     seen: RefCell<HashSet<String>>,
     refresher: RefCell<Option<Rc<dyn Fn()>>>,
     this: Weak<Self>,
+    selection: Rc<Selection>,
+    _texts: Rc<dyn Rows>,
 }
 
 impl SubagentPanel {
+    /// Returns the selection across the panel's texts, for tests.
+    #[cfg(test)]
+    pub(super) fn selection(&self) -> &Rc<Selection> {
+        &self.selection
+    }
+
     pub fn new(id: &str, sink: RowSink) -> Rc<Self> {
         let title = label("", &["subagent-panel-title"]);
         wrap_words(&title);
@@ -461,8 +470,16 @@ impl SubagentPanel {
 
         let scroller = scrolled(&body);
         super::follow::follow_end(&scroller);
-        let dialog = follow_dialog("", 760, 640, &scroller);
+        let shown = gtk4::Overlay::new();
+        shown.set_child(Some(&scroller));
+        let marks = Marks::new();
+        shown.add_overlay(&marks);
+        let texts: Rc<dyn Rows> = BoxRows::new(&body, &steps);
+        let selection = Selection::new(&scroller, &marks, Rc::downgrade(&texts));
+        let dialog = follow_dialog("", 760, 640, &shown);
         Rc::new_cyclic(|this| Self {
+            selection,
+            _texts: texts,
             dialog,
             scroller,
             id: id.to_owned(),
@@ -569,6 +586,7 @@ impl SubagentPanel {
         while let Some(child) = self.steps.first_child() {
             self.steps.remove(&child);
         }
+        self.selection.clear();
     }
 
     pub(super) fn focus_pending_card(&self, id: &str) {

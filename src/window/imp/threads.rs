@@ -5884,11 +5884,7 @@ impl AgentTerminalWindow {
 
         let diff_panel = DiffPanel::new(&Theme::diff_colours(config.theme));
         diff_panel.select_base(crate::diff::DiffBase::ThisTab);
-        let paned = self.changes_split(
-            &drawer_paned,
-            &diff_panel,
-            config.diff_panel_visible && remote.is_none(),
-        );
+        let paned = self.changes_split(&drawer_paned, &diff_panel);
         self.wire_diff_panel(&diff_panel);
 
         let rate_banner = adw::Banner::builder().use_markup(false).build();
@@ -6062,9 +6058,6 @@ impl AgentTerminalWindow {
             session_gen: 0,
             remote,
         });
-        if diff_panel.is_shown() {
-            self.refresh_diff(&page);
-        }
         self.register_thread(thread);
         self.save_open_threads();
         self.update_sign_in_banners();
@@ -14512,7 +14505,15 @@ pub(super) mod tests {
         });
         let tree = tempfile::tempdir().unwrap();
         agent_kit::test_support::init_repo_at(tree.path(), &[("a.txt", b"a\n")]);
-        imp.config.borrow_mut().diff_panel_visible = true;
+        let open_changes = || {
+            let page = imp.tabs.borrow().first().map(|t| t.page.clone()).unwrap();
+            assert_eq!(
+                imp.with_page_tab(&page, |t| t.diff_panel.is_shown()),
+                Some(false),
+                "a page opens with its panel closed"
+            );
+            imp.show_changes(&page);
+        };
         window.set_default_size(1400, 900);
         window.present();
         let info = crate::worktree::WorktreeInfo {
@@ -14557,6 +14558,7 @@ pub(super) mod tests {
         assert_eq!(worktree.as_ref(), Some(&info));
         assert_eq!(profile.as_deref(), Some("claude-work"));
         assert!(tooltip.is_some_and(|t| t.contains("feat/x")));
+        open_changes();
         assert!(
             pump_until(&ctx, 10, || merge_bar().as_deref()
                 == Some("Merge into main…")),
@@ -14581,6 +14583,7 @@ pub(super) mod tests {
         assert!(pump_until(&ctx, 10, || attributes().is_some_and(
             |(_, w, p, _)| w.as_ref() == Some(&info) && p.as_deref() == Some("claude-work")
         )));
+        open_changes();
         assert!(
             pump_until(&ctx, 10, || merge_bar().as_deref()
                 == Some("Merge into main…")),

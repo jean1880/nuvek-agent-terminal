@@ -3679,9 +3679,8 @@ impl AgentTerminalWindow {
         let (diff_panel, paned) = {
             let config = self.config.borrow();
             let panel = DiffPanel::new(&Theme::diff_colours(config.theme));
-            let shown = config.diff_panel_visible && remote.is_none();
             drop(config);
-            let split = self.changes_split(&stack, &panel, shown);
+            let split = self.changes_split(&stack, &panel);
             (panel, split)
         };
         self.wire_diff_panel(&diff_panel);
@@ -3785,9 +3784,6 @@ impl AgentTerminalWindow {
             _ if !spawn => stack.set_visible_child_name("terminal"),
             Some(remote) => self.spawn_remote_session(&terminal, &stack, remote, &work_dir),
             None => self.spawn_session(&terminal, &stack, profile, &work_dir, launch),
-        }
-        if diff_panel.is_shown() {
-            self.refresh_diff(&page);
         }
         self.page_shown(&page);
         self.refresh_sidebar();
@@ -6294,12 +6290,11 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Wraps a page's content with its Changes panel at the end.
+    /// Wraps a page's content with its Changes panel, closed, at the end.
     fn changes_split(
         &self,
         content: &impl IsA<gtk4::Widget>,
         panel: &DiffPanel,
-        shown: bool,
     ) -> adw::OverlaySplitView {
         let split = adw::OverlaySplitView::builder()
             .sidebar_position(gtk4::PackType::End)
@@ -6328,8 +6323,8 @@ impl AgentTerminalWindow {
             ),
         );
         panel.attach(&split);
-        split.set_show_sidebar(shown);
-        panel_resize::keep_shown_through_collapse(&split, shown);
+        split.set_show_sidebar(false);
+        panel_resize::keep_shown_through_collapse(&split, false);
         split.connect_show_sidebar_notify(|split| {
             if let Some(obj) = window_of(split) {
                 obj.imp().sync_diff_toggle();
@@ -6534,8 +6529,6 @@ impl AgentTerminalWindow {
         panel.set_shown(visible);
         if !panel_overlaid(&panel) {
             self.with_page_tab_mut(&page, |t| t.panel_choice = Some(visible));
-            self.config.borrow_mut().diff_panel_visible = visible;
-            self.schedule_config_save();
         }
         if visible {
             self.refresh_diff(&page);
@@ -6716,25 +6709,7 @@ impl AgentTerminalWindow {
         let Some(present) = presence else {
             return;
         };
-        let Some((was, panel, choice)) = self.with_page_tab_mut(page, |t| {
-            (
-                t.in_repo.replace(present),
-                t.diff_panel.clone(),
-                t.panel_choice,
-            )
-        }) else {
-            return;
-        };
-        if !present && was.is_none() && choice != Some(true) && panel.is_beside() {
-            panel.set_shown(false);
-        } else if present
-            && was == Some(false)
-            && !panel.is_shown()
-            && self.config.borrow().diff_panel_visible
-        {
-            panel.set_shown(true);
-            self.refresh_diff(page);
-        }
+        self.with_page_tab_mut(page, |t| t.in_repo = Some(present));
         self.sync_diff_toggle();
     }
 

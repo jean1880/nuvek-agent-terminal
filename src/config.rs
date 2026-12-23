@@ -779,7 +779,6 @@ pub struct TerminalConfig {
     pub spend_warn_monthly: Option<f64>,
     pub restore_session: bool,
     pub checkpoints: bool,
-    pub diff_panel_visible: bool,
     pub worktree_root: String,
     #[serde(default)]
     pub default_merge_method: MergeMethod,
@@ -1130,7 +1129,6 @@ impl Default for TerminalConfig {
             spend_warn_monthly: None,
             restore_session: false,
             checkpoints: true,
-            diff_panel_visible: false,
             worktree_root: String::new(),
             default_merge_method: MergeMethod::default(),
             indicators: Vec::new(),
@@ -2481,6 +2479,23 @@ mod tests {
         let loaded = TerminalConfig::read_config(&path).unwrap().unwrap();
         assert_eq!(loaded.theme, ThemeChoice::default());
         assert_eq!(loaded.scrollback_lines, 778);
+    }
+
+    /// Checks that a config still holding the panel's old shown setting loads and drops it.
+    #[test]
+    fn a_config_with_the_old_changes_panel_setting_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"diff_panel_visible":true,"scrollback_lines":779}"#,
+        )
+        .unwrap();
+        let loaded = TerminalConfig::read_config(&path).unwrap().unwrap();
+        assert_eq!(loaded.scrollback_lines, 779);
+        loaded.save_to(&path);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("diff_panel_visible"));
     }
 
     /// A file from before the Automatic pair.

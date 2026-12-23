@@ -890,6 +890,30 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_workers_work_stays_its_root_threads_own() {
+        let s = Store::open_in_memory().expect("open");
+        live_since();
+        let own = s.create_thread("/w", None).expect("own");
+        let other = s.create_thread("/w", None).expect("other");
+        let worker = s.create_thread("/w", None).expect("worker");
+        turn(&s, &worker, 10, 20);
+        let places = WorkPlaces {
+            leases: HashMap::from([(worker.clone(), PathBuf::from("/leased"))]),
+            roots: HashMap::from([(worker.clone(), own.clone())]),
+        };
+        s.keep_deleted_work(&worker, &places).expect("keep");
+        s.conn
+            .execute("DELETE FROM threads WHERE id = ?1", params![worker])
+            .expect("delete");
+        let of_root = s.work_history(&ask(&own, 0)).expect("read");
+        assert_eq!(of_root.own.len(), 2);
+        assert_eq!(of_root.own[1].folder, Some(PathBuf::from("/leased")));
+        let of_other = s.work_history(&ask(&other, 0)).expect("read");
+        assert_eq!(of_other.own.len(), 1);
+        assert!(of_other.others.iter().any(|w| w.gone));
+    }
+
+    #[test]
     fn kept_work_that_cannot_be_read_leaves_its_time_unknown() {
         let s = Store::open_in_memory().expect("open");
         let own = s.create_thread("/w", None).expect("own");

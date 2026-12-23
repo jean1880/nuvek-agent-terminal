@@ -13,10 +13,12 @@ impl Span {
     }
 }
 
-/// The files two snapshots taken around a turn found changed in a folder.
+/// The files two snapshots taken around a turn found changed in a folder, the first taken no sooner than `begun` and the second than `seen`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
     pub span: Span,
+    pub begun: i64,
+    pub seen: i64,
     pub paths: BTreeSet<String>,
 }
 
@@ -25,7 +27,7 @@ pub struct Recorded {
 pub struct Party {
     pub turns: Vec<Span>,
     pub records: Vec<Recorded>,
-    pub edits: HashMap<String, Vec<i64>>,
+    pub edits: HashMap<String, Vec<Span>>,
     pub known_since: i64,
 }
 
@@ -48,11 +50,12 @@ pub struct Evidence {
     pub alone_is_own: bool,
 }
 
-/// The stretch a diff covers, and from when being alone in the folder makes its files the thread's.
+/// The stretch a diff covers, from when work in it is certain to be in the diff, and from when being alone in the folder makes its files the thread's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     pub since: i64,
     pub until: i64,
+    pub settled: i64,
     pub started: i64,
 }
 
@@ -62,6 +65,7 @@ impl Range {
         Self {
             since,
             until: i64::MAX,
+            settled: i64::MIN,
             started: since,
         }
     }
@@ -89,6 +93,7 @@ impl Range {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
     Own,
+    OwnAtLeast,
     Shared,
     Other,
     Uncertain,
@@ -97,8 +102,16 @@ pub enum Owner {
 impl Owner {
     /// Whether the thread itself changed the file.
     pub fn is_own(self) -> bool {
-        matches!(self, Owner::Own | Owner::Shared)
+        matches!(self, Owner::Own | Owner::OwnAtLeast | Owner::Shared)
     }
+}
+
+/// How sure it is that a party's work is in a diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Sure {
+    No,
+    Maybe,
+    Yes,
 }
 
 /// Decides whose change the file known by `names` (its path, and its old one when renamed) is.
@@ -107,11 +120,12 @@ pub fn owner(names: &[&str], range: Range, evidence: &Evidence) -> Owner {
     let mine = changed(names, range, own, others);
     let theirs = changed(names, range, others, own);
     match (mine, theirs) {
-        (true, true) => Owner::Shared,
-        (true, false) => Owner::Own,
-        (false, true) if range.since >= own.known_since => Owner::Other,
-        (false, true) => Owner::Uncertain,
-        (false, false) => {
+        (Sure::Yes, Sure::Yes) => Owner::Shared,
+        (Sure::Yes, Sure::Maybe) => Owner::OwnAtLeast,
+        (Sure::Yes, Sure::No) => Owner::Own,
+        (Sure::No, Sure::Yes) if range.since >= own.known_since => Owner::Other,
+        (_, Sure::Yes | Sure::Maybe) => Owner::Uncertain,
+        (_, Sure::No) => {
             let alone = evidence.alone_is_own
                 && range.started >= others.known_since
                 && !worked(
@@ -130,33 +144,42 @@ pub fn owner(names: &[&str], range: Range, evidence: &Evidence) -> Owner {
     }
 }
 
-/// Whether `party` certainly changed the file: an edit named it, or a turn no rival's overlaps is recorded to have changed it.
-fn changed(names: &[&str], range: Range, party: &Party, rivals: &Party) -> bool {
-    let edited = names.iter().any(|name| {
-        party.edits.get(*name).is_some_and(|times| {
-            times
-                .iter()
-                .any(|t| (range.since..=range.until).contains(t))
-        })
-    });
-    edited
-        || party.records.iter().any(|record| {
-            record.span.since >= range.since.max(rivals.known_since)
+/// Whether `party` changed the file inside `range`: an edit named it, or a turn no rival's overlaps is recorded to have changed it.
+fn changed(names: &[&str], range: Range, party: &Party, rivals: &Party) -> Sure {
+    let sure = |since: i64, from: i64| {
+        if since >= from {
+            Sure::Yes
+        } else {
+            Sure::Maybe
+        }
+    };
+    let edited = names
+        .iter()
+        .filter_map(|name| party.edits.get(*name))
+        .flatten()
+        .filter(|edit| (range.since..=range.until).contains(&edit.until))
+        .map(|edit| sure(edit.since, range.settled))
+        .max();
+    let recorded = party
+        .records
+        .iter()
+        .filter(|record| {
+            record.seen >= range.since
+                && record.span.since >= rivals.known_since
                 && record.span.since <= range.until
                 && names.iter().any(|name| record.paths.contains(*name))
                 && !rivals.turns.iter().any(|turn| turn.overlaps(record.span))
         })
+        .map(|record| sure(record.begun, range.settled.max(range.since)))
+        .max();
+    edited.max(recorded).unwrap_or(Sure::No)
 }
 
 /// Whether `party` did anything in the folder during `span`.
 fn worked(party: &Party, span: Span) -> bool {
     party.turns.iter().any(|turn| turn.overlaps(span))
         || party.records.iter().any(|r| r.span.overlaps(span))
-        || party
-            .edits
-            .values()
-            .flatten()
-            .any(|t| (span.since..=span.until).contains(t))
+        || party.edits.values().flatten().any(|e| e.overlaps(span))
 }
 
 #[cfg(test)]
@@ -172,6 +195,8 @@ mod tests {
             turns: vec![span(since, until)],
             records: vec![Recorded {
                 span: span(since, until),
+                begun: since,
+                seen: until,
                 paths: paths.iter().map(|p| (*p).to_owned()).collect(),
             }],
             ..Party::default()
@@ -186,7 +211,11 @@ mod tests {
     }
 
     fn edit(mut party: Party, path: &str, at: i64) -> Party {
-        party.edits.entry(path.to_owned()).or_default().push(at);
+        party
+            .edits
+            .entry(path.to_owned())
+            .or_default()
+            .push(span(at, at));
         party
     }
 
@@ -307,6 +336,7 @@ mod tests {
         let ended = Range {
             since: 100,
             until: 220,
+            settled: i64::MIN,
             started: 100,
         };
         assert_eq!(owner(&["x.rs"], ended, &both), Owner::Own);
@@ -331,5 +361,30 @@ mod tests {
             owner(&["new.rs", "old.rs"], Range::from(100), &both),
             Owner::Own
         );
+    }
+
+    #[test]
+    fn work_that_may_be_in_a_commit_is_never_certain() {
+        let committed = Range {
+            settled: 200,
+            ..Range::from(100)
+        };
+        let of = |own: Party, others: Party| owner(&["a.rs"], committed, &evidence(own, others));
+        let before = || edit(Party::default(), "a.rs", 150);
+        let after = || edit(Party::default(), "a.rs", 250);
+        assert_eq!(of(after(), before()), Owner::OwnAtLeast);
+        assert_eq!(of(before(), after()), Owner::Uncertain);
+        assert_eq!(of(Party::default(), before()), Owner::Uncertain);
+        assert_eq!(of(before(), Party::default()), Owner::Own, "it is alone");
+        assert_eq!(
+            of(before(), unrecorded(300, 400)),
+            Owner::Uncertain,
+            "it is not"
+        );
+        let mut across = after();
+        across.edits.insert("a.rs".into(), vec![span(150, 250)]);
+        assert_eq!(of(across, unrecorded(300, 400)), Owner::Uncertain);
+        let gone = edit(Party::default(), "a.rs", 90);
+        assert_eq!(of(after(), gone), Owner::Own, "it was committed");
     }
 }

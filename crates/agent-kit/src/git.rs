@@ -1,4 +1,6 @@
 use crate::exec::{run_command, run_command_capped};
+use agent_core::event::{FolderState, FOLDER_STATE_PATHS};
+use agent_core::redact::redact;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -27,7 +29,7 @@ pub const MAX_CHECKPOINTS_PER_TAB: usize = 50;
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 const AUTHOR_NAME: &str = "agent-terminal";
-const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
+pub(crate) const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
 const UPDATE_INDEX_BATCH: usize = 2_000;
 const UPDATE_INDEX_BYTES: usize = 64 * 1024;
 const MAX_SKIPPED_IN_MESSAGE: usize = 50;
@@ -1025,18 +1027,61 @@ fn numstat(repo: &RepoInfo, from: &str, to: &str) -> Result<Vec<crate::diff::Fil
     Ok(crate::diff::parse_numstat(&numstat))
 }
 
-/// Counts what changed since a revision, up to the working tree now.
-pub fn changes_since(
-    toplevel: &Path,
-    rev: &str,
-) -> Result<Option<Vec<crate::diff::FileStat>>, String> {
+/// Milliseconds since the epoch.
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// How the worktree in `tree`, a snapshot begun after `at`, stands against the commit `repo` has out; `None` when that cannot be said.
+pub(crate) fn folder_state(repo: &RepoInfo, at: i64, tree: &str) -> Option<FolderState> {
+    let head = repo.head.clone()?;
+    let names = git_raw(
+        &repo.toplevel,
+        [
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            &head,
+            tree,
+        ],
+        &[],
+        SNAPSHOT_TIMEOUT_SECS,
+    )
+    .inspect_err(|e| warn!("Could not compare the folder with its commit: {e}"))
+    .ok()?;
+    let mut dirty = Vec::new();
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(name).into_owned();
+        dirty.push(name);
+    }
+    let known = dirty.len() <= FOLDER_STATE_PATHS && dirty.iter().all(|d| redact(d) == *d);
+    Some(FolderState {
+        at,
+        head,
+        dirty: known.then_some(dirty),
+    })
+}
+
+/// What a turn changed, and how its folder then stood.
+pub type TurnEnd = (Vec<crate::diff::FileStat>, Option<FolderState>);
+
+/// Counts what changed since a revision, up to the working tree now, and says how that stands against the commit out.
+pub fn changes_since(toplevel: &Path, rev: &str) -> Result<Option<TurnEnd>, String> {
     let Some(repo) = discover(toplevel)? else {
         return Ok(None);
     };
+    let at = now_ms();
     let Some(current) = fresh_snapshot(&repo, "turn-end")? else {
         return Ok(None);
     };
-    numstat(&repo, rev, &current).map(Some)
+    let stats = numstat(&repo, rev, &current)?;
+    Ok(Some((stats, folder_state(&repo, at, &current))))
 }
 
 /// Counts what changed per file between two recorded states.
@@ -1980,7 +2025,8 @@ mod tests {
             );
             let base = crate::filediff::latest_commit(&list_refs(&repo).unwrap(), 5).unwrap();
             fs::write(dir.join("d.txt"), "turn three\n").unwrap();
-            let changed = changes_since(dir, &base).unwrap().unwrap();
+            let (changed, state) = changes_since(dir, &base).unwrap().unwrap();
+            assert_eq!(state.map(|s| s.head), repo.head);
             let names: Vec<_> = changed.iter().map(|s| s.path.as_str()).collect();
             assert_eq!(names, vec!["c.txt", "d.txt"]);
             let first = checkpoint_commits(&repo, 5).unwrap()[0].commit.clone();

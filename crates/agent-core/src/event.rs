@@ -108,6 +108,16 @@ impl Envelope {
 
 pub const TURN_CHANGES_PATHS: usize = 8;
 pub const CHANGE_RECORD_PATHS: usize = 500;
+pub const FOLDER_STATE_PATHS: usize = 200;
+
+/// How a worktree stood against the commit out in it, `head` read before `at` and the files after it; `dirty` is unknown when there were too many.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderState {
+    pub at: i64,
+    pub head: String,
+    #[serde(default)]
+    pub dirty: Option<Vec<String>>,
+}
 
 /// The files two snapshots around a turn found changed in the working tree at `toplevel`, in milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +126,8 @@ pub struct ChangeRecord {
     pub since: i64,
     pub until: i64,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<FolderState>,
 }
 
 /// Returns the text of a `TurnChanges` event.
@@ -305,6 +317,8 @@ pub enum Event {
         after: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record: Option<ChangeRecord>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unsure: bool,
     },
     DelegatedMessage {
         message_id: MessageId,

@@ -1482,6 +1482,34 @@ pub(super) fn sweep_images() {
     });
 }
 
+/// Forgets the kept work of deleted threads whose folders are all gone.
+#[cfg_attr(test, allow(dead_code))]
+fn sweep_deleted_work() {
+    glib::spawn_future_local(async {
+        let gone = store_job(|s| {
+            s.deleted_work_folders().map(|kept| {
+                kept.into_iter()
+                    .filter(|k| k.gone())
+                    .map(|k| k.key)
+                    .collect::<Vec<_>>()
+            })
+        });
+        match gone.await {
+            Some(Ok(keys)) if !keys.is_empty() => {
+                if let Err(e) =
+                    app_handle().write("forget the work of deleted threads", None, move |s| {
+                        s.forget_deleted_work(&keys)
+                    })
+                {
+                    warn!("Could not forget the work of deleted threads: {e}");
+                }
+            }
+            Some(Err(e)) => warn!("Could not read the work of deleted threads: {e}"),
+            _ => {}
+        }
+    });
+}
+
 #[cfg_attr(test, allow(dead_code))]
 const QUICK_CHECK_DELAY_S: u32 = 15;
 
@@ -1627,6 +1655,7 @@ fn open_store() -> Result<Rc<Store>, String> {
                 }
                 STORE_PATH.with(|p| *p.borrow_mut() = Some(path));
                 glib::timeout_add_seconds_local_once(IMAGE_SWEEP_DELAY_S, sweep_images);
+                glib::timeout_add_seconds_local_once(IMAGE_SWEEP_DELAY_S, sweep_deleted_work);
                 glib::timeout_add_seconds_local_once(QUICK_CHECK_DELAY_S, check_store_health);
                 return Ok(Rc::new(store));
             }
@@ -7828,10 +7857,12 @@ impl AgentTerminalWindow {
                 Some(next) => match next.base().await {
                     Some(end) => {
                         let (toplevel, from) = (base.toplevel.clone(), base.rev.clone());
+                        let folder = next.folder();
                         off_main("the turn's changes", move || {
                             crate::git::changes_between(&toplevel, &from, &end.rev)
                         })
                         .await
+                        .map(|stats| stats.map(|stats| (stats, folder)))
                     }
                     None => Ok(None),
                 },
@@ -7845,36 +7876,33 @@ impl AgentTerminalWindow {
                     imp.refresh_diff(&page);
                 }
             };
-            let stats = match read {
-                Ok(Some(stats)) => stats,
+            let (stats, end) = match read {
+                Ok(Some(read)) => read,
                 Ok(None) => return refresh(imp),
                 Err(err) => {
                     warn!("could not read the turn's changes: {err}");
                     return refresh(imp);
                 }
             };
+            let record = agent_core::event::ChangeRecord {
+                toplevel: base.toplevel.to_string_lossy().into_owned(),
+                since: turn.since(),
+                until,
+                paths: agent_kit::ownership::recorded_paths(&stats),
+                states: turn.folder().into_iter().chain(end).collect(),
+            };
+            let Some(page) = imp.page_of_thread(&thread) else {
+                return;
+            };
+            let asked = imp.attribution(&page);
+            let (stats, unsure) = asked.turn_files(record.clone(), stats).await;
             let still_open = imp
                 .with_chat(&thread, |c| Rc::ptr_eq(&c.slot, &slot))
                 .unwrap_or(false);
             let Some(session) = still_open.then(|| slot.get()).flatten() else {
                 return refresh(imp);
             };
-            let record = agent_core::event::ChangeRecord {
-                toplevel: base.toplevel.to_string_lossy().into_owned(),
-                since: turn.since(),
-                until,
-                paths: agent_kit::ownership::recorded_paths(&stats),
-            };
-            let (files, added, deleted) = crate::diff::totals(&stats);
-            let paths: Vec<String> = stats.iter().map(|s| s.path.clone()).collect();
-            session.record_turn_changes(
-                u32::try_from(files).unwrap_or(u32::MAX),
-                added,
-                deleted,
-                &paths,
-                after,
-                Some(record),
-            );
+            session.record_turn_changes(&stats, unsure, after, record);
             refresh(imp);
             let in_view = imp.selected_row_key() == Some(RowKey::Thread(thread.clone()));
             if in_view && obj.is_active() {
@@ -11087,7 +11115,7 @@ pub(super) mod tests {
         let asked = |thread: &str| Attribution {
             thread: Some(thread.to_owned()),
             session_since: Some(since),
-            visits: Vec::new(),
+            ..Attribution::default()
         };
         let context = glib::MainContext::new();
         for (key, thread, own, other) in [
@@ -11126,6 +11154,57 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(plan.changed, ["mine.rs"]);
         assert_eq!(plan.left.len(), 3);
+    }
+
+    #[test]
+    fn a_deleted_threads_files_never_become_another_threads() {
+        use super::super::ownership::{live_since, Attribution, UndoScope};
+        use crate::diff::{DiffBase, SessionStart};
+        use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, TurnState};
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+
+        if !git_or_skip() {
+            return;
+        }
+        live_since();
+        let state = tempfile::tempdir().unwrap();
+        let installed = InstalledStore::at(state.path().join("threads.db"));
+        let store = &installed.reader;
+        let tree = tempfile::tempdir().unwrap();
+        init_repo_at(tree.path(), &[("a.txt", b"a\n")]);
+        let head = git(tree.path(), &["rev-parse", "HEAD"]);
+        let folder = tree.path().to_string_lossy().into_owned();
+        let mine = store.create_thread(&folder, None).unwrap();
+        let theirs = store.create_thread(&folder, None).unwrap();
+        let since = super::super::diffs::now_ms();
+        let input = serde_json::json!({ "file_path": tree.path().join("theirs.rs") });
+        for row in [
+            Envelope::new(Event::TurnStarted { model: None }),
+            Envelope::item_started("e", ItemKind::FileChange, "Edit", Some(input), None),
+            Envelope::item_completed("e", ItemStatus::Completed, None, None),
+            Envelope::turn_completed(TurnState::Completed, None),
+        ] {
+            store.append_event(&theirs, None, &row).unwrap();
+        }
+        std::fs::write(tree.path().join("theirs.rs"), "new\n").unwrap();
+        store.delete_thread(&theirs).unwrap();
+
+        let asked = Attribution {
+            thread: Some(mine),
+            session_since: Some(since),
+            ..Attribution::default()
+        };
+        let context = glib::MainContext::new();
+        let counted = context
+            .block_on(asked.count(folder, 1, SessionStart::At(head.clone()), Vec::new()))
+            .unwrap();
+        assert_eq!(counted.map(|c| c.files), Some(0));
+        let repo = crate::git::discover(tree.path()).unwrap().unwrap();
+        let plan = agent_kit::restore::prepare(&repo, 1, &head).unwrap();
+        let (_, plan) = context
+            .block_on(asked.leave_others(repo, plan, UndoScope::Own(DiffBase::ThisTab)))
+            .unwrap();
+        assert!(plan.is_empty(), "{plan:?}");
     }
 
     #[test]
@@ -14584,86 +14663,216 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
+    /// A window with one thread's page open, and another thread in the same repository.
+    struct SharedPage {
+        window: crate::window::AgentTerminalWindow,
+        page: adw::TabPage,
+        mine: String,
+        other: String,
+        tree: tempfile::TempDir,
+        installed: InstalledStore,
+        ctx: glib::MainContext,
+        _app: crate::window::imp::test_support::TestApp,
+        _homes: [tempfile::TempDir; 2],
+    }
+
+    impl SharedPage {
+        fn open(id: &str) -> Self {
+            crate::testutil::gtk_init().unwrap();
+            crate::testutil::adw_init().unwrap();
+            crate::icons::register();
+            let config_home = tempfile::tempdir().unwrap();
+            std::env::set_var("XDG_CONFIG_HOME", config_home.path());
+            let state = tempfile::tempdir().unwrap();
+            let installed = InstalledStore::at(state.path().join("threads.db"));
+            let app = crate::window::imp::test_support::test_app(id, false);
+            CHAT_RESTORED.with(|done| done.set(true));
+            let ctx = glib::MainContext::default();
+            let window = crate::window::imp::test_support::test_window(&app, &ctx);
+            window.set_default_size(1500, 900);
+            window.present();
+            let tree = tempfile::tempdir().unwrap();
+            agent_kit::test_support::init_repo_at(tree.path(), &[("a.txt", b"a\n")]);
+            let dir = tree.path().to_string_lossy().into_owned();
+            let other = installed.reader.create_thread(&dir, None).unwrap();
+            window.imp().create_chat_thread(NewThread {
+                dir: Some(dir),
+                title: Some("mine".into()),
+                ..NewThread::new(Driver::Claude)
+            });
+            let open = || {
+                window.imp().tabs.borrow().iter().find_map(|t| {
+                    let chat = t.chat.as_ref()?;
+                    Some((chat.thread.clone(), t.page.clone()))
+                })
+            };
+            assert!(crate::testutil::pump_until(&ctx, 10, || open().is_some()));
+            let (mine, page) = open().unwrap();
+            Self {
+                window,
+                page,
+                mine,
+                other,
+                tree,
+                installed,
+                ctx,
+                _app: app,
+                _homes: [config_home, state],
+            }
+        }
+
+        fn put(&self, thread: &str, row: agent_core::event::Envelope) {
+            self.installed
+                .reader
+                .append_event(thread, None, &row)
+                .unwrap();
+        }
+
+        /// Starts a turn of both threads, the page's own with its baseline taken.
+        fn start_turns(&self) {
+            let mark = self
+                .window
+                .imp()
+                .with_chat(&self.mine, |c| {
+                    c.diffs.turn_started(false);
+                    c.diffs.turn_mark()
+                })
+                .flatten()
+                .expect("a turn");
+            assert!(self.ctx.block_on(mark.base()).is_some());
+            for thread in [&self.mine, &self.other] {
+                self.put(
+                    thread,
+                    agent_core::event::Envelope::new(Event::TurnStarted { model: None }),
+                );
+            }
+        }
+
+        fn edit(&self, thread: &str, file: &str) {
+            use agent_core::event::{Envelope, ItemKind, ItemStatus};
+            let path = self.tree.path().join(file);
+            let input = serde_json::json!({ "file_path": path });
+            self.put(
+                thread,
+                Envelope::item_started(file, ItemKind::FileChange, "Edit", Some(input), None),
+            );
+            std::fs::write(path, format!("{thread}\n")).unwrap();
+            self.put(
+                thread,
+                Envelope::item_completed(file, ItemStatus::Completed, None, None),
+            );
+        }
+
+        fn close(self) {
+            self.window.destroy();
+            crate::testutil::settle(&self.ctx);
+        }
+    }
+
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn the_changes_panel_opens_for_the_threads_own_change_and_not_for_anothers() {
         use crate::testutil::pump_until;
-        use agent_core::event::{Envelope, Event, ItemKind, ItemStatus};
-        crate::testutil::gtk_init().unwrap();
-        crate::testutil::adw_init().unwrap();
-        crate::icons::register();
-        let config_home = tempfile::tempdir().unwrap();
-        std::env::set_var("XDG_CONFIG_HOME", config_home.path());
-        let state = tempfile::tempdir().unwrap();
-        let installed = InstalledStore::at(state.path().join("threads.db"));
-        let store = &installed.reader;
-        let app = crate::window::imp::test_support::test_app("org.test.OwnChanges", false);
-        CHAT_RESTORED.with(|done| done.set(true));
-        let ctx = glib::MainContext::default();
-        let window = crate::window::imp::test_support::test_window(&app, &ctx);
-        let imp = window.imp();
-        window.set_default_size(1500, 900);
-        window.present();
-        let tree = tempfile::tempdir().unwrap();
-        agent_kit::test_support::init_repo_at(tree.path(), &[("a.txt", b"a\n")]);
-        let dir = tree.path().to_string_lossy().into_owned();
-        let other = store.create_thread(&dir, None).unwrap();
-        imp.create_chat_thread(NewThread {
-            dir: Some(dir),
-            title: Some("mine".into()),
-            ..NewThread::new(Driver::Claude)
-        });
-        let open = || {
-            imp.tabs.borrow().iter().find_map(|t| {
-                let chat = t.chat.as_ref()?;
-                Some((chat.thread.clone(), t.page.clone()))
-            })
-        };
-        assert!(pump_until(&ctx, 10, || open().is_some()));
-        let (mine, page) = open().unwrap();
+        let shared = SharedPage::open("org.test.OwnChanges");
+        let imp = shared.window.imp();
         let state = || {
-            imp.with_page_tab(&page, |t| {
+            imp.with_page_tab(&shared.page, |t| {
                 (t.diff_panel.is_shown(), t.session_stat.map(|s| s.files))
             })
             .unwrap()
         };
         assert!(!state().0, "a new thread's panel is closed");
-
-        let started = |thread: &str| {
-            let row = Envelope::new(Event::TurnStarted { model: None });
-            store.append_event(thread, None, &row).unwrap();
-        };
-        let edit = |thread: &str, file: &str| {
-            let input = serde_json::json!({ "file_path": tree.path().join(file) });
-            let begun =
-                Envelope::item_started(file, ItemKind::FileChange, "Edit", Some(input), None);
-            store.append_event(thread, None, &begun).unwrap();
-            std::fs::write(tree.path().join(file), "new\n").unwrap();
-            let done = Envelope::item_completed(file, ItemStatus::Completed, None, None);
-            store.append_event(thread, None, &done).unwrap();
-        };
-        let mark = imp
-            .with_chat(&mine, |c| {
-                c.diffs.turn_started(false);
-                c.diffs.turn_mark()
-            })
-            .flatten()
-            .expect("a turn");
-        assert!(ctx.block_on(mark.base()).is_some());
-        started(&mine);
-        started(&other);
-        edit(&other, "theirs.rs");
-        imp.refresh_session_stat(&page);
-        assert!(pump_until(&ctx, 20, || state().1.is_some()));
+        shared.start_turns();
+        shared.edit(&shared.other, "theirs.rs");
+        imp.refresh_session_stat(&shared.page);
+        assert!(pump_until(&shared.ctx, 20, || state().1.is_some()));
         assert_eq!(state(), (false, Some(0)), "another thread's change");
 
-        edit(&mine, "mine.rs");
-        imp.refresh_session_stat(&page);
-        assert!(pump_until(&ctx, 20, || state().1 != Some(0)));
+        shared.edit(&shared.mine, "mine.rs");
+        imp.refresh_session_stat(&shared.page);
+        assert!(pump_until(&shared.ctx, 20, || state().1 != Some(0)));
         assert_eq!(state(), (true, Some(1)), "its own change");
+        shared.close();
+    }
 
-        window.destroy();
-        crate::testutil::settle(&ctx);
+    #[test]
+    #[ignore = "needs a display; run alone in an isolated display"]
+    fn an_edit_after_a_commit_dated_in_the_future_is_still_the_threads() {
+        use crate::diff::{DiffBase, SessionStart};
+        let shared = SharedPage::open("org.test.FutureCommit");
+        let top = shared.tree.path();
+        std::fs::write(top.join("mine.rs"), "old\n").unwrap();
+        agent_kit::test_support::git(top, &["add", "mine.rs"]);
+        let committed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(top)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["commit", "-qm", "later"])
+            .env("GIT_COMMITTER_DATE", "4000000000 +0000")
+            .status()
+            .unwrap();
+        assert!(committed.success());
+        shared.start_turns();
+        shared.edit(&shared.mine, "mine.rs");
+        shared.edit(&shared.other, "theirs.rs");
+        let whole = crate::git::tab_diff(top, 1, DiffBase::Uncommitted, &SessionStart::NotStarted);
+        let (_, shares) =
+            shared
+                .ctx
+                .block_on(shared.window.imp().attribution(&shared.page).divided(
+                    top.to_path_buf(),
+                    DiffBase::Uncommitted,
+                    whole,
+                ));
+        assert!(shares.maybe.is_empty(), "{shares:?}");
+        assert_eq!(shares.hidden, 1);
+        shared.close();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run alone in an isolated display"]
+    fn a_turns_changed_files_line_counts_only_the_threads_own() {
+        use crate::testutil::pump_until;
+        use agent_core::event::{Envelope, TurnState};
+        let shared = SharedPage::open("org.test.TurnLine");
+        let imp = shared.window.imp();
+        let session = ChatSession::new(
+            std::boxed::Box::new(agent_core::claude::ClaudeAdapter::new()),
+            crate::testutil::open_session(
+                "/bin/false",
+                Vec::new(),
+                shared.tree.path().to_string_lossy(),
+            ),
+            shared.installed.reader.clone(),
+            shared.mine.clone(),
+            Rc::new(|_| {}),
+        );
+        imp.with_chat(&shared.mine, |c| {
+            *c.slot.session.borrow_mut() = Some(session);
+        });
+        shared.start_turns();
+        shared.edit(&shared.mine, "mine.rs");
+        shared.edit(&shared.other, "theirs.rs");
+        std::fs::write(shared.tree.path().join("odd.rs"), "?\n").unwrap();
+        for thread in [&shared.mine, &shared.other] {
+            shared.put(thread, Envelope::turn_completed(TurnState::Completed, None));
+        }
+        imp.record_turn_changes(&shared.mine);
+        let line = || {
+            shared
+                .installed
+                .reader
+                .events(&shared.mine, None, 100)
+                .unwrap()
+                .into_iter()
+                .find_map(|(_, e)| match e.event {
+                    Event::TurnChanges { files, paths, .. } => Some((files, paths)),
+                    _ => None,
+                })
+        };
+        assert!(pump_until(&shared.ctx, 20, || line().is_some()));
+        assert_eq!(line(), Some((1, vec!["mine.rs".to_owned()])));
+        shared.close();
     }
 
     /// Checks that a worktree thread keeps its worktree and profile.

@@ -3,10 +3,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use agent_core::event::FolderState;
+
 use crate::editdiff::{self, FileEdit};
 use crate::git::{
-    checkpoints_of, discover, git_raw, list_refs, snapshot_tree, take_checkpoint,
-    CheckpointOutcome, RefEntry, SnapshotOutcome, QUERY_TIMEOUT_SECS,
+    checkpoints_of, discover, folder_state, git_raw, list_refs, now_ms, snapshot_tree,
+    take_checkpoint, CheckpointOutcome, RefEntry, SnapshotOutcome, QUERY_TIMEOUT_SECS,
 };
 
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -34,6 +36,16 @@ pub fn take_turn_base(
     label: &str,
     keep_ref: bool,
 ) -> Result<Option<TurnBase>, String> {
+    Ok(take_turn_start(dir, key, label, keep_ref)?.map(|(base, _)| base))
+}
+
+/// Takes a turn's baseline and how it stands against the commit out.
+pub fn take_turn_start(
+    dir: &Path,
+    key: u64,
+    label: &str,
+    keep_ref: bool,
+) -> Result<Option<(TurnBase, Option<FolderState>)>, String> {
     let Some(repo) = discover(dir)? else {
         return Ok(None);
     };
@@ -45,6 +57,7 @@ pub fn take_turn_base(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(200));
         }
+        let at = now_ms();
         let rev = if keep_ref {
             match take_checkpoint(&repo, key, label)? {
                 CheckpointOutcome::Busy => continue,
@@ -58,7 +71,8 @@ pub fn take_turn_base(
                 SnapshotOutcome::Taken(s) => s.tree,
             }
         };
-        return Ok(Some(TurnBase { toplevel, rev }));
+        let state = folder_state(&repo, at, &rev);
+        return Ok(Some((TurnBase { toplevel, rev }, state)));
     }
     Err("Git is busy in this repository".to_owned())
 }

@@ -4,27 +4,24 @@ use std::path::{Path, PathBuf};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use agent_core::change_owner::{Owner, Range, Span};
+use agent_core::event::{ChangeRecord, FolderState};
 use agent_kit::ownership::{self as owned, Floors, Judge, Shares, Visit};
 use agent_kit::restore::{self, RestorePlan};
-use agent_kit::store::ownership::{WorkAsk, WorkHistory};
+pub(super) use agent_kit::store::ownership::live_since;
+use agent_kit::store::ownership::{Work, WorkAsk, WorkHistory, WorkRow};
 
 use super::diffs::{now_ms, ThreadDiffs, WorktreeFrom};
 use super::threads::{off_main, store_job};
-use crate::diff::DiffBase;
+use crate::diff::{DiffBase, FileStat};
 use crate::git::{DiffOutcome, SessionStat, TabDiff};
 
-/// When this run of the app began, in milliseconds: a turn from before it is no longer running.
-pub(super) fn live_since() -> i64 {
-    static LIVE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *LIVE.get_or_init(now_ms)
-}
-
-/// What a page needs to say whose its changes are: its thread, when its session began and the agents in terminal pages.
+/// What a page needs to say whose its changes are: its thread, when its session began, the agents in terminal pages and how its folder stood when its latest turn started.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Attribution {
     pub thread: Option<String>,
     pub session_since: Option<i64>,
     pub visits: Vec<Visit>,
+    pub states: Vec<FolderState>,
 }
 
 /// One diff's place and time, measured before its evidence is read.
@@ -121,10 +118,18 @@ impl Attribution {
         match base {
             DiffBase::ThisTab => {}
             DiffBase::LastTurn => {
-                measured.since = owned::commit_time(&measured.toplevel, from).unwrap_or(i64::MIN);
+                match owned::checkpoint_time(&measured.toplevel, from)? {
+                    Some(since) => measured.since = since,
+                    None => {
+                        measured.since = 0;
+                        measured.floors = Some(owned::floors(&measured.toplevel, from)?);
+                    }
+                }
                 measured.from_turn = true;
                 if let Some(to) = to {
-                    measured.until = owned::commit_time(&measured.toplevel, to)? + 999;
+                    measured.until = owned::checkpoint_time(&measured.toplevel, to)?
+                        .ok_or("The turn's end has no known time")?
+                        + 999;
                 }
             }
             DiffBase::Uncommitted | DiffBase::TargetBranch => {
@@ -152,15 +157,18 @@ impl Attribution {
         let mut range = Range {
             since: measured.since,
             until: measured.until,
+            settled: i64::MIN,
             started,
         };
-        if measured.from_turn {
+        if measured.from_turn && measured.floors.is_none() {
             range = range.from_turn_start(&evidence.own);
         }
         Judge {
             evidence: Some(evidence),
             range,
-            floors: measured.floors,
+            floors: measured
+                .floors
+                .map(|f| f.seen(&measured.toplevel, history, &self.states)),
         }
     }
 
@@ -231,6 +239,7 @@ impl Attribution {
                 Some((since, until)) => Range {
                     since,
                     until,
+                    settled: i64::MIN,
                     started: since,
                 }
                 .from_turn_start(&evidence.own),
@@ -238,7 +247,7 @@ impl Attribution {
             },
             DiffBase::Uncommitted | DiffBase::TargetBranch => {
                 match owned::floors(toplevel, from) {
-                    Ok(found) => floors = Some(found),
+                    Ok(found) => floors = Some(found.seen(toplevel, history, &[])),
                     Err(e) => {
                         tracing::warn!("Could not date the changes: {e}");
                         return Judge::unknown();
@@ -247,6 +256,7 @@ impl Attribution {
                 Range {
                     since: 0,
                     until: i64::MAX,
+                    settled: i64::MIN,
                     started: self.started(history),
                 }
             }
@@ -336,6 +346,43 @@ impl Attribution {
             Ok((repo, plan))
         })
         .await
+    }
+
+    /// The files of `stats` a turn of the thread's own changed, as `record` kept it, and whether any other may be; blocking work off the main thread.
+    pub async fn turn_files(
+        &self,
+        record: ChangeRecord,
+        stats: Vec<FileStat>,
+    ) -> (Vec<FileStat>, bool) {
+        if stats.is_empty() {
+            return (stats, false);
+        }
+        let Some(mut history) = self.history(record.since, false).await else {
+            return (Vec::new(), true);
+        };
+        let me = self.clone();
+        off_main("reading who changed the files", move || {
+            let toplevel = PathBuf::from(&record.toplevel);
+            let range = Range {
+                until: record.until,
+                ..Range::from(record.since)
+            };
+            if let Some(own) = history.own.first_mut() {
+                own.rows.push(WorkRow {
+                    at: record.until,
+                    work: Work::Changes(record),
+                });
+            }
+            let evidence = owned::evidence(&toplevel, &history, &me.visits, live_since(), true);
+            let judge = Judge {
+                evidence: Some(evidence),
+                range,
+                floors: None,
+            };
+            Ok(judge.sort(stats))
+        })
+        .await
+        .unwrap_or((Vec::new(), true))
     }
 
     /// Counts the thread's own changes in the page's folder and its other worktrees; `None` while that cannot be said.
@@ -457,16 +504,25 @@ pub(super) enum UndoScope {
 impl super::AgentTerminalWindow {
     /// What says whose the changes of `page` are.
     pub(super) fn attribution(&self, page: &adw::TabPage) -> Attribution {
-        let (thread, session_since) = self
+        let (thread, session_since, states) = self
             .with_page_tab(page, |t| match &t.chat {
-                Some(chat) => (Some(chat.thread.clone()), chat.diffs.session_since()),
-                None => (None, Some(epoch_ms(t.started_at))),
+                Some(chat) => (
+                    Some(chat.thread.clone()),
+                    chat.diffs.session_since(),
+                    chat.diffs
+                        .turn_mark()
+                        .and_then(|turn| turn.folder())
+                        .into_iter()
+                        .collect(),
+                ),
+                None => (None, Some(epoch_ms(t.started_at)), Vec::new()),
             })
             .unwrap_or_default();
         Attribution {
             thread,
             session_since,
             visits: self.agent_visits(page),
+            states,
         }
     }
 

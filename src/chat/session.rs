@@ -1167,28 +1167,28 @@ impl ChatSession {
         self.inner.notice(text);
     }
 
-    /// Records what a finished turn changed in the repository.
+    /// Records the files a finished turn of the thread changed, whether others may be its own too, and what changed in the whole repository.
     pub fn record_turn_changes(
         &self,
-        files: u32,
-        added: u64,
-        deleted: u64,
-        paths: &[String],
+        own: &[agent_kit::diff::FileStat],
+        unsure: bool,
         after: Option<String>,
-        record: Option<agent_core::event::ChangeRecord>,
+        record: agent_core::event::ChangeRecord,
     ) {
-        let paths = paths
+        let (files, added, deleted) = agent_kit::diff::totals(own);
+        let paths = own
             .iter()
             .take(agent_core::event::TURN_CHANGES_PATHS)
-            .map(|p| agent_core::redact::redact(p))
+            .map(|s| agent_core::redact::redact(&s.path))
             .collect();
         self.inner.emit(Envelope::new(Event::TurnChanges {
-            files,
+            files: u32::try_from(files).unwrap_or(u32::MAX),
             added,
             deleted,
             paths,
             after,
-            record,
+            record: Some(record),
+            unsure,
         }));
     }
 

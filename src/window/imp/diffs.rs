@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use agent_core::event::FolderState;
 use agent_kit::filediff::{self, TurnBase};
 use gtk4::glib;
 use tracing::{info, warn};
@@ -34,6 +35,7 @@ struct BaseSlot {
     state: RefCell<BaseState>,
     next: RefCell<Option<Rc<BaseSlot>>>,
     at: Cell<i64>,
+    folder: RefCell<Option<FolderState>>,
 }
 
 /// One turn, held after it ends.
@@ -50,6 +52,11 @@ impl TurnMark {
     /// When the turn started, in milliseconds.
     pub(super) fn since(&self) -> i64 {
         self.0.at.get()
+    }
+
+    /// How the folder stood against its commit when the turn started, once known.
+    pub(super) fn folder(&self) -> Option<FolderState> {
+        self.0.folder.borrow().clone()
     }
 
     /// The turn that started after this one, if one has.
@@ -296,11 +303,14 @@ impl ThreadDiffs {
         let (dir, key, label) = (self.dir.clone(), self.key, self.label.clone());
         glib::MainContext::default().spawn_local(async move {
             let taken = gtk4::gio::spawn_blocking(move || {
-                filediff::take_turn_base(Path::new(&dir), key, &label, keep_ref)
+                filediff::take_turn_start(Path::new(&dir), key, &label, keep_ref)
             })
             .await;
             let state = match taken {
-                Ok(Ok(Some(base))) => BaseState::Ready(base),
+                Ok(Ok(Some((base, folder)))) => {
+                    *slot.folder.borrow_mut() = folder;
+                    BaseState::Ready(base)
+                }
                 Ok(Ok(None)) => BaseState::Unavailable,
                 Ok(Err(why)) => {
                     warn!("could not record the pre-turn state: {why}");

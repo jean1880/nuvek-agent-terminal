@@ -346,6 +346,7 @@ mod tests {
             paths: vec!["src/a.rs".into()],
             after: None,
             record: None,
+            unsure: false,
         };
         let said = announce(&changes(3), &cx(true)).unwrap();
         assert_eq!(said.text, "3 files changed.");

@@ -1647,6 +1647,7 @@ impl Store {
     }
 
     fn init(conn: Connection, allow_upgrade: bool) -> Result<Self> {
+        ownership::live_since();
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate_with(&conn, allow_upgrade)?;
@@ -2231,6 +2232,7 @@ impl Store {
     pub fn delete_thread(&self, thread: &str) -> Result<()> {
         let tx = self.write_txn()?;
         let delegated = self.spend_delegated_before_delete(thread)?;
+        let places = self.work_places()?;
         let hidden = self.release_delegation_for_delete(thread)?;
         let all: Vec<&str> = std::iter::once(thread)
             .chain(hidden.iter().map(String::as_str))
@@ -2238,6 +2240,7 @@ impl Store {
         self.fold_spend_for_delete(&all, &delegated, &local_day)?;
         let mut folders: Vec<String> = Vec::new();
         for t in &all {
+            self.keep_deleted_work(t, &places)?;
             let cwd: Option<String> = self
                 .conn
                 .query_row("SELECT cwd FROM threads WHERE id = ?1", params![t], |r| {
@@ -3839,8 +3842,9 @@ impl TranscriptFold {
                     deleted,
                     paths,
                     after,
+                    unsure,
                     ..
-                } if options.keep_notices => {
+                } if options.keep_notices && !(*unsure && *files == 0) => {
                     let mut text = agent_core::event::turn_changes_text(*files, *added, *deleted);
                     if !paths.is_empty() {
                         text.push_str(": ");
@@ -6087,6 +6091,7 @@ mod tests {
                 paths: vec![path.to_owned()],
                 after: Some(after.to_owned()),
                 record: None,
+                unsure: false,
             })
         };
         let a2 = [
@@ -6124,7 +6129,7 @@ mod tests {
     fn a_turns_changes_are_exported_as_a_notice_naming_its_files() {
         let s = store();
         let t = s.create_thread("/", None).expect("t");
-        let changes = |files, paths: &[&str]| {
+        let line = |files, paths: &[&str], unsure| {
             Envelope::new(Event::TurnChanges {
                 files,
                 added: 4,
@@ -6132,8 +6137,12 @@ mod tests {
                 paths: paths.iter().map(|p| (*p).to_owned()).collect(),
                 after: None,
                 record: None,
+                unsure,
             })
         };
+        let changes = |files, paths: &[&str]| line(files, paths, false);
+        s.append_event(&t, None, &line(0, &[], true))
+            .expect("unsure");
         s.append_event(&t, None, &changes(2, &["a.rs", "b.rs"]))
             .expect("two");
         s.append_event(&t, None, &changes(10, &["c.rs"]))

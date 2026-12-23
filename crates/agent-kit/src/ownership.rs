@@ -1,11 +1,14 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use agent_core::change_owner::{owner, Evidence, Owner, Party, Range, Recorded, Span};
-use agent_core::event::CHANGE_RECORD_PATHS;
+use agent_core::event::{FolderState, CHANGE_RECORD_PATHS};
 
 use crate::diff::{split_by_file, FileStat};
-use crate::git::{discover, git_raw, TabDiff, QUERY_TIMEOUT_SECS, SNAPSHOT_TIMEOUT_SECS};
+use crate::git::{
+    discover, git_raw, TabDiff, AUTHOR_EMAIL, QUERY_TIMEOUT_SECS, SNAPSHOT_TIMEOUT_SECS,
+};
 use crate::session_worktrees::{edited_paths, item_base};
 use crate::store::ownership::{ThreadWork, Work, WorkHistory};
 
@@ -106,12 +109,29 @@ struct Open {
     here: bool,
 }
 
+/// Adds a finished edit of `files` to `party`, the turn it was made in then working here.
+fn add_edits(
+    party: &mut Party,
+    open: &mut Option<Open>,
+    files: Vec<String>,
+    since: i64,
+    until: i64,
+) {
+    if let Some(turn) = open.as_mut().filter(|_| !files.is_empty()) {
+        turn.here = true;
+    }
+    for file in files {
+        let edits = party.edits.entry(file).or_default();
+        edits.push(Span { since, until });
+    }
+}
+
 /// Adds what one thread did in `place` to `party`, a turn from before `live_since` ending with the app that ran it.
 fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_since: i64) {
     party.known_since = party.known_since.max(work.whole_from);
     let mut cwd = work.folder.clone();
     let mut inside = cwd.as_deref().is_some_and(|c| place.dir(c).is_some());
-    let mut edits: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut edits: HashMap<&str, (i64, Vec<String>)> = HashMap::new();
     let mut last = i64::MIN;
     let mut previous = i64::MIN;
     let mut bounded = false;
@@ -176,18 +196,16 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
                     .iter()
                     .filter_map(|p| place.file(p))
                     .collect();
-                edits.insert(item, files);
+                edits.insert(item, (row.at, files));
             }
             Work::Done { item, completed } => {
-                let files = edits.remove(item.as_str()).unwrap_or_default();
-                if *completed && !files.is_empty() {
-                    if let Some(turn) = &mut open {
-                        turn.here = true;
-                    }
-                    for file in files {
-                        party.edits.entry(file).or_default().push(row.at);
-                    }
+                if let Some((since, files)) = edits.remove(item.as_str()).filter(|_| *completed) {
+                    add_edits(party, &mut open, files, since, row.at);
                 }
+            }
+            Work::Edited { since, paths } => {
+                let files = paths.iter().filter_map(|p| place.file(p)).collect();
+                add_edits(party, &mut open, files, *since, row.at);
             }
             Work::Changes(record) => {
                 if place.is(Path::new(&record.toplevel)) {
@@ -198,6 +216,11 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
                     party.turns.push(span);
                     party.records.push(Recorded {
                         span,
+                        begun: record
+                            .states
+                            .first()
+                            .map_or(record.since, |s| s.at.saturating_add(1)),
+                        seen: record.states.last().map_or(record.until, |s| s.at),
                         paths: record.paths.iter().cloned().collect(),
                     });
                 }
@@ -208,7 +231,8 @@ fn add_thread(party: &mut Party, place: &mut Place, work: &ThreadWork, live_sinc
     if !bounded && open.is_some() && work.rows.is_empty() {
         open = None;
     }
-    let running = open.is_some_and(|t| t.since >= live_since) || work.last_at >= live_since;
+    let running =
+        !work.gone && open.is_some_and(|t| t.since >= live_since || work.last_at >= live_since);
     let until = if running { i64::MAX } else { work.last_at };
     close(party, &mut open, until);
 }
@@ -244,25 +268,100 @@ pub fn evidence(
     found
 }
 
-/// When each file was last committed, in milliseconds: work from before then is not in a diff against that commit.
+/// The commits a diff's left side holds and the files each changed, with the states the worktree was seen in.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Floors {
-    files: HashMap<String, i64>,
-    unseen: i64,
+    commits: HashMap<String, usize>,
+    parents: Vec<Vec<String>>,
+    files: HashMap<String, Vec<usize>>,
+    cut: bool,
+    seen: Vec<Seen>,
+}
+
+/// A worktree's state at one time, with which of the commits its own had behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    state: FolderState,
+    reach: Arc<Vec<bool>>,
 }
 
 impl Floors {
-    /// From when work on the file known by `names` counts.
-    fn of(&self, names: &[&str]) -> i64 {
-        names
+    /// From when work on the file known by `names` may be in the diff, and from when it certainly is.
+    fn of(&self, names: &[&str]) -> (i64, i64) {
+        let touched: Vec<usize> = names
             .iter()
-            .map(|n| self.files.get(*n).copied().unwrap_or(self.unseen))
+            .filter_map(|n| self.files.get(*n))
+            .flatten()
+            .copied()
+            .collect();
+        let clean = |seen: &&Seen| {
+            let dirty = seen.state.dirty.as_ref();
+            dirty.is_some_and(|d| !names.iter().any(|n| d.iter().any(|p| p == n)))
+        };
+        let since = self
+            .seen
+            .iter()
+            .filter(clean)
+            .map(|s| s.state.at.saturating_add(1))
             .max()
-            .unwrap_or(self.unseen)
+            .unwrap_or(0);
+        let settled = if touched.is_empty() && !self.cut {
+            i64::MIN
+        } else {
+            self.seen
+                .iter()
+                .filter(|s| touched.iter().all(|c| s.reach[*c]))
+                .map(|s| s.state.at)
+                .min()
+                .unwrap_or(i64::MAX)
+        };
+        (since, settled)
+    }
+
+    /// The floors with the states `history` recorded of the worktree at `toplevel` and `live` ones; blocking.
+    pub fn seen(mut self, toplevel: &Path, history: &WorkHistory, live: &[FolderState]) -> Self {
+        let place = Place::new(toplevel);
+        let stored = history
+            .own
+            .iter()
+            .chain(&history.others)
+            .flat_map(|w| &w.rows)
+            .filter_map(|row| match &row.work {
+                Work::Changes(record) if place.is(Path::new(&record.toplevel)) => Some(record),
+                _ => None,
+            })
+            .flat_map(|record| &record.states);
+        let mut reaches: HashMap<&str, Arc<Vec<bool>>> = HashMap::new();
+        for state in stored.chain(live) {
+            let Some(start) = self.commits.get(&state.head) else {
+                continue;
+            };
+            let reach = reaches
+                .entry(&state.head)
+                .or_insert_with(|| Arc::new(self.reach(*start)))
+                .clone();
+            self.seen.push(Seen {
+                state: state.clone(),
+                reach,
+            });
+        }
+        self
+    }
+
+    /// Which commits are `start` or behind it.
+    fn reach(&self, start: usize) -> Vec<bool> {
+        let mut found = vec![false; self.parents.len()];
+        let mut next = vec![start];
+        while let Some(at) = next.pop() {
+            if !std::mem::replace(&mut found[at], true) {
+                next.extend(self.parents[at].iter().filter_map(|p| self.commits.get(p)));
+            }
+        }
+        found
     }
 }
 
-/// When each file of the worktree at `toplevel` was last committed up to `rev`; blocking.
+/// The commits up to `rev` of the worktree at `toplevel`, at most a fixed number; blocking.
 pub fn floors(toplevel: &Path, rev: &str) -> Result<Floors, String> {
     let Some(repo) = discover(toplevel)? else {
         return Ok(Floors::default());
@@ -275,12 +374,14 @@ pub fn floors(toplevel: &Path, rev: &str) -> Result<Floors, String> {
         &repo.toplevel,
         [
             "log",
+            "--topo-order",
             "-n",
             &count,
             "-z",
+            "-c",
             "--no-renames",
             "--name-only",
-            "--format=%x01%ct",
+            "--format=%x01%H %P",
             rev,
             "--",
         ],
@@ -290,47 +391,51 @@ pub fn floors(toplevel: &Path, rev: &str) -> Result<Floors, String> {
     Ok(parse_floors(&log, MAX_FLOOR_COMMITS))
 }
 
-/// Reads a NUL-separated log of commit times and names, a log of `cap` commits taken as cut short.
+/// Reads a NUL-separated log of commits, their parents and names, a log of `cap` commits taken as cut short.
 fn parse_floors(log: &[u8], cap: usize) -> Floors {
     let mut found = Floors::default();
-    let mut at = 0;
-    let mut commits = 0;
-    let mut oldest = i64::MAX;
     for field in log.split(|b| *b == 0) {
         let field = String::from_utf8_lossy(field);
         let name = field.trim_start_matches('\n');
-        if let Some(time) = name.strip_prefix('\u{1}') {
-            let seconds: i64 = time.trim().parse().unwrap_or(0);
-            at = seconds.saturating_mul(1000).saturating_add(1000);
-            oldest = oldest.min(at);
-            commits += 1;
-        } else if !name.is_empty() {
-            let known = found.files.entry(name.to_owned()).or_insert(at);
-            *known = (*known).max(at);
+        if let Some(ids) = name.strip_prefix('\u{1}') {
+            let mut ids = ids.split_whitespace().map(str::to_owned);
+            let commit = ids.next().unwrap_or_default();
+            found.commits.insert(commit, found.parents.len());
+            found.parents.push(ids.collect());
+        } else if let Some(commit) = found
+            .parents
+            .len()
+            .checked_sub(1)
+            .filter(|_| !name.is_empty())
+        {
+            let files = found.files.entry(name.to_owned()).or_default();
+            files.push(commit);
         }
     }
-    if commits >= cap {
-        found.unseen = oldest;
-    }
+    found.cut = found.parents.len() >= cap;
     found
 }
 
-/// When commit `rev` was made, in milliseconds, its second's start; blocking.
-pub fn commit_time(toplevel: &Path, rev: &str) -> Result<i64, String> {
+/// When this app made commit `rev`, in milliseconds, its second's start; `None` for anyone else's; blocking.
+pub fn checkpoint_time(toplevel: &Path, rev: &str) -> Result<Option<i64>, String> {
     if !crate::filediff::is_object_id(rev) {
         return Err(format!("Not a recorded state: {rev:?}"));
     }
     let out = git_raw(
         toplevel,
-        ["log", "-1", "--format=%ct", rev, "--"],
+        ["log", "-1", "--format=%ct %ce", rev, "--"],
         &[],
         QUERY_TIMEOUT_SECS,
     )?;
-    let seconds: i64 = String::from_utf8_lossy(&out)
-        .trim()
+    let line = String::from_utf8_lossy(&out);
+    let (seconds, by) = line.trim().split_once(' ').unwrap_or_default();
+    if by != AUTHOR_EMAIL {
+        return Ok(None);
+    }
+    let seconds: i64 = seconds
         .parse()
         .map_err(|_| format!("git gave no time for {rev}"))?;
-    Ok(seconds.saturating_mul(1000))
+    Ok(Some(seconds.saturating_mul(1000)))
 }
 
 /// The names a turn's record keeps: every changed file's, a renamed one's old name too, at most a fixed number.
@@ -368,7 +473,7 @@ impl Judge {
         };
         let mut range = self.range;
         if let Some(floors) = &self.floors {
-            range.since = floors.of(names);
+            (range.since, range.settled) = floors.of(names);
         }
         owner(names, range, evidence)
     }
@@ -387,6 +492,20 @@ impl Judge {
         }
         self.evidence.as_ref()?;
         Some(stats.into_iter().filter(|s| self.of(s).is_own()).collect())
+    }
+}
+
+impl Judge {
+    /// The files of `stats` that are the thread's, and whether any of the rest may be.
+    pub fn sort(&self, stats: Vec<FileStat>) -> (Vec<FileStat>, bool) {
+        let mut unsure = false;
+        let own = stats.into_iter().filter(|stat| {
+            let owner = self.of(stat);
+            unsure |= owner == Owner::Uncertain;
+            owner.is_own()
+        });
+        let own = own.collect();
+        (own, unsure)
     }
 }
 
@@ -448,6 +567,7 @@ mod tests {
             folder: Some(folder.to_path_buf()),
             last_at: rows.last().map_or(0, |(at, _)| *at),
             whole_from: i64::MIN,
+            gone: false,
             rows: rows
                 .into_iter()
                 .map(|(at, work)| WorkRow { at, work })
@@ -521,7 +641,7 @@ mod tests {
         assert_eq!(party.turns, [span(10, 20)]);
         assert_eq!(
             party.edits,
-            HashMap::from([("sub/a.rs".to_owned(), vec![12])])
+            HashMap::from([("sub/a.rs".to_owned(), vec![span(11, 12)])])
         );
         let visits = thread(
             Path::new("/elsewhere"),
@@ -629,6 +749,7 @@ mod tests {
                 since: 10,
                 until: 20,
                 paths: vec!["gen.rs".into()],
+                states: Vec::new(),
             })
         };
         let rows = vec![(20, record(top)), (21, record(Path::new("/elsewhere")))];
@@ -644,32 +765,74 @@ mod tests {
         assert_eq!(found.others.turns, [span(1, 2)]);
     }
 
+    fn state(at: i64, head: &str, dirty: &[&str]) -> FolderState {
+        FolderState {
+            at,
+            head: head.into(),
+            dirty: Some(dirty.iter().map(|d| (*d).to_owned()).collect()),
+        }
+    }
+
+    fn seen(floors: &Floors, states: &[FolderState]) -> Floors {
+        let none = history(Vec::new(), Vec::new());
+        floors.clone().seen(Path::new("/w"), &none, states)
+    }
+
+    const LOG: &[u8] = b"\x01c3 c2\0\na.rs\0\0\x01c2 c1\0\nb.rs\0\0\x01c1 \0\na.rs\0b.rs\0";
+
     #[test]
-    fn floors_are_each_files_last_commit() {
-        let log = b"\x01300\0\na.rs\0\0\x01200\0\na.rs\0b.rs\0";
-        let whole = parse_floors(log, 3);
-        assert_eq!(whole.of(&["a.rs"]), 301_000);
-        assert_eq!(whole.of(&["b.rs"]), 201_000);
-        assert_eq!(whole.of(&["new.rs"]), 0, "never committed");
-        assert_eq!(whole.of(&["new.rs", "b.rs"]), 201_000);
-        assert_eq!(parse_floors(log, 2).of(&["old.rs"]), 201_000, "log cut");
+    fn a_file_counts_from_when_it_was_last_seen_as_committed() {
+        let floors = parse_floors(LOG, 4);
+        assert_eq!(floors.of(&["a.rs"]), (0, i64::MAX), "nothing recorded");
+        assert_eq!(floors.of(&["new.rs"]), (0, i64::MIN), "never committed");
+        let states = [state(100, "c2", &["a.rs"]), state(200, "c3", &["b.rs"])];
+        let floors = seen(&floors, &states);
+        assert_eq!(floors.of(&["a.rs"]), (201, 200));
+        assert_eq!(floors.of(&["b.rs"]), (101, 100));
+        assert_eq!(floors.of(&["a.rs", "b.rs"]), (0, 200));
+        let elsewhere = seen(&parse_floors(LOG, 4), &[state(300, "other", &[])]);
+        assert_eq!(elsewhere.of(&["a.rs"]), (0, i64::MAX));
+        let cut = parse_floors(LOG, 3);
+        assert_eq!(cut.of(&["old.rs"]), (0, i64::MAX), "log cut");
+        let unknown = FolderState {
+            dirty: None,
+            ..state(200, "c3", &[])
+        };
+        let unknown = seen(&parse_floors(LOG, 4), &[unknown]);
+        assert_eq!(unknown.of(&["a.rs"]), (0, 200), "too many files to say");
     }
 
     #[test]
-    fn floors_and_times_are_read_from_git() {
+    fn a_folders_state_and_commits_are_read_from_git_whatever_their_dates() {
         if !git_or_skip() {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
         init_repo_at(tmp.path(), &[("a.txt", b"a\n"), ("sub/b.txt", b"b\n")]);
         let head = git(tmp.path(), &["rev-parse", "HEAD"]);
-        let at = commit_time(tmp.path(), &head).unwrap();
-        assert!(at > 0);
-        let found = floors(tmp.path(), &head).unwrap();
-        assert_eq!(found.of(&["a.txt"]), at + 1000);
-        assert_eq!(found.of(&["sub/b.txt"]), at + 1000);
-        assert_eq!(found.of(&["new.txt"]), 0);
-        assert!(commit_time(tmp.path(), "--output=x").is_err());
+        std::fs::write(tmp.path().join("a.txt"), "changed\n").unwrap();
+        std::fs::write(tmp.path().join("new.txt"), "new\n").unwrap();
+        let (_, state) = crate::filediff::take_turn_start(tmp.path(), 9, "t", true)
+            .unwrap()
+            .unwrap();
+        let state = state.unwrap();
+        assert_eq!(state.head, head);
+        assert_eq!(
+            state.dirty,
+            Some(vec!["a.txt".to_owned(), "new.txt".to_owned()])
+        );
+        let floors = seen(
+            &floors(tmp.path(), &head).unwrap(),
+            std::slice::from_ref(&state),
+        );
+        assert_eq!(floors.of(&["a.txt"]), (0, state.at));
+        assert_eq!(floors.of(&["sub/b.txt"]), (state.at + 1, state.at));
+        assert_eq!(floors.of(&["new.txt"]), (0, i64::MIN));
+        assert_eq!(checkpoint_time(tmp.path(), &head), Ok(None));
+        let refname = crate::git::checkpoint_ref(9, 1);
+        let taken = git(tmp.path(), &["rev-parse", &refname]);
+        assert!(checkpoint_time(tmp.path(), &taken).unwrap().is_some());
+        assert!(checkpoint_time(tmp.path(), "--output=x").is_err());
     }
 
     fn diff(paths: &[&str]) -> TabDiff {
@@ -692,7 +855,7 @@ mod tests {
             turns: vec![span(since, until)],
             edits: paths
                 .iter()
-                .map(|(p, at)| ((*p).to_owned(), vec![*at]))
+                .map(|(p, at)| ((*p).to_owned(), vec![span(*at, *at)]))
                 .collect(),
             ..Party::default()
         };
@@ -723,6 +886,9 @@ mod tests {
         assert_eq!(kept.undo_to, None, "nothing here is this thread's alone");
         let own = two_threads().own(all.iter().map(|p| stat(p)).collect());
         assert_eq!(own.map(|o| o.len()), Some(2));
+        let (own, unsure) = two_threads().sort(all.iter().map(|p| stat(p)).collect());
+        assert_eq!((own.len(), unsure), (2, true));
+        assert_eq!(two_threads().sort(vec![stat("theirs")]), (vec![], false));
     }
 
     #[test]
@@ -737,14 +903,20 @@ mod tests {
     }
 
     #[test]
-    fn a_file_counts_only_from_its_last_commit() {
+    fn work_from_before_a_file_was_seen_as_committed_is_left_out() {
         let mut judge = two_threads();
-        judge.floors = Some(Floors {
-            files: HashMap::from([("mine".to_owned(), 115)]),
-            unseen: 0,
-        });
+        let log = b"\x01c1 \0\nmine\0both\0";
+        judge.floors = Some(seen(
+            &parse_floors(log, 4),
+            &[state(115, "c1", &["both"]), state(130, "c1", &["mine"])],
+        ));
         assert_eq!(judge.owner(&["mine"]), Owner::Uncertain);
+        assert_eq!(judge.owner(&["both"]), Owner::Other);
+        let dirty = state(115, "c1", &["both"]);
+        judge.floors = Some(seen(&parse_floors(log, 4), &[dirty]));
         assert_eq!(judge.owner(&["both"]), Owner::Shared);
+        judge.floors = Some(parse_floors(log, 4));
+        assert_eq!(judge.owner(&["both"]), Owner::Uncertain);
     }
 
     #[test]

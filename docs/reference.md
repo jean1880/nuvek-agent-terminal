@@ -589,9 +589,20 @@ changes, its sub-agents' included, whatever the base:
 
 A thread alone in its folder has everything that changed there, as before. Whose a file is comes
 from the stored conversations, so it is the same after a restart. An agent in a terminal page
-counts as another thread while it is printing; other programs, a deleted thread's turns and
-agents started outside the app are not known. When the conversations cannot be read, the panel
+counts as another thread while it is printing; other programs and agents started outside the app
+are not known. On **Uncommitted** and **Target branch**, work that may already be in a commit is
+not taken for certain, whatever the commit's date: next to another thread's work, such a file is
+in **May be from another thread**.
+
+Deleting a thread keeps a small record of its work, so its files never become another thread's:
+the folder, the times of its turns and edits and the names of the files, never what was written.
+The newest 200 are kept, and one goes once its folders are gone. It is in the thread store, so
+uninstalling with your data removes it too. When the conversations cannot be read, the panel
 says so and calls no file the thread's.
+
+The **Changed … files** line at the end of a turn counts and names only the thread's own files
+too. A turn whose changes may all be another thread's has no line. Lines from before this keep
+the numbers they were stored with.
 
 **Other worktrees.** A worktree of the repository has a section here when the thread or one of its
 sub-agents works in it, edited a file in it or created it. Other worktrees of the same repository

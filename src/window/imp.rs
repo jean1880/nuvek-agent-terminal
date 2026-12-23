@@ -10,6 +10,7 @@ mod editor_prefs;
 mod environment_review;
 mod fork_compare;
 mod merge;
+mod ownership;
 mod pack_animation;
 mod panel_resize;
 use panel_resize::PanelWidth;
@@ -704,6 +705,13 @@ fn note_session_worktrees(
     )],
     child: gtk4::Widget,
 ) {
+    use agent_core::session_worktrees::Source;
+    diffs.note_made(
+        found
+            .iter()
+            .filter(|(w, _)| w.sources.contains(&Source::Created))
+            .map(|(w, _)| w.path.clone()),
+    );
     let before = diffs.known_worktrees().len();
     diffs.note_worktrees(
         found
@@ -733,42 +741,57 @@ fn note_session_worktrees(
     });
 }
 
-/// One other worktree of a session with its first baseline and its last finished turn's start and end trees.
+/// One other worktree of a session with its first baseline, its last finished turn's start and end trees, and when they were taken.
 type OtherWorktree = (
     agent_core::session_worktrees::SessionWorktree,
     Option<String>,
     Option<(String, String)>,
+    ownership::SectionTimes,
 );
 
-/// Diffs each of the session's other worktrees for `base` against its own baseline; blocking.
+/// Diffs each of the session's other worktrees for `base` against its own baseline, divided by whose each file is; blocking.
 fn diff_others(
     own: &std::path::Path,
     others: Vec<OtherWorktree>,
     base: crate::diff::DiffBase,
+    asked: &ownership::Attribution,
+    history: Option<&agent_kit::store::ownership::WorkHistory>,
 ) -> Vec<super::diff_panel::WorktreeSection> {
     others
         .into_iter()
-        .map(|(worktree, baseline, last_turn)| {
+        .map(|(worktree, baseline, last_turn, times)| {
             let detail = worktree
                 .sources
                 .first()
                 .map(agent_core::session_worktrees::source_words)
                 .unwrap_or_default()
                 .to_owned();
+            let mut shares = agent_kit::ownership::Shares::default();
+            let outcome = agent_kit::git::worktree_diff(
+                &worktree.path,
+                base,
+                baseline.as_deref(),
+                last_turn
+                    .as_ref()
+                    .map(|(from, to)| (from.as_str(), to.as_str())),
+            )
+            .map(|outcome| match outcome {
+                crate::git::DiffOutcome::Ready(diff) if !diff.stats.is_empty() => {
+                    let (diff, found) =
+                        asked.divide_section(history, &worktree.path, base, times, diff);
+                    shares = found;
+                    crate::git::DiffOutcome::Ready(diff)
+                }
+                other => other,
+            });
             super::diff_panel::WorktreeSection {
                 title: agent_core::session_worktrees::label(&worktree, own),
                 detail,
-                outcome: agent_kit::git::worktree_diff(
-                    &worktree.path,
-                    base,
-                    baseline.as_deref(),
-                    last_turn
-                        .as_ref()
-                        .map(|(from, to)| (from.as_str(), to.as_str())),
-                ),
+                outcome,
                 merge: section_merge(&worktree.path),
                 git_dir: section_git_dir(&worktree.path),
                 path: worktree.path,
+                shares,
             }
         })
         .collect()
@@ -799,26 +822,6 @@ fn section_merge(path: &std::path::Path) -> Option<super::diff_panel::SectionMer
         base,
         main_toplevel: main,
     })
-}
-
-/// Adds each other worktree's count since its baseline to the own folder's, `None` when any count is unknown; blocking.
-fn add_other_stats(
-    own: Option<crate::git::SessionStat>,
-    others: &[(std::path::PathBuf, String)],
-) -> Option<crate::git::SessionStat> {
-    let mut total = own?;
-    for (path, baseline) in others {
-        if !path.exists() {
-            continue;
-        }
-        let stat = agent_kit::git::worktree_stat(path, baseline).ok()??;
-        total = crate::git::SessionStat {
-            files: total.files + stat.files,
-            added: total.added + stat.added,
-            deleted: total.deleted + stat.deleted,
-        };
-    }
-    Some(total)
 }
 
 /// Finds the repository the files a thread's edits touched are in.
@@ -3679,9 +3682,8 @@ impl AgentTerminalWindow {
         let (diff_panel, paned) = {
             let config = self.config.borrow();
             let panel = DiffPanel::new(&Theme::diff_colours(config.theme));
-            let shown = config.diff_panel_visible && remote.is_none();
             drop(config);
-            let split = self.changes_split(&stack, &panel, shown);
+            let split = self.changes_split(&stack, &panel);
             (panel, split)
         };
         self.wire_diff_panel(&diff_panel);
@@ -3785,9 +3787,6 @@ impl AgentTerminalWindow {
             _ if !spawn => stack.set_visible_child_name("terminal"),
             Some(remote) => self.spawn_remote_session(&terminal, &stack, remote, &work_dir),
             None => self.spawn_session(&terminal, &stack, profile, &work_dir, launch),
-        }
-        if diff_panel.is_shown() {
-            self.refresh_diff(&page);
         }
         self.page_shown(&page);
         self.refresh_sidebar();
@@ -6294,12 +6293,11 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Wraps a page's content with its Changes panel at the end.
+    /// Wraps a page's content with its Changes panel, closed, at the end.
     fn changes_split(
         &self,
         content: &impl IsA<gtk4::Widget>,
         panel: &DiffPanel,
-        shown: bool,
     ) -> adw::OverlaySplitView {
         let split = adw::OverlaySplitView::builder()
             .sidebar_position(gtk4::PackType::End)
@@ -6328,8 +6326,8 @@ impl AgentTerminalWindow {
             ),
         );
         panel.attach(&split);
-        split.set_show_sidebar(shown);
-        panel_resize::keep_shown_through_collapse(&split, shown);
+        split.set_show_sidebar(false);
+        panel_resize::keep_shown_through_collapse(&split, false);
         split.connect_show_sidebar_notify(|split| {
             if let Some(obj) = window_of(split) {
                 obj.imp().sync_diff_toggle();
@@ -6500,12 +6498,13 @@ impl AgentTerminalWindow {
             };
             let imp = obj.imp();
             let page = imp.tab_by_panel(&root, |t| t.page.clone());
-            let to = match base_of.base() {
+            let base = base_of.base();
+            let to = match base {
                 crate::diff::DiffBase::ThisTab => "how they were when this session started",
                 _ => "how they were before the last turn",
             };
             if let Some(page) = page {
-                imp.confirm_restore(&page, target, to);
+                imp.confirm_restore(&page, target, to, ownership::UndoScope::Own(base));
             }
         });
     }
@@ -6534,8 +6533,6 @@ impl AgentTerminalWindow {
         panel.set_shown(visible);
         if !panel_overlaid(&panel) {
             self.with_page_tab_mut(&page, |t| t.panel_choice = Some(visible));
-            self.config.borrow_mut().diff_panel_visible = visible;
-            self.schedule_config_save();
         }
         if visible {
             self.refresh_diff(&page);
@@ -6590,13 +6587,7 @@ impl AgentTerminalWindow {
         self.refresh_session_stat(page);
         if !panel.is_shown() {
             self.refresh_branch(page);
-            if let (Some(thread), Some(diffs)) = (session_thread, diffs) {
-                let child = page.child();
-                glib::MainContext::default().spawn_local(async move {
-                    let (found, _) = session_others(thread, dir.into()).await;
-                    note_session_worktrees(&diffs, &found, child);
-                });
-            }
+            self.note_page_worktrees(page);
             return;
         }
         if let Some(thread) = thread_id.as_deref() {
@@ -6607,6 +6598,7 @@ impl AgentTerminalWindow {
             .with_page_tab(page, page_session_start)
             .unwrap_or_default();
         let generation = panel.begin();
+        let asked = self.attribution(page);
         let obj = self.obj().downgrade();
         let page = page.clone();
         glib::MainContext::default().spawn_local(async move {
@@ -6634,7 +6626,8 @@ impl AgentTerminalWindow {
             };
             let in_repo = !matches!(result, Ok(crate::git::DiffOutcome::NotRepo));
             let presence = result.is_ok().then_some(in_repo);
-            panel.show(generation, result);
+            let (result, shares) = asked.divided(repo_dir.clone(), base, result).await;
+            panel.show_shared(generation, result, &shares);
             if let Some(obj) = obj.upgrade() {
                 obj.imp().record_repo_presence(&page, presence);
             }
@@ -6671,19 +6664,44 @@ impl AgentTerminalWindow {
                 .map(|(w, lease)| {
                     let start = lease.or_else(|| diffs.worktree_start(&w.path));
                     let last_turn = diffs.worktree_last_turn(&w.path);
-                    (w, start, last_turn)
+                    let times = ownership::SectionTimes::of(&diffs, &w.path);
+                    (w, start, last_turn, times)
                 })
                 .collect();
             let sections = if others.is_empty() {
                 Vec::new()
             } else {
-                blocking_or(move || diff_others(&repo_dir, others, base), Vec::new()).await
+                let times: Vec<_> = others.iter().map(|o| o.3).collect();
+                let history = asked.sections_history(base, &times).await;
+                blocking_or(
+                    move || diff_others(&repo_dir, others, base, &asked, history.as_ref()),
+                    Vec::new(),
+                )
+                .await
             };
             panel.show_others(
                 generation,
                 sections,
                 incomplete.then_some(super::diff_panel::INCOMPLETE_WORDS),
             );
+        });
+    }
+
+    /// Takes a baseline of each worktree the page's thread has touched and none was taken of.
+    pub(super) fn note_page_worktrees(&self, page: &adw::TabPage) {
+        let Some((dir, thread, diffs)) = self
+            .with_page_tab(page, |t| {
+                let chat = t.chat.as_ref().filter(|_| t.remote.is_none())?;
+                Some((t.repo_dir(), chat.thread.clone(), chat.diffs.clone()))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let child = page.child();
+        glib::MainContext::default().spawn_local(async move {
+            let (found, _) = session_others(thread, dir.into()).await;
+            note_session_worktrees(&diffs, &found, child);
         });
     }
 
@@ -6716,25 +6734,7 @@ impl AgentTerminalWindow {
         let Some(present) = presence else {
             return;
         };
-        let Some((was, panel, choice)) = self.with_page_tab_mut(page, |t| {
-            (
-                t.in_repo.replace(present),
-                t.diff_panel.clone(),
-                t.panel_choice,
-            )
-        }) else {
-            return;
-        };
-        if !present && was.is_none() && choice != Some(true) && panel.is_beside() {
-            panel.set_shown(false);
-        } else if present
-            && was == Some(false)
-            && !panel.is_shown()
-            && self.config.borrow().diff_panel_visible
-        {
-            panel.set_shown(true);
-            self.refresh_diff(page);
-        }
+        self.with_page_tab_mut(page, |t| t.in_repo = Some(present));
         self.sync_diff_toggle();
     }
 
@@ -6879,16 +6879,10 @@ impl AgentTerminalWindow {
             .with_page_tab_mut(page, |t| {
                 t.remote.is_none().then(|| {
                     t.session_gen += 1;
-                    let others: Vec<(std::path::PathBuf, String)> = t
+                    let others: Vec<ownership::OtherChanges> = t
                         .chat
                         .as_ref()
-                        .map(|c| {
-                            c.diffs
-                                .known_worktrees()
-                                .into_iter()
-                                .filter_map(|p| c.diffs.worktree_start(&p).map(|b| (p, b)))
-                                .collect()
-                        })
+                        .map(|c| ownership::other_changes(&c.diffs))
                         .unwrap_or_default();
                     let pending = t.chat.as_ref().is_some_and(|c| {
                         c.diffs
@@ -6921,31 +6915,13 @@ impl AgentTerminalWindow {
         else {
             return;
         };
+        if pending {
+            return;
+        }
+        let asked = self.attribution(page);
         let child = page.child();
         glib::MainContext::default().spawn_local(async move {
-            let read = blocking_or(
-                move || {
-                    if pending {
-                        return Ok(None);
-                    }
-                    let path = std::path::Path::new(&dir);
-                    let own = match crate::git::session_stat(path, key, &start)? {
-                        None if !others.is_empty()
-                            && matches!(agent_kit::git::discover(path), Ok(None)) =>
-                        {
-                            Some(crate::git::SessionStat {
-                                files: 0,
-                                added: 0,
-                                deleted: 0,
-                            })
-                        }
-                        own => own,
-                    };
-                    Ok(add_other_stats(own, &others))
-                },
-                Err("the session count panicked".to_owned()),
-            )
-            .await;
+            let read = asked.count(dir, key, start, others).await;
             let stat = match read {
                 Ok(stat) => stat,
                 Err(err) => {
@@ -7703,8 +7679,14 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Shows what restoring `page`'s tree to `target` would do and does it if confirmed.
-    fn confirm_restore(&self, page: &adw::TabPage, target: String, to: &'static str) {
+    /// Shows what restoring the files of `page`'s tree in `scope` to `target` would do and does it if confirmed.
+    fn confirm_restore(
+        &self,
+        page: &adw::TabPage,
+        target: String,
+        to: &'static str,
+        scope: ownership::UndoScope,
+    ) {
         if self.page_is_remote(page) {
             self.show_toast(NOT_ON_REMOTE);
             return;
@@ -7715,6 +7697,7 @@ impl AgentTerminalWindow {
         }) else {
             return;
         };
+        let asked = self.attribution(page);
         let obj = self.obj();
         let page = page.clone();
         glib::MainContext::default().spawn_local(glib::clone!(
@@ -7728,6 +7711,10 @@ impl AgentTerminalWindow {
                     Ok::<_, String>((repo, plan))
                 })
                 .await;
+                let prepared = match prepared {
+                    Ok((repo, plan)) => asked.leave_others(repo, plan, scope).await,
+                    Err(err) => Err(err),
+                };
                 let (repo, plan) = match prepared {
                     Ok(prepared) => prepared,
                     Err(err) => {
@@ -7735,9 +7722,12 @@ impl AgentTerminalWindow {
                         return;
                     }
                 };
-                if plan.changed.is_empty() {
-                    obj.imp()
-                        .show_toast("Nothing to undo: the files already match");
+                if plan.is_empty() {
+                    obj.imp().show_toast(if plan.left.is_empty() {
+                        "Nothing to undo: the files already match"
+                    } else {
+                        "Nothing to undo: no change is certain to be this thread's alone"
+                    });
                     return;
                 }
 
@@ -7768,6 +7758,10 @@ impl AgentTerminalWindow {
                 }
 
                 let pinned = plan.pinned.commit.clone();
+                let undone = ownership::UndoScope::Undone {
+                    paths: plan.changed.iter().cloned().collect(),
+                    state: plan.target.clone(),
+                };
                 let undoing = obj.imp().progress_toast("Undoing changes…");
                 let done = off_main("the undo", move || crate::restore::apply(&repo, &plan)).await;
                 undoing.dismiss();
@@ -7787,6 +7781,7 @@ impl AgentTerminalWindow {
                                         &page,
                                         pinned.clone(),
                                         "how they were before the undo",
+                                        undone.clone(),
                                     );
                                 }
                             },

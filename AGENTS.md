@@ -119,7 +119,14 @@ Architectural mandates, standards, and workflows for this codebase.
     makes only the plain words an FTS5 query: quoted phrases, the last a prefix, never a syntax
     error) and `thread_tag` (a thread's tags: one lowercased word of at most 32 characters, at
     most 8 a thread, refused, never masked, when redaction would change it; and `TagColour`, a
-    tag's optional colour as a theme token) and `thread_error` (`ErrorMark`: whether a thread's
+    tag's optional colour as a theme token) and `change_owner` (whose change a file is,
+    from the turns, edits and per-turn records of the thread and of every other: `Own`,
+    `OwnAtLeast` (its own, maybe another's too), `Shared`, `Other` or `Uncertain`; certain only by an edit naming the file or by a turn's record no
+    rival's turn overlaps, begun after the diff's `Range::settled` (before it the work may be in a
+    commit, so it is only possible), and `Own` alone, which undo needs, only when the others'
+    work is known whole since the diff's base and each of their turns was recorded as leaving
+    the file alone or had the thread's own edit of it inside; and a file with neither is the thread's only while it is alone in the
+    folder) and `thread_error` (`ErrorMark`: whether a thread's
     work ended on an error, its last turn to end failed or its process exited unexpectedly and
     none started since; a completed turn clears it, an interrupted one changes nothing; the
     sidebar's `Badge::Failed`, which puts the thread in the Active section)
@@ -214,12 +221,25 @@ Architectural mandates, standards, and workflows for this codebase.
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
-    `session_worktrees` (every worktree a thread's session touched: its own folder, the repo's
-    linked worktrees, its workers' lease worktrees, folders its edits and `git worktree add`
-    commands named and Claude's isolation worktrees, from `Store::session_worktree_inputs`; only
+    `session_worktrees` (every worktree a thread's session touched: its own folder, its workers'
+    lease worktrees, folders its edits that went through and `git worktree add` commands named
+    and Claude's isolation worktrees; the repo's other linked worktrees only help recognise a
+    path and are never listed, nor given a baseline, for being linked; read from
+    `Store::session_worktree_inputs`; only
     existing git top folders are kept; the rule for reading a command is `agent_core`'s
     `session_worktrees`; the Changes panel lists each as its own collapsible section, diffed
     against its first baseline, with its own actions),
+    `ownership` (whose each file of a diff is: `evidence` turns the stored work of a thread with
+    its workers, and of everyone else, into `agent_core::change_owner`'s parties for one
+    worktree; `Judge` answers for a file, and `divide` takes the files only another thread
+    changed out of a diff and says which are uncertain or both threads'; `Floors` says, for
+    Uncommitted and Target branch, from when a file's work may be and certainly is in the diff,
+    from the folder states the app recorded at each turn's start and end (`FolderState`: the
+    commit out and the files that differed from it), never from a commit's date, which anyone may
+    set; `moved` ends certainty, on every base, at the first state seen after a checkout or reset
+    off the commit that was out (the one before no longer behind it); an edit's path is followed as the system follows it, each link before the `..` after it,
+    and one that cannot be followed is no evidence; no evidence is "unknown", never the
+    thread's),
     `paths` (`~` expansion), `provider_models` (a model server's model list), `local_agent` and
     `local_tools` (the Local agent's runner: its chat client, loop, transcript and tools),
     `local_instructions` (its bounded instruction-file discovery and reads), `mcp_transport`
@@ -282,6 +302,27 @@ Architectural mandates, standards, and workflows for this codebase.
     `agent_core::thread_error` rule in SQL, their WHERE terms repeated literally;
     `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
     per-thread meta key, and only later events count).
+    `store/ownership.rs` reads the work of a thread and everyone else for whose a change is
+    (`Store::work_history`, bounded, a cut history saying from when it is whole), through
+    `events_work` (`Store::ensure_work_index`, by the writer when first idle). A turn's
+    `TurnChanges` carries a `ChangeRecord` (the worktree, the turn's two snapshots' times, at most
+    `CHANGE_RECORD_PATHS` paths, the folder's `FolderState` at each end); an older row has none.
+    Its counts and paths are the thread's own files only, `unsure` when others may be too (with
+    none of its own, no line is drawn or exported).
+    `delete_thread` keeps the thread's and its workers' work under `deleted_work:<ended>:<thread>`
+    in `meta` (`keep_deleted_work`: folder, times and redacted paths, never content; at most
+    256 KiB each, the newest 200 within 4 MiB). Each edited path is kept as named and where its
+    links led when the thread was deleted (`EditTargets`, followed off the main thread before the
+    writer is asked, for at most 5 s: `thread_menu::edit_targets`); one that could not be followed
+    makes the time until then uncertain everywhere. It is read by `work_history` as that of a
+    thread that ended. Whatever drops any of it (the limits, an unreadable record, the sweep) records in
+    the same transaction that it is lost (`deleted_work_lost`, `LostWork`: until when, by folder,
+    `everywhere` only when no folder is known or there are over 1,000), and nothing in such a
+    folder from before then is certain; never delete a record another way. Threads deleted
+    before records were kept are lost in their folders (`ensure_lost_work`, by the writer at its
+    start). The start-up sweep (`threads::sweep_deleted_work`) forgets one whose folders are all
+    gone with the repository they were in, never under an empty parent, which may be an
+    unmounted disk.
     `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer when
     first idle: the attachment sweep and `Store::thread_images` read through it (only slower
     without it), repeating its WHERE term.
@@ -393,7 +434,9 @@ Architectural mandates, standards, and workflows for this codebase.
     server definitions, discovery and the Codex import), `window/imp/spending.rs` (the Spending dialog: reads and sums in one `store_job`, then
     only draws; Settings → General → Spending, whose amounts are refused inline unless
     `spend::parse_budget` accepts them; and the budget check, started by a metered turn or a
-    new extra-usage reading, run once at a time, its toasts what the writer recorded as due), `window/imp/remote.rs` (Settings →
+    new extra-usage reading, run once at a time, its toasts what the writer recorded as due), `window/imp/ownership.rs`
+    (`Attribution`: a page's thread, session start and the agents in terminal pages, asked for
+    every diff, count, section and undo of the Changes panel), `window/imp/remote.rs` (Settings →
     General → Remote Machines, the New Terminal Thread on Another Machine dialog and New Thread
     on Another Machine, which probes the agent and checks the folder off the main thread on
     Create),
@@ -577,7 +620,23 @@ Architectural mandates, standards, and workflows for this codebase.
   always pins the current working tree first (even if unchanged), refuses to
   run if the tree moved since that pin, never touches HEAD or the index, never
   deletes outside the toplevel or through a symlinked directory, and leaves
-  files checkpoints skip alone. `restore::tests` proves each of these.
+  files checkpoints skip alone. An undo from a thread puts back only files certain to be its own
+  alone (`RestorePlan::leave`): one another thread changed too, or may have, stays, and nothing is
+  undone when that cannot be read. `restore::tests` proves each of these.
+- **The Changes panel shows a thread's own changes, and opens for them only**: a page's panel
+  starts closed (no setting opens it) and opens once by itself on the first change of the
+  thread's own (`opens_on_first_change`), never when the user closed it on that page or it would
+  be laid over it. The panel, badge, sidebar count and every base go through `Attribution`: a file
+  only another thread changed is hidden, an uncertain one is in the closed "May be from another
+  thread" group, not counted and unticked for a commit. The transcript's changed-files line goes
+  through it too (`Attribution::turn_files`), drawn only once it is known. Never show a file as a thread's on a
+  guess: with no readable evidence every file is uncertain and the count is left as it was.
+  `two_threads_in_one_folder_each_count_show_and_undo_only_their_own_files`,
+  `a_deleted_threads_files_never_become_another_threads`,
+  `work_forgotten_by_a_limit_keeps_a_threads_edit_from_being_its_alone`,
+  `work_forgotten_with_its_folder_never_becomes_another_threads`,
+  `a_reset_ends_what_is_certain_of_the_work_before_it`,
+  `a_turns_changed_files_line_counts_only_the_threads_own` and `change_owner::tests` prove these.
 - **Live GUI checks run in an isolated session**: use
   `dbus-run-session -- ./target/debug/agent-terminal`, or a Broadway display with its own
   D-Bus session and XDG homes, so a run never reaches a live instance or the user's settings.

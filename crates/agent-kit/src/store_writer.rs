@@ -860,6 +860,13 @@ fn ensure_search_index(store: &Store) {
     }
 }
 
+/// Records what is already lost of deleted threads' work, before any more is.
+fn mark_lost_work(store: &Store) {
+    if let Err(e) = store.ensure_lost_work() {
+        tracing::error!(error = %e, "could not record what is lost of deleted threads' work");
+    }
+}
+
 /// Records where per-turn costs begin ([`Store::ensure_spend_cost_marker`]), before any.
 fn mark_trusted_costs(store: &Store) {
     if let Err(e) = store.ensure_spend_cost_marker() {
@@ -881,6 +888,13 @@ fn ensure_attachment_index(store: &Store) {
     }
 }
 
+/// As [`ensure_outcome_index`], for the rows that say who worked in a folder.
+fn ensure_work_index(store: &Store) {
+    if let Err(e) = store.ensure_work_index() {
+        tracing::error!(error = %e, "could not create the work index");
+    }
+}
+
 /// Opens the writer's own connection.
 fn open_writer(path: &Path) -> Result<Store> {
     let store = Store::open(path)?;
@@ -897,6 +911,7 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
     loop {
         let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
             mark_trusted_costs(&store);
+            mark_lost_work(&store);
             run(&store, rx, shared, &mut stop, &mut build_due, restarts > 0);
         }));
         if ran.is_ok() {
@@ -956,6 +971,7 @@ fn run(
                     ensure_search_index(store);
                     ensure_outcome_index(store);
                     ensure_attachment_index(store);
+                    ensure_work_index(store);
                     dirty = true;
                 }
                 if dirty {
@@ -1931,6 +1947,7 @@ mod tests {
         assert!(!has_object(&path, "events_turn_ends"));
         assert!(!has_object(&path, "events_sessions"));
         assert!(!has_object(&path, "events_attachments"));
+        assert!(!has_object(&path, "events_work"));
         let reader = Store::open(&path).expect("reader");
         assert_eq!(
             reader
@@ -1963,6 +1980,7 @@ mod tests {
             "events_turn_ends",
             "events_sessions",
             "events_attachments",
+            "events_work",
         ];
         while !built.iter().all(|name| has_object(&path, name)) {
             assert!(Instant::now() < deadline, "the indexes were never built");

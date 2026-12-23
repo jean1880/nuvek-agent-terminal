@@ -1,4 +1,6 @@
 use crate::exec::{run_command, run_command_capped};
+use agent_core::event::{FolderState, FOLDER_STATE_PATHS};
+use agent_core::redact::redact;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -14,8 +16,8 @@ pub use fork::{
     FORK_REF_ROOT,
 };
 pub use worktree_base::{
-    take_worktree_baseline, take_worktree_snapshot, worktree_base_ref, worktree_diff,
-    worktree_stat, WORKTREE_BASE_REF_ROOT,
+    take_worktree_baseline, take_worktree_snapshot, worktree_base_ref, worktree_changes,
+    worktree_commit_at, worktree_diff, WORKTREE_BASE_REF_ROOT,
 };
 
 pub const QUERY_TIMEOUT_SECS: u64 = 5;
@@ -27,7 +29,7 @@ pub const MAX_CHECKPOINTS_PER_TAB: usize = 50;
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 const AUTHOR_NAME: &str = "agent-terminal";
-const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
+pub(crate) const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
 const UPDATE_INDEX_BATCH: usize = 2_000;
 const UPDATE_INDEX_BYTES: usize = 64 * 1024;
 const MAX_SKIPPED_IN_MESSAGE: usize = 50;
@@ -948,12 +950,31 @@ pub struct SessionStat {
     pub deleted: u64,
 }
 
-/// Counts what a tab's session changed, from where it started to the working tree now.
-pub fn session_stat(
+impl SessionStat {
+    /// The count of `stats`.
+    pub fn of(stats: &[crate::diff::FileStat]) -> Self {
+        let (files, added, deleted) = crate::diff::totals(stats);
+        Self {
+            files,
+            added,
+            deleted,
+        }
+    }
+}
+
+/// The files a folder's session changed, and the worktree they are in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionChanges {
+    pub toplevel: PathBuf,
+    pub stats: Vec<crate::diff::FileStat>,
+}
+
+/// Lists what changed in a tab's folder from where its session started to the working tree now.
+pub fn session_changes(
     dir: &Path,
     key: u64,
     start: &crate::diff::SessionStart,
-) -> Result<Option<SessionStat>, String> {
+) -> Result<Option<SessionChanges>, String> {
     if *start == crate::diff::SessionStart::NotStarted {
         return Ok(None);
     }
@@ -976,7 +997,11 @@ pub fn session_stat(
     ) else {
         return Ok(None);
     };
-    numstat_totals(&repo, &from, &to).map(Some)
+    let stats = numstat(&repo, &from, &to)?;
+    Ok(Some(SessionChanges {
+        toplevel: repo.toplevel,
+        stats,
+    }))
 }
 
 const GIT_BUSY: &str = "Git is busy in this repository; refresh in a moment";
@@ -991,43 +1016,72 @@ fn fresh_snapshot(repo: &RepoInfo, purpose: &str) -> Result<Option<String>, Stri
     })
 }
 
-/// Files, lines added and lines deleted from `from` to `to`, from numstat alone.
-fn numstat_totals(repo: &RepoInfo, from: &str, to: &str) -> Result<SessionStat, String> {
+/// Each file changed from `from` to `to` with its line counts.
+fn numstat(repo: &RepoInfo, from: &str, to: &str) -> Result<Vec<crate::diff::FileStat>, String> {
     let numstat = git_raw(
         &repo.toplevel,
         DIFF.iter().copied().chain(["--numstat", "-z", from, to]),
         &[],
         SNAPSHOT_TIMEOUT_SECS,
     )?;
-    let stats = crate::diff::parse_numstat(&numstat);
-    let (files, added, deleted) = crate::diff::totals(&stats);
-    Ok(SessionStat {
-        files,
-        added,
-        deleted,
+    Ok(crate::diff::parse_numstat(&numstat))
+}
+
+/// Milliseconds since the epoch.
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// How the worktree in `tree`, a snapshot begun after `at`, stands against the commit `repo` has out; `None` when that cannot be said.
+pub(crate) fn folder_state(repo: &RepoInfo, at: i64, tree: &str) -> Option<FolderState> {
+    let head = repo.head.clone()?;
+    let names = git_raw(
+        &repo.toplevel,
+        [
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            &head,
+            tree,
+        ],
+        &[],
+        SNAPSHOT_TIMEOUT_SECS,
+    )
+    .inspect_err(|e| warn!("Could not compare the folder with its commit: {e}"))
+    .ok()?;
+    let mut dirty = Vec::new();
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(name).into_owned();
+        dirty.push(name);
+    }
+    let known = dirty.len() <= FOLDER_STATE_PATHS && dirty.iter().all(|d| redact(d) == *d);
+    Some(FolderState {
+        at,
+        head,
+        dirty: known.then_some(dirty),
     })
 }
 
-/// Counts what changed since a revision, up to the working tree now.
-pub fn changes_since(
-    toplevel: &Path,
-    rev: &str,
-) -> Result<Option<Vec<crate::diff::FileStat>>, String> {
+/// What a turn changed, and how its folder then stood.
+pub type TurnEnd = (Vec<crate::diff::FileStat>, Option<FolderState>);
+
+/// Counts what changed since a revision, up to the working tree now, and says how that stands against the commit out.
+pub fn changes_since(toplevel: &Path, rev: &str) -> Result<Option<TurnEnd>, String> {
     let Some(repo) = discover(toplevel)? else {
         return Ok(None);
     };
+    let at = now_ms();
     let Some(current) = fresh_snapshot(&repo, "turn-end")? else {
         return Ok(None);
     };
-    let numstat = git_raw(
-        &repo.toplevel,
-        DIFF.iter()
-            .copied()
-            .chain(["--numstat", "-z", rev, &current]),
-        &[],
-        SNAPSHOT_TIMEOUT_SECS,
-    )?;
-    Ok(Some(crate::diff::parse_numstat(&numstat)))
+    let stats = numstat(&repo, rev, &current)?;
+    Ok(Some((stats, folder_state(&repo, at, &current))))
 }
 
 /// Counts what changed per file between two recorded states.
@@ -1039,13 +1093,7 @@ pub fn changes_between(
     let Some(repo) = discover(toplevel)? else {
         return Ok(None);
     };
-    let numstat = git_raw(
-        &repo.toplevel,
-        DIFF.iter().copied().chain(["--numstat", "-z", from, to]),
-        &[],
-        SNAPSHOT_TIMEOUT_SECS,
-    )?;
-    Ok(Some(crate::diff::parse_numstat(&numstat)))
+    numstat(&repo, from, to).map(Some)
 }
 
 /// Builds the diff for a tab against a base.
@@ -1122,13 +1170,7 @@ fn diff_against(
 
 /// Returns the diff between two trees, with its text cut to the panel's caps.
 pub fn diff_trees(repo: &RepoInfo, from: &str, to: &str) -> Result<TabDiff, String> {
-    let numstat = git_raw(
-        &repo.toplevel,
-        DIFF.iter().copied().chain(["--numstat", "-z", from, to]),
-        &[],
-        SNAPSHOT_TIMEOUT_SECS,
-    )?;
-    let stats = crate::diff::parse_numstat(&numstat);
+    let stats = numstat(repo, from, to)?;
     let (_, added, deleted) = crate::diff::totals(&stats);
     if added + deleted > MAX_FETCHED_DIFF_LINES {
         return Ok(TabDiff {
@@ -1974,16 +2016,17 @@ mod tests {
             );
             let thread = ready(tab_diff(dir, 5, DiffBase::ThisTab, &first).unwrap());
             assert_eq!(paths(&thread), vec!["b.txt", "c.txt"]);
-            let stat = session_stat(dir, 5, &first).unwrap().unwrap();
+            let stat = SessionStat::of(&session_changes(dir, 5, &first).unwrap().unwrap().stats);
             assert_eq!((stat.files, stat.added, stat.deleted), (2, 2, 0));
             assert_eq!(
-                session_stat(dir, 6, &crate::diff::SessionStart::NotStarted).unwrap(),
+                session_changes(dir, 6, &crate::diff::SessionStart::NotStarted).unwrap(),
                 None,
                 "a session not started has no count"
             );
             let base = crate::filediff::latest_commit(&list_refs(&repo).unwrap(), 5).unwrap();
             fs::write(dir.join("d.txt"), "turn three\n").unwrap();
-            let changed = changes_since(dir, &base).unwrap().unwrap();
+            let (changed, state) = changes_since(dir, &base).unwrap().unwrap();
+            assert_eq!(state.map(|s| s.head), repo.head);
             let names: Vec<_> = changed.iter().map(|s| s.path.as_str()).collect();
             assert_eq!(names, vec!["c.txt", "d.txt"]);
             let first = checkpoint_commits(&repo, 5).unwrap()[0].commit.clone();

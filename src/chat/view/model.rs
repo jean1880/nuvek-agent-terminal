@@ -2540,11 +2540,17 @@ impl Transcript {
                 }
             }
             Event::TurnChanges {
+                files: 0,
+                unsure: true,
+                ..
+            } => {}
+            Event::TurnChanges {
                 files,
                 added,
                 deleted,
                 paths,
                 after,
+                ..
             } => {
                 let id = self.next_id("changes");
                 let body = Body::TurnChanges {
@@ -4007,6 +4013,25 @@ mod tests {
         .request(request)
     }
 
+    #[test]
+    fn a_turn_with_no_file_surely_its_own_draws_no_line() {
+        let line = |unsure| {
+            ev(Event::TurnChanges {
+                files: 0,
+                added: 0,
+                deleted: 0,
+                paths: Vec::new(),
+                after: None,
+                record: None,
+                unsure,
+            })
+        };
+        let mut t = Transcript::new();
+        assert!(t.apply(&line(true), Driver::Claude).is_empty());
+        t.apply(&line(false), Driver::Claude);
+        assert_eq!(t.order().len(), 1);
+    }
+
     /// Checks that a late turn summary lands at the end of its own turn.
     #[test]
     fn a_late_turn_summary_lands_at_the_end_of_its_own_turn() {
@@ -4017,6 +4042,8 @@ mod tests {
                 deleted: 0,
                 paths: vec![n.to_owned()],
                 after: after.map(str::to_owned),
+                record: None,
+                unsure: false,
             })
         };
         let mut t = Transcript::new();

@@ -1120,6 +1120,7 @@ pub(super) mod tests {
             outcome: Ok(crate::git::DiffOutcome::Ready(diff.clone())),
             merge: None,
             git_dir: Some(git_dir.clone()),
+            shares: Default::default(),
         };
         let mut ask = section_commit_ask(&section, &diff).expect("files to commit");
         ask.files.retain(|f| f.path == "b.rs");
@@ -1292,6 +1293,7 @@ pub(super) mod tests {
             })),
             merge: None,
             git_dir: Some(std::path::PathBuf::from(git_dir)),
+            shares: Default::default(),
         }
     }
 

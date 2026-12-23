@@ -7,6 +7,7 @@ pub mod ask_several;
 pub mod attachment;
 pub mod caps;
 pub mod catalog;
+pub mod change_owner;
 pub mod claude;
 pub mod codex;
 pub mod codex_rules;

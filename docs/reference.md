@@ -571,6 +571,51 @@ The dropdown picks what to compare against:
 | **This thread** | Everything since the state the thread's first checkpoint was taken on top of |
 | **Target branch** | Every change against the primary branch (`origin/HEAD`, `main` or `master`) |
 
+A page starts with its panel closed. The first time the thread has a change of its own, the
+panel opens once by itself, unless you have closed it on that page or it would cover the
+conversation. Opening or closing it applies to that page only.
+
+**Whose changes.** When several threads work in one folder, each panel shows its own thread's
+changes, its sub-agents' included, whatever the base:
+
+- A file the thread edited, or that changed during one of its turns while no other thread was
+  working in the folder, is the thread's.
+- A file the thread edited that another thread may have changed too is still listed and counted,
+  but an undo leaves it alone. That is so while another thread's turn in the folder is unfinished
+  or was never recorded, or when its work is no longer known.
+- A file only another thread changed is not listed; a line below the files says how many.
+- A file both changed is listed and counted in both, marked **also another thread**.
+- A file that cannot be tied to either is in a closed group, **May be from another thread**: one
+  a shell command changed while two threads were working, or one changed outside any turn (in
+  your own editor, say) in a folder another thread has worked in. It is not in the counts, does
+  not open the panel, and is left out of a commit until you tick it.
+
+A thread alone in its folder has everything that changed there, as before. Whose a file is comes
+from the stored conversations, so it is the same after a restart. An agent in a terminal page
+counts as another thread while it is printing; other programs and agents started outside the app
+are not known. On **Uncommitted** and **Target branch**, work that may already be in a commit is
+not taken for certain, whatever the commit's date: next to another thread's work, such a file is
+in **May be from another thread**. The same goes, on every base, for work from before a checkout
+or reset the app noticed: what the thread wrote then may be gone.
+
+Deleting a thread keeps a small record of its work, so its files never become another thread's:
+the folder, the times of its turns and edits and the names of the files, never what was written.
+The newest 200 are kept, and one goes once its folders and their repository are gone. From then
+on, what was done in those folders up to that thread's end counts as unknown, never as another
+thread's own; other folders are not affected. Threads deleted before these records were kept are
+treated the same way. It is all in the thread store, so uninstalling with your data removes it
+too. When the conversations cannot be read, the panel
+says so and calls no file the thread's.
+
+The **Changed … files** line at the end of a turn counts and names only the thread's own files
+too. A turn whose changes may all be another thread's has no line. Lines from before this keep
+the numbers they were stored with.
+
+**Other worktrees.** A worktree of the repository has a section here when the thread or one of its
+sub-agents works in it, edited a file in it or created it. Other worktrees of the same repository
+are not listed. In one the thread only edited files in, found after its changes were made, just
+the files it is known to have changed are counted.
+
 The panel refreshes when it opens, when a checkpoint is taken, when the base changes,
 and on its refresh button. It never polls. Git's external diff and textconv drivers
 are not run. Diffs above 1 MiB or 20,000 lines are cut short. With a diff tool set
@@ -741,6 +786,9 @@ change (`~`) or be deleted (`−`), and warns if the agent still looks busy.
 
 - **The current state is saved first**, as `refs/agent-terminal/<thread>/pre-restore-<time>`,
   and the **Undo** on the "Changes undone" message puts it back.
+- **Only the thread's own files are put back.** A file another thread changed too, or may have
+  changed, stays as it is, and the confirmation names such files. When whose the changes are
+  cannot be read, nothing is undone.
 - **Nothing checkpoints never capture is touched**: ignored files, files over 5 MiB,
   names that look like secrets, nested repositories.
 - **Commits and staged changes are never touched.** Only the working tree changes.

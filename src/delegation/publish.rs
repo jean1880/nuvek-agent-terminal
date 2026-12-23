@@ -1,10 +1,11 @@
 use super::seam::ChildPublish;
 use super::supervisor::{Supervisor, HISTORY_BYTES, HISTORY_EVENTS};
+use agent_core::adapter::Driver;
 use agent_core::delegation::mailbox::run_report;
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::EventCategory;
 use agent_core::delegation::{ProcessGeneration, WorkerId};
-use agent_core::event::{Envelope, Event, ItemKind, StreamKind, TurnState};
+use agent_core::event::{Envelope, Event, ItemKind, MessagePhase, StreamKind, TurnState};
 use agent_core::redact::stream::{StreamKey, StreamSanitiser};
 use agent_kit::store::delegation_typed::{Completion, DispatchFact, LinkSpec, PublishEvent};
 use std::cell::{Cell, RefCell};
@@ -69,12 +70,11 @@ struct ResultItem {
     cut: usize,
 }
 
-/// What a run has said so far, and where its last tool call began.
+/// What a run has said so far.
 #[derive(Clone, Default)]
 pub(super) struct RunResult {
     items: Vec<ResultItem>,
-    tools_end: usize,
-    tools: HashSet<String>,
+    finals: HashSet<String>,
     nested: HashSet<String>,
     error: Option<String>,
 }
@@ -82,11 +82,9 @@ pub(super) struct RunResult {
 impl RunResult {
     /// Gives `item` its place if it has none yet, and returns it.
     pub(super) fn note_item(&mut self, item: Option<&str>) -> usize {
-        let from = if item.is_some() { 0 } else { self.tools_end };
         let item = item.unwrap_or(UNIDENTIFIED);
-        let known = self.items.iter().skip(from).position(|i| i.item == item);
-        if let Some(at) = known {
-            return from + at;
+        if let Some(at) = self.items.iter().position(|i| i.item == item) {
+            return at;
         }
         self.items.push(ResultItem {
             item: item.to_owned(),
@@ -96,21 +94,21 @@ impl RunResult {
         self.items.len() - 1
     }
 
-    /// Notes that an item began, as a tool call or as another agent's text.
-    pub(super) fn item_started(&mut self, item: Option<&str>, kind: ItemKind, nested: bool) {
-        match kind {
-            ItemKind::UserMessage | ItemKind::Reasoning => {}
-            ItemKind::AssistantMessage => {
-                if let (true, Some(item)) = (nested, item) {
-                    self.nested.insert(item.to_owned());
-                }
-            }
-            _ if nested => {}
-            _ => {
-                if item.is_none_or(|item| self.tools.insert(item.to_owned())) {
-                    self.tools_end = self.items.len();
-                }
-            }
+    /// Notes what an event says of the message it belongs to.
+    pub(super) fn observe(&mut self, env: &Envelope) {
+        let Some(item) = env.item.as_deref() else {
+            return;
+        };
+        if env.phase == Some(MessagePhase::FinalAnswer) {
+            self.finals.insert(item.to_owned());
+        }
+        if let Event::ItemStarted {
+            kind: ItemKind::AssistantMessage,
+            parent: Some(_),
+            ..
+        } = &env.event
+        {
+            self.nested.insert(item.to_owned());
         }
     }
 
@@ -149,21 +147,27 @@ impl RunResult {
         }
     }
 
-    /// Takes the text after the last tool call, else the last words, and the bytes cut from it.
-    pub(super) fn take(&mut self) -> (String, usize) {
+    /// Takes the last message, one marked final before any other, and the bytes cut from it.
+    pub(super) fn take(&mut self, driver: Driver) -> (String, usize) {
         let taken = std::mem::take(self);
-        let split = taken.tools_end.min(taken.items.len());
         let said = |i: &&ResultItem| !i.text.trim().is_empty();
-        let mut last: Vec<&ResultItem> = taken.items[split..].iter().filter(said).collect();
-        if last.is_empty() {
-            last.extend(taken.items[..split].iter().rfind(said));
-        }
-        let text = last
+        let last = taken
+            .items
+            .iter()
+            .filter(said)
+            .rfind(|i| taken.finals.contains(&i.item))
+            .or_else(|| taken.items.iter().rfind(said));
+        let Some(message) = last.map(|i| driver.message_of(&i.item)) else {
+            return (String::new(), 0);
+        };
+        let of_message = |i: &&ResultItem| driver.message_of(&i.item) == message;
+        let blocks: Vec<_> = taken.items.iter().filter(said).filter(of_message).collect();
+        let text = blocks
             .iter()
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        (text, last.iter().map(|i| i.cut).sum())
+        (text, blocks.iter().map(|i| i.cut).sum())
     }
 }
 
@@ -202,7 +206,13 @@ impl Publisher {
     /// The run's result as it stands, for tests.
     #[cfg(test)]
     pub(super) fn result_so_far(&self) -> String {
-        self.result.borrow().clone().take().0
+        self.result.borrow().clone().take(self.driver()).0
+    }
+    /// The agent this worker runs.
+    fn driver(&self) -> Driver {
+        let sup = self.supervisor.upgrade();
+        sup.and_then(|s| s.state.borrow().workers.get(&self.worker).map(|w| w.driver))
+            .unwrap_or(Driver::Claude)
     }
     /// Stores and delivers `env` in the worker's current run, or in `origin`.
     fn enqueue(&self, env: Envelope, origin: Option<&Scope>) {
@@ -260,7 +270,7 @@ impl Publisher {
             ) = (&env.event, &scope.run)
             {
                 let said = self.result.borrow().error.clone();
-                let (text, cut) = self.result.borrow_mut().take();
+                let (text, cut) = self.result.borrow_mut().take(self.driver());
                 sup.log_run_end(
                     &self.worker,
                     run,
@@ -527,6 +537,7 @@ impl ChildPublish for Publisher {
             return None;
         }
         env.raw = None;
+        self.result.borrow_mut().observe(&env);
         if let Event::ContentDelta { stream, text } | Event::ContentSnapshot { stream, text } =
             &env.event
         {
@@ -575,10 +586,6 @@ impl ChildPublish for Publisher {
                     text: out.text,
                 }
             };
-        } else if let Event::ItemStarted { kind, parent, .. } = &env.event {
-            self.result
-                .borrow_mut()
-                .item_started(env.item.as_deref(), *kind, parent.is_some());
         } else if matches!(env.event, Event::ItemCompleted { .. }) {
             self.flush(generation, env.item.as_deref(), false);
         } else if matches!(env.event, Event::TurnCompleted { .. }) {

@@ -1451,74 +1451,148 @@ fn items_released_at_the_turns_end_keep_their_order() {
             billing: None,
         });
         let _ = publisher.publish(generation, end);
-        assert_eq!(publisher.result_so_far(), "alpha one\n\nbeta");
+        assert_eq!(publisher.result_so_far(), "beta");
         stop(&sup).await;
     });
 }
 
-/// A run's result keeps each assistant item's text in order.
+/// Checks that a snapshot replaces only its own item's text.
 #[test]
 fn a_snapshot_replaces_only_its_own_items_text() {
     use crate::delegation::publish::RunResult;
     let mut result = RunResult::default();
-    result.accumulate(Some("a"), "first draft", true, 1024);
-    result.accumulate(Some("b"), "second ", false, 1024);
-    result.accumulate(Some("b"), "item", false, 1024);
-    result.accumulate(Some("a"), "first, healed", true, 1024);
-    assert_eq!(result.take(), ("first, healed\n\nsecond item".into(), 0));
-    assert_eq!(result.take(), (String::new(), 0));
+    result.accumulate(Some("m:0"), "first draft", true, 1024);
+    result.accumulate(Some("m:1"), "second ", false, 1024);
+    result.accumulate(Some("m:1"), "item", false, 1024);
+    result.accumulate(Some("m:0"), "first, healed", true, 1024);
+    let whole = ("first, healed\n\nsecond item".into(), 0);
+    assert_eq!(result.take(Driver::Claude), whole);
+    assert_eq!(result.take(Driver::Claude), (String::new(), 0));
 }
 
-/// A run's result is what it said after its last tool call.
+/// What the parent of a `driver` worker is sent after `said`.
+fn final_reply(driver: Driver, said: &[Envelope]) -> String {
+    use agent_core::event::StreamKind;
+    let mut result = crate::delegation::publish::RunResult::default();
+    for env in said {
+        result.observe(env);
+        if let Event::ContentDelta { stream, text } | Event::ContentSnapshot { stream, text } =
+            &env.event
+        {
+            let whole = matches!(env.event, Event::ContentSnapshot { .. });
+            if *stream == StreamKind::Assistant {
+                result.accumulate(env.item.as_deref(), text, whole, 1024);
+            }
+        }
+    }
+    result.take(driver).0
+}
+
+/// Feeds raw lines to an adapter and returns the events.
+fn fed(adapter: &mut dyn agent_core::adapter::Adapter, lines: &[Value]) -> Vec<Envelope> {
+    let lines = lines.iter().map(Value::to_string);
+    lines.flat_map(|l| adapter.feed(&l)).collect()
+}
+
+/// Checks that commentary right before a Claude reply is left out and each of its blocks is kept.
 #[test]
-fn a_result_is_the_text_after_the_last_tool_call() {
-    use crate::delegation::publish::RunResult;
-    use agent_core::event::ItemKind;
-    let mut result = RunResult::default();
-    result.accumulate(Some("a"), "Let me look.", true, 1024);
-    result.item_started(Some("t1"), ItemKind::Command, false);
-    result.accumulate(Some("b"), "Now the edit.", true, 1024);
-    result.item_started(Some("t2"), ItemKind::FileChange, false);
-    result.item_started(Some("think"), ItemKind::Reasoning, false);
-    result.accumulate(Some("c"), "Done: ", false, 1024);
-    result.accumulate(Some("d"), "two files changed.", true, 1024);
-    result.item_started(Some("t1"), ItemKind::Command, false);
-    result.item_started(Some("n1"), ItemKind::Command, true);
-    result.item_started(Some("n2"), ItemKind::AssistantMessage, true);
-    result.accumulate(Some("n2"), "a sub-agent's words", true, 1024);
-    assert_eq!(
-        result.clone().take().0,
-        "Done: \n\ntwo files changed.",
-        "a call seen before, or a sub-agent's, moves nothing"
+fn a_claude_result_is_its_last_message_whole() {
+    use serde_json::json;
+    let say = |id: &str, uuid: &str, content: Value| {
+        json!({"type": "assistant", "uuid": uuid, "message": {"id": id, "role": "assistant",
+               "model": "m", "content": content}})
+    };
+    let text = |t: &str| json!({"type": "text", "text": t});
+    let mut lines = vec![
+        say("msg_a", "u1", json!([text("Let me look.")])),
+        say("msg_b", "u2", json!([text("Almost there.")])),
+        say("msg_c", "u3", json!([text("Done.")])),
+        say("msg_c", "u4", json!([text("Two files changed.")])),
+    ];
+    let mut adapter = agent_core::claude::ClaudeAdapter::new();
+    let said = fed(&mut adapter, &lines);
+    let last = "Done.\n\nTwo files changed.";
+    assert_eq!(final_reply(Driver::Claude, &said), last);
+    let read = json!({"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "f"}});
+    lines.push(say("msg_d", "u5", json!([read])));
+    let mut nested = say("msg_e", "u6", json!([text("a sub-agent's words")]));
+    nested["parent_tool_use_id"] = json!("t1");
+    lines.push(nested);
+    let said = fed(&mut agent_core::claude::ClaudeAdapter::new(), &lines);
+    assert_eq!(final_reply(Driver::Claude, &said), last);
+}
+
+/// Checks that an agy result is its last response step.
+#[test]
+fn an_agy_result_is_its_last_response() {
+    use serde_json::json;
+    let step = |index: u64, text: &str| {
+        json!({"event": "step_update", "step_update": {"state": "DONE", "step_index": index,
+               "step_type": "agent_response", "text_delta": text,
+               "conversation_id": "11111111-aaaa"}})
+    };
+    let lines = [step(3, "Let me look."), step(4, "Two files changed.")];
+    let said = fed(&mut agent_core::agy::AgyAdapter::default(), &lines);
+    assert_eq!(final_reply(Driver::Agy, &said), "Two files changed.");
+}
+
+/// Checks that a Codex result is the message marked final, else its last one.
+#[test]
+fn a_codex_result_is_its_final_answer() {
+    use agent_core::event::{ItemStatus, MessagePhase, StreamKind};
+    let say = |id: &str, text: &str, phase| {
+        let mut done = Envelope::item_completed(id, ItemStatus::Completed, None, None);
+        done.phase = phase;
+        [Envelope::snapshot(id, StreamKind::Assistant, text), done]
+    };
+    let (aside, answer) = (
+        Some(MessagePhase::Commentary),
+        Some(MessagePhase::FinalAnswer),
     );
-    result.item_started(None, ItemKind::Tool, false);
+    let marked = [
+        say("m1", "Let me look.", aside),
+        say("m2", "Two files changed.", answer),
+        say("m3", "Cleaning up.", aside),
+    ];
     assert_eq!(
-        result.clone().take().0,
-        "two files changed.",
-        "nothing after the last call: the last words"
+        final_reply(Driver::Codex, &marked.concat()),
+        "Two files changed."
     );
-    result.accumulate(None, "nameless", false, 1024);
-    result.item_started(None, ItemKind::Tool, false);
-    result.accumulate(None, "the end", false, 1024);
-    assert_eq!(result.take().0, "the end");
+    let bare = [say("m1", "Let me look.", None), say("m2", "Done.", None)];
+    assert_eq!(final_reply(Driver::Codex, &bare.concat()), "Done.");
+    let only = [
+        say("m1", "Let me look.", aside),
+        say("m2", "Stopped.", aside),
+    ];
+    assert_eq!(final_reply(Driver::Codex, &only.concat()), "Stopped.");
+}
+
+/// Checks that a Local result is its last reply.
+#[test]
+fn a_local_result_is_its_last_reply() {
+    use agent_core::event::StreamKind;
+    let said = [
+        Envelope::delta("assistant-1", StreamKind::Assistant, "Let me look."),
+        Envelope::delta("assistant-2", StreamKind::Assistant, "Two files "),
+        Envelope::delta("assistant-2", StreamKind::Assistant, "changed."),
+    ];
+    assert_eq!(final_reply(Driver::Local, &said), "Two files changed.");
 }
 
 /// Long commentary never crowds out the end of a run.
 #[test]
 fn a_long_commentary_never_crowds_out_the_final_reply() {
     use crate::delegation::publish::RunResult;
-    use agent_core::event::ItemKind;
     let mut result = RunResult::default();
     for i in 0..50 {
         result.accumulate(Some(&format!("c{i}")), &"chatter ".repeat(10), true, 200);
     }
-    result.item_started(Some("t"), ItemKind::Tool, false);
     result.accumulate(Some("end"), "the final reply", true, 200);
-    assert_eq!(result.take(), ("the final reply".into(), 0));
+    assert_eq!(result.take(Driver::Codex), ("the final reply".into(), 0));
     for word in 0..500 {
         result.accumulate(Some("long"), &format!("w{word} "), false, 200);
     }
-    let (text, cut) = result.take();
+    let (text, cut) = result.take(Driver::Codex);
     assert!(text.ends_with("w498 w499 "), "{text}");
     assert!(
         text.len() <= 400 && cut > 0,
@@ -1567,7 +1641,7 @@ fn a_secret_at_the_results_bound_is_redacted_before_it_is_cut() {
             let text = format!("start {secret} {}", "x".repeat(bound * words - 8));
             let mut result = RunResult::default();
             result.accumulate(None, &text, false, bound + RESULT_LOOKAHEAD);
-            let (whole, cut) = result.take();
+            let (whole, cut) = result.take(Driver::Codex);
             let parts = result_messages(&sup, &whole, cut);
             assert!(
                 parts.iter().all(|p| !p.contains("Ab3D")),

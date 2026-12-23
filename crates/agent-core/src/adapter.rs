@@ -98,6 +98,14 @@ const REGISTRY: [DriverInfo; 4] = [
 impl Driver {
     pub const ALL: [Driver; 4] = [Driver::Claude, Driver::Agy, Driver::Codex, Driver::Local];
 
+    /// Returns the message an assistant item belongs to.
+    pub fn message_of(self, item: &str) -> &str {
+        match self {
+            Driver::Claude => item.rsplit_once(':').map_or(item, |(message, _)| message),
+            Driver::Agy | Driver::Codex | Driver::Local => item,
+        }
+    }
+
     /// Returns the driver's description.
     pub fn info(self) -> &'static DriverInfo {
         match self {

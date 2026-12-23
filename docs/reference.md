@@ -908,6 +908,18 @@ is kept as `font_scale`, from 0.5× to 3×: a value outside that written into th
 by hand is read as the nearest end of it. At 2× the window needs to be at least 600 by 400
 pixels for every control to fit.
 
+**Selecting text.** Drag anywhere in the transcript, from any text or the space around it to
+any other, up or down, and everything between is selected: messages, headings, lists, tables,
+code, tool cards and what they show. Dragging past the top or bottom edge scrolls and selects
+on, and `Shift`+click extends the selection. `Ctrl+C`, or right-click → **Copy**, copies it in
+reading order, with a blank line between blocks, a table's cells separated by tabs and code as
+it is; a middle click pastes it too. `Ctrl+A` with the focus in the transcript selects the
+whole conversation, older messages not loaded yet included. `Escape` or a click elsewhere
+clears it. What a closed card hides is not selected, and button labels and a code block's
+language are left out. A click still opens a link or a card, and a drag that starts on a card's
+title selects without opening it. A selection stays while other text arrives and goes when its
+own text changes. A sub-agent's page selects the same way.
+
 **Moving around.** F6 moves the keyboard focus to the next part of the window, and Shift+F6
 to the previous one, wrapping round: the thread list, the transcript (its newest message),
 the message box, the terminal drawer while it is open, and the Changes panel while it is
@@ -1022,7 +1034,7 @@ them.
 | Placeholder | What it becomes |
 |---|---|
 | `{file}` | The first `@path` already in the draft, else the file in focus in the thread's diff panel (the row you last expanded or moved to), while the panel is open |
-| `{selection}` | The text selected in the thread's transcript, else the text selected in the composer. At most its first 8 KB is used, and a toast says when it was cut. One run of text with no space or line break, too long to check for secrets whole, is left out, and a toast says so |
+| `{selection}` | The text selected in the thread's transcript, across messages too, else the text selected in the composer. At most its first 8 KB is used, and a toast says when it was cut. One run of text with no space or line break, too long to check for secrets whole, is left out, and a toast says so |
 | `{folder}` | The thread's folder |
 | `{branch}` | The branch checked out in the thread's folder. It is read with git when you choose the prompt, away from the window, so your `/name` stays in the draft for that moment; if you type meanwhile, the answer is dropped and the draft is left as you made it. In a folder outside any git repository, or with a detached HEAD, it stays in place for you to type, and a toast says why |
 

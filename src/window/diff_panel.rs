@@ -6,6 +6,7 @@ use crate::theme::DiffColours;
 use adw::prelude::*;
 use agent_kit::commit::InProgress;
 use agent_kit::github::{PrOutcome, PrState, PushState};
+use agent_kit::ownership::Shares;
 use gtk4::glib;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -185,15 +186,134 @@ fn diff_note(diff: &TabDiff) -> Option<String> {
     }
 }
 
-/// Builds a read-only list of a diff's files.
-pub(crate) fn read_only_files(diff: &TabDiff) -> gtk4::Box {
-    files_list(diff, &|_, _| Vec::new())
+pub const MAYBE_TITLE: &str = "May be from another thread";
+const MAYBE_HINT: &str = "Changed while another thread worked in this folder, or outside any \
+turn, so whose change it is cannot be said. Not counted, and left out of a commit unless ticked.";
+const SHARED_WORDS: &str = "also another thread";
+const SHARED_HINT: &str = "This thread and another one both changed this file";
+const UNKNOWN_WORDS: &str = "Which files this thread changed could not be read, so none is \
+counted as its own.";
+const NO_OWN_WORDS: &str = "No changes certain to be this thread's";
+
+/// The line saying how many files only another thread changed, `None` when none.
+fn hidden_words(hidden: usize) -> Option<String> {
+    match hidden {
+        0 => None,
+        1 => Some("1 file changed by another thread is not shown".to_owned()),
+        n => Some(format!("{n} files changed by other threads are not shown")),
+    }
 }
 
-/// [`read_only_files`] with `actions` after each row's name: the widgets it gives for the file and its diff text.
+/// The lines under a divided diff's files: what is unknown of them, and what is left out.
+fn share_words(diff: &TabDiff, shares: &Shares) -> Vec<String> {
+    let mut out = Vec::new();
+    if shares.unknown {
+        out.push(UNKNOWN_WORDS.to_owned());
+    } else if !diff.stats.is_empty() && own_stats(diff, shares).is_empty() {
+        out.push(NO_OWN_WORDS.to_owned());
+    }
+    out.extend(hidden_words(shares.hidden));
+    out
+}
+
+/// The files of a divided diff that are the thread's own.
+fn own_stats(diff: &TabDiff, shares: &Shares) -> Vec<crate::diff::FileStat> {
+    diff.stats
+        .iter()
+        .filter(|s| !shares.maybe.contains(&s.path))
+        .cloned()
+        .collect()
+}
+
+/// A diff's files by folder, as indices, those `wanted` answers for only.
+fn grouped(
+    diff: &TabDiff,
+    wanted: &dyn Fn(&crate::diff::FileStat) -> bool,
+) -> Vec<(String, Vec<usize>)> {
+    crate::diff::group_by_folder(&diff.stats)
+        .into_iter()
+        .filter_map(|(folder, mut files)| {
+            files.retain(|i| wanted(&diff.stats[*i]));
+            (!files.is_empty()).then_some((folder, files))
+        })
+        .collect()
+}
+
+/// A dim line in the file list.
+fn caption(words: &str) -> gtk4::Label {
+    gtk4::Label::builder()
+        .label(words)
+        .xalign(0.0)
+        .wrap(true)
+        .margin_top(6)
+        .css_classes(["dim-label", "caption"])
+        .build()
+}
+
+/// The collapsible group of the `count` files in `list` that may be another thread's.
+fn maybe_group(list: &gtk4::Box, count: usize) -> gtk4::Expander {
+    let title = gtk4::Label::builder()
+        .label(MAYBE_TITLE)
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .build();
+    let files = if count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{count} files")
+    };
+    let detail = gtk4::Label::builder()
+        .label(format!("{files}, not counted"))
+        .xalign(0.0)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    let heading = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .hexpand(true)
+        .tooltip_text(MAYBE_HINT)
+        .build();
+    heading.append(&title);
+    heading.append(&detail);
+    list.set_margin_start(8);
+    let group = gtk4::Expander::builder()
+        .label_widget(&heading)
+        .child(list)
+        .margin_top(8)
+        .build();
+    group.add_css_class("diff-maybe");
+    group.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "{MAYBE_TITLE}, {files}, not counted"
+    ))]);
+    group
+}
+
+/// Builds a read-only list of a diff's files.
+pub(crate) fn read_only_files(diff: &TabDiff) -> gtk4::Box {
+    let list = files_list(diff, &|_, _| Vec::new(), &|_| true);
+    list_note(&list, diff);
+    list
+}
+
+/// Ends `list` with what is said of a diff not shown whole.
+fn list_note(list: &gtk4::Box, diff: &TabDiff) {
+    if let Some(note) = diff_note(diff) {
+        list.append(
+            &gtk4::Label::builder()
+                .label(note)
+                .xalign(0.0)
+                .wrap(true)
+                .margin_top(6)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+    }
+}
+
+/// The read-only rows of the files `wanted` answers for, with `actions` after each row's name: the widgets it gives for the file and its diff text.
 fn files_list(
     diff: &TabDiff,
     actions: &dyn Fn(&crate::diff::FileStat, &str) -> Vec<gtk4::Widget>,
+    wanted: &dyn Fn(&crate::diff::FileStat) -> bool,
 ) -> gtk4::Box {
     crate::palette::on_change(recolour_read_only);
     let colours = crate::theme::Theme::diff_colours(crate::palette::in_effect());
@@ -205,7 +325,7 @@ fn files_list(
         .build();
     let texts = file_texts(diff, "Not shown: the diff is too large.");
     let mut first = true;
-    for (folder, files) in crate::diff::group_by_folder(&diff.stats) {
+    for (folder, files) in grouped(diff, wanted) {
         list.append(&folder_header(&folder, first));
         first = false;
         for index in files {
@@ -265,17 +385,6 @@ fn files_list(
             });
             list.append(&expander);
         }
-    }
-    if let Some(note) = diff_note(diff) {
-        list.append(
-            &gtk4::Label::builder()
-                .label(note)
-                .xalign(0.0)
-                .wrap(true)
-                .margin_top(6)
-                .css_classes(["dim-label"])
-                .build(),
-        );
     }
     list
 }
@@ -638,6 +747,8 @@ struct CommitData {
     preparing: Rc<Cell<bool>>,
     listed: Rc<RefCell<Vec<CommitFile>>>,
     unticked: Rc<RefCell<BTreeSet<String>>>,
+    doubtful: Rc<RefCell<BTreeSet<String>>>,
+    doubt_unticked: Rc<RefCell<BTreeSet<String>>>,
     unticked_hunks: Rc<RefCell<HashMap<String, BTreeSet<HunkKey>>>>,
     hunk_groups: Rc<RefCell<HashMap<String, HunkFile>>>,
     ticks: Rc<RefCell<Vec<Tick>>>,
@@ -720,6 +831,26 @@ impl CommitData {
         } else {
             (true, false)
         }
+    }
+
+    /// Unticks each file newly in `maybe`, and ticks again one that left it with its box untouched.
+    fn set_doubtful(&self, maybe: &BTreeSet<String>) {
+        let mut unticked = self.unticked.borrow_mut();
+        let mut untouched = self.doubt_unticked.borrow_mut();
+        let mut doubtful = self.doubtful.borrow_mut();
+        untouched.retain(|path| {
+            let still = maybe.contains(path);
+            if !still {
+                unticked.remove(path);
+            }
+            still
+        });
+        for path in maybe.difference(&doubtful) {
+            if unticked.insert(path.clone()) {
+                untouched.insert(path.clone());
+            }
+        }
+        doubtful.clone_from(maybe);
     }
 
     /// Drops stale hunk choices after a refresh.
@@ -840,6 +971,8 @@ impl CommitBar {
                 preparing: Rc::new(Cell::new(false)),
                 listed: Rc::new(RefCell::new(Vec::new())),
                 unticked: Rc::new(RefCell::new(BTreeSet::new())),
+                doubtful: Rc::new(RefCell::new(BTreeSet::new())),
+                doubt_unticked: Rc::new(RefCell::new(BTreeSet::new())),
                 unticked_hunks: Rc::new(RefCell::new(HashMap::new())),
                 hunk_groups: Rc::new(RefCell::new(HashMap::new())),
                 ticks: Rc::new(RefCell::new(Vec::new())),
@@ -893,10 +1026,25 @@ impl CommitBar {
         self.button
             .set_sensitive(off.is_none() && !committing && !self.preparing.get());
         self.syncing.set(true);
+        let doubtful = self.doubtful.borrow();
+        let certain = self
+            .listed
+            .borrow()
+            .iter()
+            .filter(|f| !doubtful.contains(&f.path))
+            .count();
+        let chosen_certain = whole.iter().filter(|f| !doubtful.contains(&f.path)).count();
+        let all_ticked = certain > 0 && chosen_certain == certain && !partial;
+        self.all.set_tooltip_text(Some(if certain < listed {
+            "Tick or untick every file but those that may be from another thread"
+        } else {
+            "Tick or untick every file"
+        }));
         self.all.set_visible(
-            !committing && !off.is_some_and(|o| matches!(o, CommitOff::InProgress(_))),
+            certain > 0
+                && !committing
+                && !off.is_some_and(|o| matches!(o, CommitOff::InProgress(_))),
         );
-        let all_ticked = listed > 0 && chosen == listed && !partial;
         self.all.set_active(all_ticked);
         self.all.set_inconsistent(chosen > 0 && !all_ticked);
         self.syncing.set(false);
@@ -983,6 +1131,7 @@ pub struct DiffPanel {
     other_count: Rc<Cell<usize>>,
     others_noted: Rc<Cell<bool>>,
     others_open: Rc<RefCell<BTreeSet<PathBuf>>>,
+    maybe_open: Rc<RefCell<BTreeSet<Option<PathBuf>>>>,
     section_merge_handler: Rc<RefCell<Option<SectionMergeHandler>>>,
     sections_busy: Rc<RefCell<BTreeSet<PathBuf>>>,
     section_buttons: Rc<RefCell<Vec<SectionButton>>>,
@@ -998,6 +1147,7 @@ pub struct WorktreeSection {
     pub outcome: Result<DiffOutcome, String>,
     pub merge: Option<SectionMerge>,
     pub git_dir: Option<PathBuf>,
+    pub shares: Shares,
 }
 
 /// Where a section's branch merges back: its branch, the base the main checkout has out, and that checkout.
@@ -1043,13 +1193,13 @@ fn mark_section(
     }
 }
 
-/// What a section's "Commit…" commits: every committable file of its diff, whole. `None`: nothing to commit, or no checkout read.
+/// What a section's "Commit…" commits: every committable file of its diff that is the thread's own, whole. `None`: nothing to commit, or no checkout read.
 pub fn section_commit_ask(section: &WorktreeSection, diff: &TabDiff) -> Option<CommitAsk> {
     let git_dir = section.git_dir.clone()?;
     let files: Vec<CommitFile> = diff
         .stats
         .iter()
-        .filter(|stat| committable(stat))
+        .filter(|stat| committable(stat) && !section.shares.maybe.contains(&stat.path))
         .map(|stat| CommitFile {
             path: stat.path.clone(),
             old_path: stat.old_path.clone(),
@@ -1068,13 +1218,13 @@ pub fn section_commit_ask(section: &WorktreeSection, diff: &TabDiff) -> Option<C
 }
 
 /// The line under a section's title: its changes, or why it shows none.
-fn section_summary(outcome: &Result<DiffOutcome, String>) -> String {
-    match outcome {
+fn section_summary(section: &WorktreeSection) -> String {
+    match &section.outcome {
         Err(err) => format!("Git failed: {err}"),
         Ok(DiffOutcome::NotRepo) => "No longer a git repository".to_owned(),
         Ok(DiffOutcome::Unavailable(reason)) => reason.clone(),
         Ok(DiffOutcome::Ready(diff)) if diff.stats.is_empty() => "No changes".to_owned(),
-        Ok(DiffOutcome::Ready(diff)) => crate::diff::summary(&diff.stats),
+        Ok(DiffOutcome::Ready(diff)) => crate::diff::summary(&own_stats(diff, &section.shares)),
     }
 }
 
@@ -1521,6 +1671,7 @@ impl DiffPanel {
             other_count: Rc::new(Cell::new(0)),
             others_noted: Rc::new(Cell::new(false)),
             others_open: Rc::new(RefCell::new(BTreeSet::new())),
+            maybe_open: Rc::new(RefCell::new(BTreeSet::new())),
             section_merge_handler: Rc::new(RefCell::new(None)),
             sections_busy: Rc::new(RefCell::new(BTreeSet::new())),
             section_buttons: Rc::new(RefCell::new(Vec::new())),
@@ -1616,10 +1767,12 @@ impl DiffPanel {
                 return;
             }
             let tick = all.is_active();
+            let doubtful = bar.doubtful.borrow().clone();
+            let skips = |path: &str| tick && doubtful.contains(path);
             {
                 let mut unticked = bar.unticked.borrow_mut();
                 let mut unticked_hunks = bar.unticked_hunks.borrow_mut();
-                for file in bar.listed.borrow().iter() {
+                for file in bar.listed.borrow().iter().filter(|f| !skips(&f.path)) {
                     if tick {
                         unticked.remove(&file.path);
                     } else {
@@ -1630,14 +1783,14 @@ impl DiffPanel {
             }
             bar.syncing.set(true);
             all.set_inconsistent(false);
-            for (check, _) in bar.ticks.borrow().iter() {
-                if let Some(check) = check.upgrade() {
+            for (check, path) in bar.ticks.borrow().iter() {
+                if let Some(check) = check.upgrade().filter(|_| !skips(path)) {
                     check.set_inconsistent(false);
                     check.set_active(tick);
                 }
             }
-            for (check, _, _) in bar.hunk_ticks.borrow().iter() {
-                if let Some(check) = check.upgrade() {
+            for (check, path, _) in bar.hunk_ticks.borrow().iter() {
+                if let Some(check) = check.upgrade().filter(|_| !skips(path)) {
                     check.set_active(tick);
                 }
             }
@@ -2222,7 +2375,9 @@ impl DiffPanel {
         let mut child = self.files.first_child();
         while let Some(widget) = child {
             if let Ok(expander) = widget.clone().downcast::<gtk4::Expander>() {
-                out.push(expander);
+                if expander.has_css_class("diff-file") {
+                    out.push(expander);
+                }
             }
             child = widget.next_sibling();
         }
@@ -2237,8 +2392,19 @@ impl DiffPanel {
         generation
     }
 
-    /// Shows a finished refresh.
+    /// Shows a finished refresh whose every file is the thread's own.
+    #[cfg(test)]
     pub fn show(&self, generation: u64, result: Result<DiffOutcome, String>) {
+        self.show_shared(generation, result, &Shares::default());
+    }
+
+    /// Shows a finished refresh, its files set apart by whose `shares` says they are.
+    pub fn show_shared(
+        &self,
+        generation: u64,
+        result: Result<DiffOutcome, String>,
+        shares: &Shares,
+    ) {
         if !self.generation.is_current(generation) {
             return;
         }
@@ -2274,9 +2440,10 @@ impl DiffPanel {
                 self.sync_sections();
             }
             Ok(DiffOutcome::Ready(diff)) if diff.stats.is_empty() => {
-                self.show_status("at-object-select-symbolic", "No changes", "", false)
+                let hidden = hidden_words(shares.hidden).unwrap_or_default();
+                self.show_status("at-object-select-symbolic", "No changes", &hidden, false)
             }
-            Ok(DiffOutcome::Ready(diff)) => self.show_diff(&diff),
+            Ok(DiffOutcome::Ready(diff)) => self.show_diff(&diff, shares),
         }
         self.commit.sync(self.pr_pushing.get());
     }
@@ -2424,7 +2591,7 @@ impl DiffPanel {
             .ellipsize(gtk4::pango::EllipsizeMode::Middle)
             .css_classes(["heading"])
             .build();
-        let summary = section_summary(&section.outcome);
+        let summary = section_summary(section);
         let detail = gtk4::Label::builder()
             .label(format!("{} · {summary}", section.detail))
             .xalign(0.0)
@@ -2540,7 +2707,7 @@ impl DiffPanel {
             diff.to_checkpoint.clone(),
         ))));
         let worktree = section.path.clone();
-        body.append(&files_list(diff, &|stat, text| {
+        let actions = |stat: &crate::diff::FileStat, text: &str| -> Vec<gtk4::Widget> {
             vec![
                 self.open_button(stat.path.clone(), Rc::clone(&sides), Some(worktree.clone()))
                     .upcast(),
@@ -2551,8 +2718,51 @@ impl DiffPanel {
                 )
                 .upcast(),
             ]
-        }));
+        };
+        let maybe = &section.shares.maybe;
+        body.append(&files_list(diff, &actions, &|s| !maybe.contains(&s.path)));
+        if !maybe.is_empty() {
+            let list = files_list(diff, &actions, &|s| maybe.contains(&s.path));
+            let group = maybe_group(&list, maybe.len());
+            self.keep_maybe_open(&group, Some(section.path.clone()));
+            body.append(&group);
+        }
+        for words in share_words(diff, &section.shares) {
+            body.append(&caption(&words));
+        }
+        list_note(&body, diff);
         body
+    }
+
+    /// Opens `group` as it was left in `place` and remembers how it is left next.
+    fn keep_maybe_open(&self, group: &gtk4::Expander, place: Option<PathBuf>) {
+        group.set_expanded(self.maybe_open.borrow().contains(&place));
+        let open = Rc::clone(&self.maybe_open);
+        group.connect_expanded_notify(move |group| {
+            if group.is_expanded() {
+                open.borrow_mut().insert(place.clone());
+            } else {
+                open.borrow_mut().remove(&place);
+            }
+        });
+    }
+
+    /// The group of files that may be another thread's, while there is one (tests).
+    #[cfg(test)]
+    pub fn maybe_files(&self) -> Option<(gtk4::Expander, Vec<String>)> {
+        let group = crate::testutil::descendants(self.files.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("diff-maybe"))
+            .and_downcast::<gtk4::Expander>()?;
+        let list = group.child()?;
+        let listed = self
+            .rows
+            .borrow()
+            .iter()
+            .filter(|(_, row)| row.is_ancestor(&list))
+            .map(|(path, _)| path.clone())
+            .collect();
+        Some((group, listed))
     }
 
     /// One of a section's action buttons, off while an action on its worktree is under way.
@@ -2741,6 +2951,7 @@ impl DiffPanel {
                 return;
             }
             let tick = check.is_active();
+            bar.doubt_unticked.borrow_mut().remove(&owned);
             if tick {
                 bar.unticked.borrow_mut().remove(&owned);
             } else {
@@ -2811,6 +3022,7 @@ impl DiffPanel {
                 return;
             }
             let tick = check.is_active();
+            bar.doubt_unticked.borrow_mut().remove(&owned);
             let keys: Vec<HunkKey> = bar
                 .hunk_groups
                 .borrow()
@@ -2883,9 +3095,13 @@ impl DiffPanel {
         self.undo.is_visible() && self.undo_to.borrow().is_some()
     }
 
-    fn show_diff(&self, diff: &TabDiff) {
+    fn show_diff(&self, diff: &TabDiff, shares: &Shares) {
         self.set_undo(diff.undo_to.clone());
-        self.summary.set_text(&crate::diff::summary(&diff.stats));
+        self.summary
+            .set_text(&crate::diff::summary(&own_stats(diff, shares)));
+        if self.commit.uncommitted.get() {
+            self.commit.set_doubtful(&shares.maybe);
+        }
         let base = self.begun_base.get();
         let sides = Some((diff.from.clone(), diff.to_checkpoint.clone()));
         let same = self.shown_base.replace(Some(base)) == Some(base)
@@ -2922,50 +3138,37 @@ impl DiffPanel {
                 .collect(),
         );
 
-        let mut rows = 0;
-        for (folder, files) in crate::diff::group_by_folder(&diff.stats) {
-            self.files.append(&folder_header(&folder, rows == 0));
-            for index in files {
-                let stat = &diff.stats[index];
-                let (text, why_hidden) = texts[index].clone();
-                if self.commit.uncommitted.get() && committable(stat) {
-                    self.commit.listed.borrow_mut().push(CommitFile {
-                        path: stat.path.clone(),
-                        old_path: stat.old_path.clone(),
-                    });
-                    if why_hidden.is_none() && stat.old_path.is_none() {
-                        if let Some((header, hunks)) = agent_kit::diff::split_hunks(&text) {
-                            if !header.contains("\nnew file mode ")
-                                && !header.contains("\ndeleted file mode ")
-                            {
-                                if hunks.len() >= 2 {
-                                    self.commit.hunk_groups.borrow_mut().insert(
-                                        stat.path.clone(),
-                                        HunkFile {
-                                            chunk: text.clone(),
-                                            hunks,
-                                        },
-                                    );
-                                } else if let [only] = hunks.as_slice() {
-                                    let excluded = self
-                                        .commit
-                                        .unticked_hunks
-                                        .borrow()
-                                        .get(&stat.path)
-                                        .is_some_and(|s| s.contains(&hunk_key(only)));
-                                    if excluded {
-                                        self.commit.unticked.borrow_mut().insert(stat.path.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
+        let fill = |into: &gtk4::Box, maybe: bool| {
+            let mut rows = 0;
+            let wanted = |s: &crate::diff::FileStat| shares.maybe.contains(&s.path) == maybe;
+            for (folder, files) in grouped(diff, &wanted) {
+                into.append(&folder_header(&folder, rows == 0));
+                for index in files {
+                    let stat = &diff.stats[index];
+                    let (text, why_hidden) = texts[index].clone();
+                    self.list_for_commit(stat, &text, why_hidden.is_none());
+                    let both = shares.shared.contains(&stat.path);
+                    let row = self.file_row(stat, text, why_hidden, both);
+                    into.append(&row);
+                    self.rows.borrow_mut().push((stat.path.clone(), row));
+                    rows += 1;
                 }
-                let row = self.file_row(stat, text, why_hidden);
-                self.files.append(&row);
-                self.rows.borrow_mut().push((stat.path.clone(), row));
-                rows += 1;
             }
+            rows
+        };
+        let rows = fill(&self.files, false);
+        if !shares.maybe.is_empty() {
+            let list = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Vertical)
+                .spacing(2)
+                .build();
+            fill(&list, true);
+            let group = maybe_group(&list, shares.maybe.len());
+            self.keep_maybe_open(&group, None);
+            self.files.append(&group);
+        }
+        for words in share_words(diff, shares) {
+            self.files.append(&caption(&words));
         }
         self.commit.prune_hunk_choices();
         self.file_rows.set(rows);
@@ -2980,6 +3183,45 @@ impl DiffPanel {
         match place {
             Some(place) => self.return_to(place),
             None => self.page.vadjustment().set_value(0.0),
+        }
+    }
+
+    /// Lists a file for "Commit…", with its hunks when it has several; `text` is its diff when `whole`.
+    fn list_for_commit(&self, stat: &crate::diff::FileStat, text: &str, whole: bool) {
+        if !self.commit.uncommitted.get() || !committable(stat) {
+            return;
+        }
+        self.commit.listed.borrow_mut().push(CommitFile {
+            path: stat.path.clone(),
+            old_path: stat.old_path.clone(),
+        });
+        if !whole || stat.old_path.is_some() {
+            return;
+        }
+        let Some((header, hunks)) = agent_kit::diff::split_hunks(text) else {
+            return;
+        };
+        if header.contains("\nnew file mode ") || header.contains("\ndeleted file mode ") {
+            return;
+        }
+        if hunks.len() >= 2 {
+            self.commit.hunk_groups.borrow_mut().insert(
+                stat.path.clone(),
+                HunkFile {
+                    chunk: text.to_owned(),
+                    hunks,
+                },
+            );
+        } else if let [only] = hunks.as_slice() {
+            let excluded = self
+                .commit
+                .unticked_hunks
+                .borrow()
+                .get(&stat.path)
+                .is_some_and(|s| s.contains(&hunk_key(only)));
+            if excluded {
+                self.commit.unticked.borrow_mut().insert(stat.path.clone());
+            }
         }
     }
 
@@ -3025,12 +3267,13 @@ impl DiffPanel {
         glib::idle_add_local_once(move || adjustment.set_value(place.scroll));
     }
 
-    /// Builds one changed file's collapsed row.
+    /// Builds one changed file's collapsed row, saying so when `both` threads changed it.
     fn file_row(
         &self,
         stat: &crate::diff::FileStat,
         text: String,
         why_hidden: Option<&'static str>,
+        both: bool,
     ) -> gtk4::Expander {
         let label = gtk4::Label::builder()
             .label(crate::diff::file_label(stat))
@@ -3048,6 +3291,15 @@ impl DiffPanel {
             }
         }
         title.append(&label);
+        if both {
+            title.append(
+                &gtk4::Label::builder()
+                    .label(SHARED_WORDS)
+                    .tooltip_text(SHARED_HINT)
+                    .css_classes(["dim-label", "caption", "diff-shared"])
+                    .build(),
+            );
+        }
         title.append(&self.open_button(stat.path.clone(), Rc::clone(&self.shown_sides), None));
         title.append(&self.editor_button(
             stat.path.clone(),
@@ -3424,6 +3676,7 @@ pub(crate) mod tests {
             outcome,
             merge: None,
             git_dir: Some(PathBuf::from(path).join(".git")),
+            shares: Shares::default(),
         }
     }
 
@@ -3578,8 +3831,11 @@ pub(crate) mod tests {
     fn quiet_worktrees_are_counted_in_one_line() {
         assert_eq!(quiet_words(1), "1 other worktree, no changes");
         assert_eq!(quiet_words(3), "3 other worktrees, no changes");
-        assert_eq!(section_summary(&Err("x".into())), "Git failed: x");
-        assert_eq!(section_summary(&ready(&[])), "No changes");
+        assert_eq!(
+            section_summary(&section("/w/x", Err("x".into()))),
+            "Git failed: x"
+        );
+        assert_eq!(section_summary(&section("/w/x", ready(&[]))), "No changes");
     }
 
     #[test]
@@ -3739,6 +3995,154 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|(check, path)| check.upgrade().map(|c| (path.clone(), c.is_active())))
             .collect()
+    }
+
+    /// The shares of a diff whose `maybe` files are uncertain and whose `shared` ones both threads changed.
+    fn shares(maybe: &[&str], shared: &[&str], hidden: usize) -> Shares {
+        let set = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect();
+        Shares {
+            maybe: set(maybe),
+            shared: set(shared),
+            hidden,
+            unknown: false,
+        }
+    }
+
+    /// Every label's text below `root`.
+    fn texts(root: &impl IsA<gtk4::Widget>) -> Vec<String> {
+        crate::testutil::descendants(root.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+            .map(|l| l.text().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn uncertain_files_go_in_a_collapsed_group_that_is_not_counted() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let show = |maybe: &[&str]| {
+            panel.show_shared(
+                panel.begin(),
+                ready(&["mine.rs", "both.rs", "odd.rs"]),
+                &shares(maybe, &["both.rs"], 2),
+            );
+        };
+        show(&["odd.rs"]);
+        let (group, files) = panel.maybe_files().expect("the group");
+        assert!(!group.is_expanded());
+        assert_eq!(files, ["odd.rs"]);
+        assert!(panel.summary.text().starts_with("2 files"));
+        let lines = texts(&panel.files);
+        assert!(lines.iter().any(|t| t == MAYBE_TITLE));
+        assert_eq!(lines.iter().filter(|t| *t == SHARED_WORDS).count(), 1);
+        assert!(lines
+            .iter()
+            .any(|t| t == "2 files changed by other threads are not shown"));
+
+        group.set_expanded(true);
+        show(&["odd.rs"]);
+        assert!(panel.maybe_files().is_some_and(|(g, _)| g.is_expanded()));
+        show(&[]);
+        assert!(panel.maybe_files().is_none());
+        assert!(panel.summary.text().starts_with("3 files"));
+    }
+
+    #[test]
+    fn an_unread_attribution_says_so_and_counts_nothing() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let mut unknown = shares(&["a.rs"], &[], 0);
+        unknown.unknown = true;
+        panel.show_shared(panel.begin(), ready(&["a.rs"]), &unknown);
+        assert_eq!(panel.maybe_files().map(|(_, f)| f.len()), Some(1));
+        assert!(texts(&panel.files).iter().any(|t| t == UNKNOWN_WORDS));
+        assert!(!panel.summary.text().starts_with("1 file"));
+    }
+
+    #[test]
+    fn a_commit_leaves_uncertain_files_out_until_they_are_ticked() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let show = |maybe: &[&str]| {
+            let generation = panel.begin();
+            panel.show_shared(
+                generation,
+                ready(&["mine.rs", "odd.rs", "other.rs"]),
+                &shares(maybe, &[], 0),
+            );
+            panel.show_commit(generation, Some(PathBuf::from("/repo")), None);
+        };
+        let ticked = || {
+            ticks(&panel)
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(path, _)| path)
+                .collect::<Vec<_>>()
+        };
+        show(&["odd.rs", "other.rs"]);
+        assert_eq!(ticked(), ["mine.rs"]);
+
+        panel.commit.all.set_active(true);
+        panel.commit.all.set_active(false);
+        assert!(ticked().is_empty());
+        panel.commit.all.set_active(true);
+        assert_eq!(ticked(), ["mine.rs"], "all takes no uncertain file");
+
+        let tick = panel
+            .commit
+            .ticks
+            .borrow()
+            .iter()
+            .find(|(_, path)| path == "odd.rs")
+            .and_then(|(check, _)| check.upgrade())
+            .unwrap();
+        tick.set_active(true);
+        show(&["odd.rs", "other.rs"]);
+        assert_eq!(ticked(), ["mine.rs", "odd.rs"], "the user's tick stays");
+
+        show(&["odd.rs"]);
+        assert_eq!(ticked(), ["mine.rs", "other.rs", "odd.rs"]);
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_the_uncertain_group_is_drawn_below_the_threads_own_files() {
+        let ctx = crate::testutil::native_init();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let window = adw::Window::builder()
+            .default_width(460)
+            .default_height(420)
+            .content(&panel.root)
+            .build();
+        panel.set_shown(true);
+        window.present();
+        assert!(crate::testutil::pump_until(&ctx, 5, || panel
+            .root
+            .is_mapped()));
+        let generation = panel.begin();
+        panel.show_shared(
+            generation,
+            ready(&["src/app.rs", "src/shared.rs", "src/build.rs", "notes.txt"]),
+            &shares(&["src/build.rs", "notes.txt"], &["src/shared.rs"], 1),
+        );
+        panel.show_commit(generation, Some(PathBuf::from("/repo")), None);
+        let (group, files) = panel.maybe_files().expect("the group");
+        assert_eq!(files.len(), 2);
+        assert!(crate::testutil::pump_until(&ctx, 5, || group.is_mapped()));
+        crate::testutil::settle(&ctx);
+        let mapped = |name: &str| {
+            let rows = panel.rows.borrow();
+            rows.iter().any(|(p, row)| p == name && row.is_mapped())
+        };
+        assert!(mapped("src/app.rs"));
+        assert!(!mapped("notes.txt"), "the group starts closed");
+        crate::testutil::capture_window(window.upcast_ref(), "changes-maybe-closed");
+        group.set_expanded(true);
+        assert!(crate::testutil::pump_until(&ctx, 5, || mapped("notes.txt")));
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "changes-maybe-open");
+        window.destroy();
     }
 
     /// Checks that the merge bar names the base or says it is not recorded.

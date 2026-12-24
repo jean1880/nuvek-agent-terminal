@@ -244,6 +244,9 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   matching known patterns are masked; one in another format may remain. The file is written
   privately (readable only by you) and atomically. The entry is greyed out for a thread with no
   messages.
+- **Select anything with the mouse**: one drag selects across messages, code, tables and tool
+  cards, scrolls at the edges, and copies as clean text; `Ctrl+A` takes the whole
+  conversation. See the [reference](reference.md).
 
 ### Approvals and rules
 

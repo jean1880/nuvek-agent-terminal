@@ -355,7 +355,7 @@ fn native_ux_matrix() {
 }
 
 /// A window of `width` px holding a demo-backed view that has replayed `history`.
-fn shown_view(
+pub(super) fn shown_view(
     width: i32,
     history: &[Envelope],
     ctx: &glib::MainContext,
@@ -426,7 +426,10 @@ fn press_reaches(
 }
 
 /// The first widget under `root` of type `T` with CSS class `class`.
-fn find_with_class<T: IsA<gtk4::Widget>>(root: &impl IsA<gtk4::Widget>, class: &str) -> T {
+pub(super) fn find_with_class<T: IsA<gtk4::Widget>>(
+    root: &impl IsA<gtk4::Widget>,
+    class: &str,
+) -> T {
     crate::testutil::descendants(root.upcast_ref())
         .into_iter()
         .filter(|w| w.has_css_class(class) && w.is_mapped())
@@ -445,7 +448,12 @@ fn ancestor<T: IsA<gtk4::Widget>>(w: &impl IsA<gtk4::Widget>) -> T {
     panic!("no {} above the widget", std::any::type_name::<T>())
 }
 
-fn item_started(id: &str, kind: ItemKind, title: &str, input: serde_json::Value) -> Envelope {
+pub(super) fn item_started(
+    id: &str,
+    kind: ItemKind,
+    title: &str,
+    input: serde_json::Value,
+) -> Envelope {
     Envelope::item_started(id, kind, title, Some(input), None)
 }
 

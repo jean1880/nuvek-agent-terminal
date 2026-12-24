@@ -618,7 +618,7 @@ mod tests {
             Direction::ChildToParent,
             Direction::Peer,
         ] {
-            for kind in kinds {
+            for kind in MessageKind::ALL {
                 let r = delivery_allowed(dir, kind, Mode::AcceptEdits, Some(TaskMode::Ask));
                 let expected = if kind_allowed(dir, kind) {
                     Ok(())

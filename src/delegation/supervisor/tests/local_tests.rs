@@ -287,6 +287,7 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
                     model: None,
                     effort: Some("high".into()),
                     workspace: WorkspaceRequest::IsolatedWorktree { base: None },
+                    wake: None,
                     expected_authority_epoch: None,
                     idempotency_key: IdempotencyKey::parse("local-spawn-child").unwrap(),
                 },
@@ -343,6 +344,7 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
             ToolRequest::Wait(agent_core::delegation::wire::WaitRequest {
                 workers: Some(vec![worker.clone()]),
                 mailbox: Some(true),
+                messages_only: None,
                 after: None,
                 timeout_ms: Some(0),
                 max_events: None,

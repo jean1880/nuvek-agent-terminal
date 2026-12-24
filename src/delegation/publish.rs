@@ -1,13 +1,15 @@
 use super::seam::ChildPublish;
 use super::supervisor::{Supervisor, HISTORY_BYTES, HISTORY_EVENTS};
+use agent_core::adapter::Driver;
+use agent_core::delegation::mailbox::run_report;
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::EventCategory;
 use agent_core::delegation::{ProcessGeneration, WorkerId};
-use agent_core::event::{Envelope, Event, StreamKind, TurnState};
+use agent_core::event::{Envelope, Event, ItemKind, MessagePhase, StreamKind, TurnState};
 use agent_core::redact::stream::{StreamKey, StreamSanitiser};
 use agent_kit::store::delegation_typed::{Completion, DispatchFact, LinkSpec, PublishEvent};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 /// A publication's commit.
@@ -36,6 +38,8 @@ struct PendingPublication {
     bytes: usize,
     bootstrap: bool,
     terminal: bool,
+    told: bool,
+    broken: bool,
 }
 
 pub(super) struct Publisher {
@@ -46,71 +50,139 @@ pub(super) struct Publisher {
     pending: Rc<RefCell<VecDeque<PendingPublication>>>,
     pending_bytes: Rc<Cell<usize>>,
     publishing: Rc<Cell<bool>>,
-    result: RefCell<Vec<ResultItem>>,
+    result: RefCell<RunResult>,
     failed: Rc<Cell<bool>>,
+    broken_ends: Rc<Cell<usize>>,
 }
 
 pub(super) const RESULT_LOOKAHEAD: usize = 256;
 
-/// One assistant item's share of a run's result.
-pub(super) struct ResultItem {
-    item: Option<String>,
-    text: String,
-    cut: usize,
-}
-
-/// Adds `text` to `item`'s share of `items`.
+/// One stream of one item in one generation.
 type StreamId = (u64, String, String);
 
 const UNIDENTIFIED: &str = "unidentified";
 
-/// Gives `item` its place in `items` if it has none yet.
-pub(super) fn note_item(items: &mut Vec<ResultItem>, item: Option<&str>) {
-    let item = item.unwrap_or(UNIDENTIFIED);
-    if !items.iter().any(|i| i.item.as_deref() == Some(item)) {
-        items.push(ResultItem {
-            item: Some(item.to_owned()),
+/// One assistant item's share of a run's result.
+#[derive(Clone)]
+struct ResultItem {
+    item: String,
+    text: String,
+    cut: usize,
+}
+
+/// What a run has said so far.
+#[derive(Clone, Default)]
+pub(super) struct RunResult {
+    items: Vec<ResultItem>,
+    finals: HashSet<String>,
+    nested: HashSet<String>,
+    error: Option<String>,
+}
+
+impl RunResult {
+    /// Gives `item` its place if it has none yet, and returns it.
+    pub(super) fn note_item(&mut self, item: Option<&str>) -> usize {
+        let item = item.unwrap_or(UNIDENTIFIED);
+        if let Some(at) = self.items.iter().position(|i| i.item == item) {
+            return at;
+        }
+        self.items.push(ResultItem {
+            item: item.to_owned(),
             text: String::new(),
             cut: 0,
         });
+        self.items.len() - 1
+    }
+
+    /// Notes what an event says of the message it belongs to.
+    pub(super) fn observe(&mut self, env: &Envelope) {
+        let Some(item) = env.item.as_deref() else {
+            return;
+        };
+        if env.phase == Some(MessagePhase::FinalAnswer) {
+            self.finals.insert(item.to_owned());
+        }
+        if let Event::ItemStarted {
+            kind: ItemKind::AssistantMessage,
+            parent: Some(_),
+            ..
+        } = &env.event
+        {
+            self.nested.insert(item.to_owned());
+        }
+    }
+
+    /// Adds `text` to `item`'s share, dropping the oldest text past twice `limit`.
+    pub(super) fn accumulate(
+        &mut self,
+        item: Option<&str>,
+        text: &str,
+        replace: bool,
+        limit: usize,
+    ) {
+        if item.is_some_and(|item| self.nested.contains(item)) {
+            return;
+        }
+        let at = self.note_item(item);
+        let entry = &mut self.items[at];
+        if replace {
+            entry.text.clear();
+            entry.cut = 0;
+        }
+        entry.text.push_str(text);
+        let used: usize = self.items.iter().map(|i| i.text.len()).sum();
+        if used <= limit.saturating_mul(2) {
+            return;
+        }
+        let mut over = used - limit;
+        for entry in &mut self.items {
+            if over == 0 {
+                break;
+            }
+            let kept = whole_words(&entry.text, entry.text.len().saturating_sub(over));
+            let dropped = entry.text.len() - kept.len();
+            entry.text.drain(..dropped);
+            entry.cut = entry.cut.saturating_add(dropped);
+            over = over.saturating_sub(dropped);
+        }
+    }
+
+    /// Takes the last message, one marked final before any other, and the bytes cut from it.
+    pub(super) fn take(&mut self, driver: Driver) -> (String, usize) {
+        let taken = std::mem::take(self);
+        let said = |i: &&ResultItem| !i.text.trim().is_empty();
+        let last = taken
+            .items
+            .iter()
+            .filter(said)
+            .rfind(|i| taken.finals.contains(&i.item))
+            .or_else(|| taken.items.iter().rfind(said));
+        let Some(message) = last.map(|i| driver.message_of(&i.item)) else {
+            return (String::new(), 0);
+        };
+        let of_message = |i: &&ResultItem| driver.message_of(&i.item) == message;
+        let blocks: Vec<_> = taken.items.iter().filter(said).filter(of_message).collect();
+        let text = blocks
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (text, blocks.iter().map(|i| i.cut).sum())
     }
 }
 
-pub(super) fn accumulate(
-    items: &mut Vec<ResultItem>,
-    item: Option<&str>,
-    text: &str,
-    replace: bool,
-    limit: usize,
-) {
-    let item = item.unwrap_or(UNIDENTIFIED);
-    note_item(items, Some(item));
-    let Some(at) = items.iter().position(|i| i.item.as_deref() == Some(item)) else {
-        return;
-    };
-    if replace {
-        items[at].text.clear();
-        items[at].cut = 0;
+/// The end of `text`, at most `max` bytes, starting at a word when one starts soon.
+fn whole_words(text: &str, max: usize) -> &str {
+    let kept = agent_core::text::truncate_start_bytes(text, max);
+    if kept.len() == text.len() {
+        return kept;
     }
-    let used: usize = items.iter().map(|i| i.text.len()).sum();
-    let kept = agent_core::text::truncate_bytes(text, limit.saturating_sub(used));
-    let entry = &mut items[at];
-    entry.text.push_str(kept);
-    entry.cut = entry.cut.saturating_add(text.len() - kept.len());
+    match kept.find(char::is_whitespace) {
+        Some(at) if at <= RESULT_LOOKAHEAD => &kept[at..],
+        _ => kept,
+    }
 }
 
-/// The run's whole result, its items in order, and the bytes cut from it as it arrived.
-pub(super) fn take_result(items: &mut Vec<ResultItem>) -> (String, usize) {
-    let items = std::mem::take(items);
-    let cut = items.iter().map(|i| i.cut).sum();
-    let text = items
-        .iter()
-        .map(|i| i.text.as_str())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    (text, cut)
-}
 impl Publisher {
     pub(super) fn new(supervisor: Weak<Supervisor>, worker: WorkerId) -> Self {
         Self {
@@ -121,8 +193,9 @@ impl Publisher {
             pending: Rc::new(RefCell::new(VecDeque::new())),
             pending_bytes: Rc::new(Cell::new(0)),
             publishing: Rc::new(Cell::new(false)),
-            result: RefCell::new(Vec::new()),
+            result: RefCell::default(),
             failed: Rc::new(Cell::new(false)),
+            broken_ends: Rc::new(Cell::new(0)),
         }
     }
     /// How many streams the sanitiser is keyed for.
@@ -133,17 +206,13 @@ impl Publisher {
     /// The run's result as it stands, for tests.
     #[cfg(test)]
     pub(super) fn result_so_far(&self) -> String {
-        let items = self
-            .result
-            .borrow()
-            .iter()
-            .map(|i| ResultItem {
-                item: i.item.clone(),
-                text: i.text.clone(),
-                cut: i.cut,
-            })
-            .collect::<Vec<_>>();
-        take_result(&mut { items }).0
+        self.result.borrow().clone().take(self.driver()).0
+    }
+    /// The agent this worker runs.
+    fn driver(&self) -> Driver {
+        let sup = self.supervisor.upgrade();
+        sup.and_then(|s| s.state.borrow().workers.get(&self.worker).map(|w| w.driver))
+            .unwrap_or(Driver::Claude)
     }
     /// Stores and delivers `env` in the worker's current run, or in `origin`.
     fn enqueue(&self, env: Envelope, origin: Option<&Scope>) {
@@ -171,7 +240,7 @@ impl Publisher {
             link.process_generation = scope.generation.0;
         }
         if matches!(env.event, Event::TurnStarted { .. }) {
-            self.result.borrow_mut().clear();
+            *self.result.borrow_mut() = RunResult::default();
         }
         if !bootstrap {
             let limit = result_bound(&sup).saturating_add(RESULT_LOOKAHEAD);
@@ -180,18 +249,28 @@ impl Publisher {
                 Event::ContentDelta {
                     stream: StreamKind::Assistant,
                     text,
-                } => accumulate(&mut result, env.item.as_deref(), text, false, limit),
+                } => result.accumulate(env.item.as_deref(), text, false, limit),
                 Event::ContentSnapshot {
                     stream: StreamKind::Assistant,
                     text,
-                } => accumulate(&mut result, env.item.as_deref(), text, true, limit),
+                } => result.accumulate(env.item.as_deref(), text, true, limit),
+                Event::Error { message } => result.error = Some(message.clone()),
                 _ => {}
             }
         }
         let completion = if !bootstrap {
-            if let (Event::TurnCompleted { state, usage, .. }, Some(run)) = (&env.event, &scope.run)
+            if let (
+                Event::TurnCompleted {
+                    state,
+                    usage,
+                    error,
+                    ..
+                },
+                Some(run),
+            ) = (&env.event, &scope.run)
             {
-                let (text, cut) = take_result(&mut self.result.borrow_mut());
+                let said = self.result.borrow().error.clone();
+                let (text, cut) = self.result.borrow_mut().take(self.driver());
                 sup.log_run_end(
                     &self.worker,
                     run,
@@ -199,7 +278,12 @@ impl Publisher {
                     usage.as_ref(),
                     Some(&text),
                 );
-                let parts = result_messages(&sup, &text, cut);
+                let parts = if sup.claim_run_end(&self.worker, run) {
+                    let report = run_report(*state, &text, error.as_deref().or(said.as_deref()));
+                    result_messages(&sup, &report, cut)
+                } else {
+                    Vec::new()
+                };
                 Some(Completion {
                     run: run.clone(),
                     state: agent_core::delegation::lifecycle::run_state_after(*state),
@@ -216,6 +300,17 @@ impl Publisher {
         } else {
             None
         };
+        let broken = completion
+            .as_ref()
+            .is_some_and(|c| c.state != agent_core::delegation::lifecycle::RunState::Completed);
+        let death = match &env.event {
+            Event::SessionExited {
+                code,
+                expected: false,
+            } => self.death_report(&sup, scope.run.as_ref(), *code),
+            _ => None,
+        };
+        let told = completion.is_some() || death.is_some();
         let bytes = encoded_len(&event.envelope)
             .saturating_add(event.links.len() * 512)
             .saturating_add(
@@ -237,7 +332,11 @@ impl Publisher {
             return;
         }
         let terminal = completion.is_some();
+        let worker = self.worker.clone();
         let job = move |s: &agent_kit::store::Store| {
+            if let Some(text) = &death {
+                s.report_worker_trouble(&worker, text)?;
+            }
             if let Some(mut completion) = completion {
                 let stored = s.delegation_run(completion.run.as_str())?;
                 if !stored.is_some_and(|r| r.settled()) {
@@ -262,7 +361,7 @@ impl Publisher {
             }
         };
         let receipt = if let Some(writer) = sup.services.handle.writer() {
-            if terminal {
+            if told {
                 writer.durable_receipt_sized("complete delegated event", bytes, job)
             } else {
                 writer.call_result_receipt("publish delegated event", bytes, job)
@@ -280,7 +379,12 @@ impl Publisher {
             bytes,
             bootstrap,
             terminal,
+            told,
+            broken,
         });
+        if broken {
+            self.broken_ends.set(self.broken_ends.get() + 1);
+        }
         if self.publishing.replace(true) {
             return;
         }
@@ -290,6 +394,7 @@ impl Publisher {
         let weak = self.supervisor.clone();
         let worker = self.worker.clone();
         let failed = self.failed.clone();
+        let broken_ends = self.broken_ends.clone();
         gtk4::glib::spawn_future_local(async move {
             loop {
                 let next = queue.borrow_mut().pop_front();
@@ -302,13 +407,16 @@ impl Publisher {
                     .await
                     .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
                 pending_bytes.set(pending_bytes.get().saturating_sub(next.bytes));
+                if next.broken {
+                    broken_ends.set(broken_ends.get().saturating_sub(1));
+                }
                 let Some(sup) = weak.upgrade() else {
                     publishing.set(false);
                     return;
                 };
                 match result {
                     Ok(seq) => {
-                        if next.terminal {
+                        if next.told {
                             sup.notify_run_reports(&worker);
                         }
                         sup.on_child_envelope(
@@ -341,6 +449,29 @@ impl Publisher {
                 }
             }
         });
+    }
+    /// What the parent is told of a process that died, unless its run's end says it.
+    fn death_report(
+        &self,
+        sup: &Supervisor,
+        run: Option<&agent_core::delegation::RunId>,
+        code: Option<i32>,
+    ) -> Option<String> {
+        let open = {
+            let state = sup.state.borrow();
+            let w = state.workers.get(&self.worker)?;
+            if matches!(w.row.state.as_str(), "closed" | "failed") || state.shutting_down {
+                return None;
+            }
+            run.filter(|run| w.told_run.as_ref() != Some(*run))
+        };
+        if !sup.claim_failure(&self.worker, open) || self.broken_ends.get() > 0 {
+            return None;
+        }
+        let code = code.map(|c| format!(" with code {c}")).unwrap_or_default();
+        Some(format!(
+            "[The worker's process exited unexpectedly{code}. A new message starts it again.]"
+        ))
     }
     /// Forgets the streams of generations before `current`.
     fn drop_dead_streams(&self, current: ProcessGeneration) {
@@ -406,6 +537,7 @@ impl ChildPublish for Publisher {
             return None;
         }
         env.raw = None;
+        self.result.borrow_mut().observe(&env);
         if let Event::ContentDelta { stream, text } | Event::ContentSnapshot { stream, text } =
             &env.event
         {
@@ -420,7 +552,7 @@ impl ChildPublish for Publisher {
                 }
             }
             if stream == StreamKind::Assistant {
-                note_item(&mut self.result.borrow_mut(), env.item.as_deref());
+                self.result.borrow_mut().note_item(env.item.as_deref());
             }
             let out = if matches!(env.event, Event::ContentSnapshot { .. }) {
                 self.sanitiser.borrow_mut().replace_snapshot(&key, text)
@@ -726,6 +858,7 @@ impl Supervisor {
                 .controls
                 .retain(|_, entry| &entry.worker != worker || is_steer(entry));
             self.drain_deferred(worker);
+            self.schedule_wake(worker);
         }
         let scoped = ScopedEnvelope {
             scope,
@@ -796,10 +929,12 @@ impl Supervisor {
                 link.run = Some(run.clone());
             }
         }
-        let parts = result
-            .as_deref()
-            .map(|text| result_messages(self, text, 0))
-            .unwrap_or_default();
+        let parts = if self.claim_run_end(worker, &run) {
+            let said = result.as_deref().unwrap_or_default();
+            result_messages(self, &run_report(state, said, end.reason.as_deref()), 0)
+        } else {
+            Vec::new()
+        };
         let mut completion = Completion {
             run,
             state: agent_core::delegation::lifecycle::run_state_after(state),
@@ -938,6 +1073,7 @@ impl Supervisor {
             session.shutdown(true);
         }
         self.drain_deferred(worker);
+        self.schedule_wake(worker);
         self.notify_registry();
         self.notify_run_reports(worker);
     }

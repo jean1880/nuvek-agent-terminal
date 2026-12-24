@@ -45,6 +45,15 @@ pub fn truncate_bytes(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// Returns the end of `s`, at most `max` bytes, at a character boundary.
+pub fn truncate_start_bytes(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 /// The length of `v` serialised as JSON, or `usize::MAX` if it cannot be.
 pub fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
     serde_json::to_string(v).map_or(usize::MAX, |s| s.len())

@@ -791,11 +791,21 @@ pub struct ThreadImage {
     pub within: Option<String>,
 }
 
+/// Where the top-level items are, read up to `known`.
+#[derive(Debug, Default)]
+struct Places {
+    at: HashMap<ItemId, usize>,
+    known: usize,
+    #[cfg(test)]
+    read: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
     cuts: HashMap<ItemId, Cut>,
     items: HashMap<ItemId, Item>,
     order: Vec<ItemId>,
+    places: RefCell<Places>,
     queued_count: usize,
     requests: HashMap<String, ItemId>,
     pub plan: Vec<PlanStep>,
@@ -838,6 +848,43 @@ impl Transcript {
     /// Top-level items in display order.
     pub fn order(&self) -> &[ItemId] {
         &self.order
+    }
+
+    /// Returns where a top-level item is in the display order.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        let mut places = self.places.borrow_mut();
+        let known = places.known.min(self.order.len());
+        for (at, id) in self.order.iter().enumerate().skip(known) {
+            places.at.insert(id.clone(), at);
+        }
+        #[cfg(test)]
+        {
+            places.read += self.order.len() - known;
+        }
+        places.known = self.order.len();
+        let at = *places.at.get(id)?;
+        self.order.get(at).is_some_and(|o| o == id).then_some(at)
+    }
+
+    /// Returns how many items `position` has read, for tests.
+    #[cfg(test)]
+    pub fn positions_read(&self) -> usize {
+        self.places.borrow().read
+    }
+
+    /// Forgets the positions from `at` on.
+    fn moved_from(&self, at: usize) {
+        let mut places = self.places.borrow_mut();
+        places.known = places.known.min(at);
+    }
+
+    /// Takes an item out of the display order.
+    fn take_from_order(&mut self, id: &str) {
+        if let Some(at) = self.position(id) {
+            self.moved_from(at);
+            self.places.borrow_mut().at.remove(id);
+            self.order.retain(|i| i != id);
+        }
     }
 
     pub(super) fn all_item_ids(&self) -> Vec<String> {
@@ -955,7 +1002,7 @@ impl Transcript {
             if matches!(&item.body, Body::User { queued: true, .. }) {
                 self.queued_count = self.queued_count.saturating_sub(1);
             }
-            self.order.retain(|i| i != id);
+            self.take_from_order(id);
             vec![Change::Removed(id.to_owned())]
         } else {
             Vec::new()
@@ -1558,12 +1605,13 @@ impl Transcript {
             .map(|a| a.id.clone());
         let id = self.insert(id, body, None);
         if let Some(anchor) = anchor {
-            self.order.retain(|s| *s != id);
+            self.take_from_order(&id);
             let at = self
                 .order
                 .iter()
                 .position(|s| *s == anchor)
                 .unwrap_or(self.order.len());
+            self.moved_from(at);
             self.order.insert(at, id.clone());
         }
         id
@@ -1587,6 +1635,7 @@ impl Transcript {
                     self.order.push(id.clone());
                 } else if self.queued_count > 0 {
                     let insert_pos = self.order.len().saturating_sub(self.queued_count);
+                    self.moved_from(insert_pos);
                     self.order.insert(insert_pos, id.clone());
                 } else {
                     self.order.push(id.clone());
@@ -2540,11 +2589,17 @@ impl Transcript {
                 }
             }
             Event::TurnChanges {
+                files: 0,
+                unsure: true,
+                ..
+            } => {}
+            Event::TurnChanges {
                 files,
                 added,
                 deleted,
                 paths,
                 after,
+                ..
             } => {
                 let id = self.next_id("changes");
                 let body = Body::TurnChanges {
@@ -4007,6 +4062,25 @@ mod tests {
         .request(request)
     }
 
+    #[test]
+    fn a_turn_with_no_file_surely_its_own_draws_no_line() {
+        let line = |unsure| {
+            ev(Event::TurnChanges {
+                files: 0,
+                added: 0,
+                deleted: 0,
+                paths: Vec::new(),
+                after: None,
+                record: None,
+                unsure,
+            })
+        };
+        let mut t = Transcript::new();
+        assert!(t.apply(&line(true), Driver::Claude).is_empty());
+        t.apply(&line(false), Driver::Claude);
+        assert_eq!(t.order().len(), 1);
+    }
+
     /// Checks that a late turn summary lands at the end of its own turn.
     #[test]
     fn a_late_turn_summary_lands_at_the_end_of_its_own_turn() {
@@ -4017,6 +4091,8 @@ mod tests {
                 deleted: 0,
                 paths: vec![n.to_owned()],
                 after: after.map(str::to_owned),
+                record: None,
+                unsure: false,
             })
         };
         let mut t = Transcript::new();
@@ -4176,6 +4252,40 @@ mod tests {
             Driver::Claude,
         );
         assert_eq!(t.order().len(), before);
+    }
+
+    /// Checks that positions follow every change of the order and are read once.
+    #[test]
+    fn positions_are_read_once_and_follow_the_order() {
+        let note = || Body::Notice {
+            text: "x".into(),
+            tone: Tone::Info,
+        };
+        let mut t = Transcript::new();
+        for n in 0..500 {
+            t.insert(format!("n{n}"), note(), None);
+        }
+        let agrees = |t: &Transcript| {
+            for (at, id) in t.order().iter().enumerate() {
+                assert_eq!(t.position(id), Some(at), "{id}");
+            }
+        };
+        agrees(&t);
+        assert_eq!(t.positions_read(), 500);
+        for _ in 0..100 {
+            assert_eq!(t.position("n3"), Some(3));
+            assert_eq!(t.position("gone"), None);
+        }
+        assert_eq!(t.positions_read(), 500, "a lookup reads nothing again");
+        t.insert("new".into(), note(), None);
+        assert_eq!(t.position("new"), Some(500));
+        assert_eq!(t.positions_read(), 501, "only the new item is read");
+        t.remove_item("n490");
+        assert_eq!(t.position("n490"), None);
+        agrees(&t);
+        t.insert_before("early".into(), note(), Some("n2"));
+        assert_eq!(t.position("early"), Some(2));
+        agrees(&t);
     }
 
     /// Checks that a thread's images are listed in display order.

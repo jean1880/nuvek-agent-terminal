@@ -578,6 +578,7 @@ impl Activity {
             request: env.request.as_deref().map(scoped),
             event,
             raw: None,
+            phase: env.phase,
             at: None,
         };
         self.apply_worker(worker, &env, at);

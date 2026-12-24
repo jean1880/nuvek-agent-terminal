@@ -10,6 +10,7 @@ use super::cards::{label, wrap_words, wrapping, Row, RowSink};
 use super::model::ToolStatus;
 use super::model::{Body, SubagentSummary, Transcript};
 use super::panels::{follow_dialog, padded, popover_list, scrolled};
+use super::selection::{BoxRows, Marks, Rows, Selection};
 use super::transcript::CHILD_CAP;
 
 /// Returns the status text, such as `running` or `done · 12 steps`.
@@ -427,9 +428,29 @@ pub struct SubagentPanel {
     seen: RefCell<HashSet<String>>,
     refresher: RefCell<Option<Rc<dyn Fn()>>>,
     this: Weak<Self>,
+    selection: Rc<Selection>,
+    _texts: Rc<BoxRows>,
 }
 
 impl SubagentPanel {
+    /// Returns the selection across the panel's texts, for tests.
+    #[cfg(test)]
+    pub(super) fn selection(&self) -> &Rc<Selection> {
+        &self.selection
+    }
+
+    /// Returns the texts the selection reads, for tests.
+    #[cfg(test)]
+    pub(super) fn texts(&self) -> &BoxRows {
+        &self._texts
+    }
+
+    /// Returns where the panel is scrolled to, for tests.
+    #[cfg(test)]
+    pub(super) fn scroll_position(&self) -> gtk4::Adjustment {
+        self.scroller.vadjustment()
+    }
+
     pub fn new(id: &str, sink: RowSink) -> Rc<Self> {
         let title = label("", &["subagent-panel-title"]);
         wrap_words(&title);
@@ -460,9 +481,18 @@ impl SubagentPanel {
         body.append(&error);
 
         let scroller = scrolled(&body);
-        super::follow::follow_end(&scroller);
-        let dialog = follow_dialog("", 760, 640, &scroller);
+        let follow = super::follow::follow_end(&scroller);
+        let shown = gtk4::Overlay::new();
+        shown.set_child(Some(&scroller));
+        let marks = Marks::new();
+        shown.add_overlay(&marks);
+        let texts = BoxRows::new(&body, &steps, &scroller, follow);
+        let rows: Rc<dyn Rows> = texts.clone();
+        let selection = Selection::new(&scroller, &marks, Rc::downgrade(&rows));
+        let dialog = follow_dialog("", 760, 640, &shown);
         Rc::new_cyclic(|this| Self {
+            selection,
+            _texts: texts,
             dialog,
             scroller,
             id: id.to_owned(),
@@ -569,6 +599,7 @@ impl SubagentPanel {
         while let Some(child) = self.steps.first_child() {
             self.steps.remove(&child);
         }
+        self.selection.drop_all();
     }
 
     pub(super) fn focus_pending_card(&self, id: &str) {

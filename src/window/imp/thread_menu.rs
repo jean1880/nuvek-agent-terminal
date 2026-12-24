@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use agent_core::adapter::Driver;
 use agent_core::export::{ExportFormat, ExportOptions};
+use agent_kit::ownership::EditTargets;
 use gtk4::gio;
 
 use super::threads::{archive_notice, delete_notice, store_job, NewThread, Sidebar, WriteNotice};
@@ -16,6 +18,30 @@ use crate::window::sidebar_model::{
 
 const ACTION: &str = "win.thread-menu";
 const ACTION_OFF: &str = "win.thread-menu-off";
+const FOLLOW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where the files `thread` and its workers edited really are, `follow` run off the main thread; none known once `wait` is over.
+pub(super) async fn edit_targets(
+    thread: &str,
+    wait: std::time::Duration,
+    follow: impl FnOnce(HashSet<std::path::PathBuf>) -> EditTargets + Send + 'static,
+) -> EditTargets {
+    let id = thread.to_owned();
+    let read = async {
+        let files = store_job(move |s| s.edited_files(&id)).await?;
+        let files = files
+            .inspect_err(|e| warn!("Cannot read what a deleted thread edited: {e}"))
+            .ok()?;
+        gio::spawn_blocking(move || follow(files)).await.ok()
+    };
+    match glib::future_with_timeout(wait, read).await {
+        Ok(targets) => targets.unwrap_or_default(),
+        Err(_) => {
+            warn!("Following a deleted thread's edited files took too long");
+            EditTargets::default()
+        }
+    }
+}
 
 /// Builds a `gio::Menu` from menu entries.
 fn to_gio_menu(entries: &[MenuEntry]) -> gio::Menu {
@@ -883,13 +909,23 @@ impl AgentTerminalWindow {
             .is_some_and(|s| s.status().alive)
             || crate::delegation::supervisor().is_some_and(|s| s.root_has_live_children(thread));
         self.close_row_without_discard(thread);
+        let thread = thread.to_owned();
+        let obj = self.obj().clone();
+        glib::spawn_future_local(async move {
+            let targets = edit_targets(&thread, FOLLOW_WAIT, EditTargets::follow).await;
+            obj.imp().delete_followed(&thread, targets, stopped);
+        });
+    }
+
+    /// Removes a closed thread from the store, its edits having led where `targets` says.
+    fn delete_followed(&self, thread: &str, targets: EditTargets, stopped: bool) {
         let id = thread.to_owned();
         let thread_id = thread.to_owned();
         self.write_store_then(
             "delete the thread",
             move |s| {
                 let baseline = super::fork_compare::stored_baseline(s, &id);
-                match s.delete_thread(&id) {
+                match s.delete_thread_followed(&id, &targets) {
                     Err(agent_kit::store::StoreError::NotFound(_)) => Ok(None),
                     Ok(()) => Ok(baseline),
                     Err(e) => Err(e),

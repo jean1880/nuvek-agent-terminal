@@ -304,6 +304,11 @@ pub(crate) enum InputSource {
         kind: MessageKind,
         direction: Direction,
     },
+    Wake {
+        notice: String,
+        seq: u64,
+        moves: u64,
+    },
 }
 
 /// One execution-driving delivery, already reserved and checked.

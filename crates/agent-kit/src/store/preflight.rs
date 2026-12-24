@@ -1051,7 +1051,27 @@ mod tests {
                     .iter()
                     .find(|o| o.1 == "delegation_workers")
                     .and_then(|o| o.2.clone());
-                assert_eq!(sql, loosened);
+                let kept = loosened.expect("workers");
+                let kept = kept.split_once("CHECK (depth").expect("depth check").0;
+                let sql = sql.expect("workers");
+                assert!(sql.starts_with(kept), "{sql}");
+                assert!(sql.contains("CHECK (depth BETWEEN 0 AND 255)"), "{sql}");
+                assert!(
+                    sql.contains("wake TEXT NOT NULL DEFAULT 'needs_me'"),
+                    "{sql}"
+                );
+                continue;
+            }
+            if object.1 == "delegation_messages" {
+                let widened = object
+                    .2
+                    .as_deref()
+                    .map(|sql| sql.replace("'reply'))", "'reply', 'blocked', 'failure'))"));
+                let sql = after
+                    .iter()
+                    .find(|o| o.1 == "delegation_messages")
+                    .and_then(|o| o.2.clone());
+                assert_eq!(sql, widened);
                 continue;
             }
             assert!(after.contains(object), "{object:?} is kept as it was");

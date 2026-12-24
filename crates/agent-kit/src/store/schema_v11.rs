@@ -142,6 +142,18 @@ pub(crate) const ATTACHMENT_INDEX: &str = "events_attachments";
 pub(crate) const ATTACHMENT_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_attachments
      ON events(thread_id, seq) WHERE instr(envelope_json, '\"attachments\"') > 0";
 
+pub(crate) const WORK_INDEX: &str = "events_work";
+pub(crate) const WORK_TERM: &str = "(json_extract(envelope_json, '$.event.type') IN
+     ('turn_started', 'turn_completed', 'session_started', 'session_exited', 'item_completed',
+      'turn_changes')
+     OR (json_extract(envelope_json, '$.event.type') = 'item_started'
+         AND json_extract(envelope_json, '$.event.kind') = 'file_change'))";
+
+/// The statement that makes [`WORK_INDEX`].
+pub(crate) fn work_index_sql() -> String {
+    format!("CREATE INDEX IF NOT EXISTS {WORK_INDEX} ON events(thread_id, seq) WHERE {WORK_TERM}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

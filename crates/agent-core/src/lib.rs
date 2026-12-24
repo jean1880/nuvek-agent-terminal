@@ -7,6 +7,7 @@ pub mod ask_several;
 pub mod attachment;
 pub mod caps;
 pub mod catalog;
+pub mod change_owner;
 pub mod claude;
 pub mod codex;
 pub mod codex_rules;
@@ -49,6 +50,7 @@ pub mod terminal_excerpt;
 #[cfg(test)]
 mod test_support;
 pub mod text;
+pub mod text_selection;
 pub mod thread_error;
 pub mod thread_tag;
 pub mod tool_title;

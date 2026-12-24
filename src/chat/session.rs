@@ -31,7 +31,7 @@ mod limit;
 mod reply_questions;
 mod scheduled;
 
-pub(crate) use limit::ContinueOutcome;
+pub(crate) use limit::OwnTurnOutcome;
 pub(crate) use scheduled::ScheduledOutcome;
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
@@ -288,6 +288,8 @@ struct Inner {
     stopped_by_user: Cell<bool>,
     provider_session_up: Cell<Option<u64>>,
     limit_waiting: Cell<bool>,
+    limit_hit: RefCell<Option<limit::LimitHit>>,
+    limit_reset_seen: Cell<Option<i64>>,
     switch_continuation: RefCell<Option<SwitchContinuation>>,
     switch_revision: Cell<u64>,
     switch_interrupted: Cell<bool>,
@@ -923,6 +925,8 @@ impl ChatSession {
             stopped_by_user: Cell::new(false),
             provider_session_up: Cell::new(None),
             limit_waiting: Cell::new(false),
+            limit_hit: RefCell::new(None),
+            limit_reset_seen: Cell::new(None),
             switch_continuation: RefCell::new(None),
             switch_revision: Cell::new(0),
             switch_interrupted: Cell::new(false),
@@ -1167,26 +1171,28 @@ impl ChatSession {
         self.inner.notice(text);
     }
 
-    /// Records what a finished turn changed in the repository.
+    /// Records the files a finished turn of the thread changed, whether others may be its own too, and what changed in the whole repository.
     pub fn record_turn_changes(
         &self,
-        files: u32,
-        added: u64,
-        deleted: u64,
-        paths: &[String],
+        own: &[agent_kit::diff::FileStat],
+        unsure: bool,
         after: Option<String>,
+        record: agent_core::event::ChangeRecord,
     ) {
-        let paths = paths
+        let (files, added, deleted) = agent_kit::diff::totals(own);
+        let paths = own
             .iter()
             .take(agent_core::event::TURN_CHANGES_PATHS)
-            .map(|p| agent_core::redact::redact(p))
+            .map(|s| agent_core::redact::redact(&s.path))
             .collect();
         self.inner.emit(Envelope::new(Event::TurnChanges {
-            files,
+            files: u32::try_from(files).unwrap_or(u32::MAX),
             added,
             deleted,
             paths,
             after,
+            record: Some(record),
+            unsure,
         }));
     }
 
@@ -1482,6 +1488,7 @@ impl Inner {
         if agent_core::limit_wait::limit_over(&env.event) {
             self.limit_waiting.set(false);
         }
+        self.observe_limit(&env.event);
         match &env.event {
             Event::SessionStarted {
                 native_id, model, ..

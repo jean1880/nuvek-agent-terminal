@@ -7,6 +7,7 @@ impl Supervisor {
     pub(super) fn release_waits(&self, worker: &WorkerId) {
         self.state.borrow_mut().waits.retain(|_, w| w != worker);
         self.state_changed(worker);
+        self.schedule_wake(worker);
     }
 }
 
@@ -25,6 +26,9 @@ impl Supervisor {
 
     /// Notifies that a recipient's messages changed.
     pub(super) fn notify_reports(&self, recipient: &WorkerId) {
+        self.inbox_moved(recipient);
+        self.state_changed(recipient);
+        self.schedule_wake(recipient);
         {
             let mut state = self.state.borrow_mut();
             if !state.roots.contains_key(recipient)

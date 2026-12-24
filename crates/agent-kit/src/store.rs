@@ -16,12 +16,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::heal_tail::{HealTails, LastRows};
+use crate::ownership::EditTargets;
 
 mod compare;
 pub mod delegation;
+mod delegation_inbox;
 pub mod delegation_typed;
 mod health;
 mod images;
+pub mod ownership;
 mod pool;
 mod preflight;
 mod review;
@@ -29,6 +32,7 @@ mod schedules;
 mod schema_v11;
 mod schema_v12;
 mod schema_v13;
+mod schema_v14;
 mod schema_v8;
 mod search;
 mod spend;
@@ -36,6 +40,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use delegation_inbox::Inbox;
 pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
@@ -55,7 +60,7 @@ pub type ProviderThreadId = String;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const SYNC_FULL: i64 = 2;
 const DISMISSED_KEY: &str = "dismissed_natives";
 const FORGOTTEN_FOLDERS_KEY: &str = "thread_folders_forgotten";
@@ -1646,6 +1651,7 @@ impl Store {
     }
 
     fn init(conn: Connection, allow_upgrade: bool) -> Result<Self> {
+        ownership::live_since();
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate_with(&conn, allow_upgrade)?;
@@ -2226,10 +2232,18 @@ impl Store {
         Ok(stmt.query_row(params![thread], summary_row).optional()?)
     }
 
-    /// Deletes a thread with its events and rows.
+    /// Deletes a thread with its events and rows, following the links of its edits itself; blocking.
     pub fn delete_thread(&self, thread: &str) -> Result<()> {
+        let targets = EditTargets::follow(self.edited_files(thread)?);
+        self.delete_thread_followed(thread, &targets)
+    }
+
+    /// Deletes a thread with its events and rows, its edits having led where `targets` says.
+    pub fn delete_thread_followed(&self, thread: &str, targets: &EditTargets) -> Result<()> {
         let tx = self.write_txn()?;
         let delegated = self.spend_delegated_before_delete(thread)?;
+        self.ensure_lost_work()?;
+        let places = self.work_places()?;
         let hidden = self.release_delegation_for_delete(thread)?;
         let all: Vec<&str> = std::iter::once(thread)
             .chain(hidden.iter().map(String::as_str))
@@ -2237,6 +2251,7 @@ impl Store {
         self.fold_spend_for_delete(&all, &delegated, &local_day)?;
         let mut folders: Vec<String> = Vec::new();
         for t in &all {
+            self.keep_deleted_work(t, &places, targets)?;
             let cwd: Option<String> = self
                 .conn
                 .query_row("SELECT cwd FROM threads WHERE id = ?1", params![t], |r| {
@@ -3838,7 +3853,9 @@ impl TranscriptFold {
                     deleted,
                     paths,
                     after,
-                } if options.keep_notices => {
+                    unsure,
+                    ..
+                } if options.keep_notices && !(*unsure && *files == 0) => {
                     let mut text = agent_core::event::turn_changes_text(*files, *added, *deleted);
                     if !paths.is_empty() {
                         text.push_str(": ");
@@ -4478,6 +4495,9 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
     }
     if current < 13 && target >= 13 {
         schema_v13::migrate(conn)?;
+    }
+    if current < 14 && target >= 14 {
+        schema_v14::migrate(conn)?;
     }
     let broken: Option<String> = conn
         .query_row(
@@ -6084,6 +6104,8 @@ mod tests {
                 deleted: 0,
                 paths: vec![path.to_owned()],
                 after: Some(after.to_owned()),
+                record: None,
+                unsure: false,
             })
         };
         let a2 = [
@@ -6121,15 +6143,20 @@ mod tests {
     fn a_turns_changes_are_exported_as_a_notice_naming_its_files() {
         let s = store();
         let t = s.create_thread("/", None).expect("t");
-        let changes = |files, paths: &[&str]| {
+        let line = |files, paths: &[&str], unsure| {
             Envelope::new(Event::TurnChanges {
                 files,
                 added: 4,
                 deleted: 1,
                 paths: paths.iter().map(|p| (*p).to_owned()).collect(),
                 after: None,
+                record: None,
+                unsure,
             })
         };
+        let changes = |files, paths: &[&str]| line(files, paths, false);
+        s.append_event(&t, None, &line(0, &[], true))
+            .expect("unsure");
         s.append_event(&t, None, &changes(2, &["a.rs", "b.rs"]))
             .expect("two");
         s.append_event(&t, None, &changes(10, &["c.rs"]))

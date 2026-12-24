@@ -177,6 +177,12 @@ impl Supervisor {
             Accepted::Replay(r) => return super::ops::replay_value(r),
             Accepted::New(a) => a,
         };
+        if let Some(wake) = r.wake {
+            if let Some(w) = self.state.borrow_mut().workers.get_mut(&target) {
+                w.row.wake = super::supervisor::enum_value(&wake);
+            }
+            self.inbox_moved(caller);
+        }
         self.notify_spoke(caller, &target);
         self.state_changed(caller);
         if direction == Direction::ChildToParent {
@@ -396,6 +402,10 @@ impl Supervisor {
             }
             return;
         }
+        if let Some(e) = self.wake_overtaken(&entry.worker, &entry.input.source) {
+            self.fail_dispatch(&entry, &used, e);
+            return;
+        }
         let session = self.child_session(&entry.worker);
         let Some(session) = session else {
             self.fail_dispatch(
@@ -419,7 +429,7 @@ impl Supervisor {
                 return;
             }
             DelegatedOutcome::SteerSent { tag } => {
-                self.record_fact(entry.input.operation.clone(), DispatchFact::Submitted);
+                self.record_input(&entry.input, DispatchFact::Submitted);
                 self.state
                     .borrow_mut()
                     .controls
@@ -427,8 +437,10 @@ impl Supervisor {
                 self.arm_steer_settle(&entry.worker, tag);
             }
             DelegatedOutcome::Written | DelegatedOutcome::TurnStarted => {
-                self.record_fact(entry.input.operation.clone(), DispatchFact::Submitted);
-                if self
+                self.record_input(&entry.input, DispatchFact::Submitted);
+                if let InputSource::Wake { seq, .. } = &entry.input.source {
+                    self.save_woken(&entry.worker, *seq);
+                } else if self
                     .state
                     .borrow()
                     .workers
@@ -474,20 +486,34 @@ impl Supervisor {
             }
             entry
         };
-        let Some(mut entry) = entry else {
-            return;
-        };
+        if let Some(entry) = entry {
+            self.start_delivery(entry);
+        }
+    }
+    /// Makes a worker ready for a delivery that marked it dispatching, then delivers it.
+    pub(super) fn start_delivery(self: &Rc<Self>, mut entry: Delivery) {
         let sup = self.clone();
-        let worker = worker.clone();
+        let worker = entry.worker.clone();
         gtk4::glib::spawn_future_local(async move {
             if let Some(w) = sup.state.borrow_mut().workers.get_mut(&worker) {
                 w.dispatching = true;
             }
             let ready = sup.ensure_child(&worker, &mut entry.input).await;
+            #[cfg(test)]
+            {
+                let hold = sup.state.borrow().hold_wake_delivery.clone();
+                while hold.as_ref().is_some_and(|h| h.get()) {
+                    gtk4::glib::timeout_future(std::time::Duration::from_millis(1)).await;
+                }
+            }
             if let Some(w) = sup.state.borrow_mut().workers.get_mut(&worker) {
                 w.end_dispatch();
             }
             if let Err(e) = ready {
+                sup.fail_undispatched(&entry, e);
+                return;
+            }
+            if let Some(e) = sup.wake_overtaken(&worker, &entry.input.source) {
                 sup.fail_undispatched(&entry, e);
                 return;
             }
@@ -661,7 +687,7 @@ impl Supervisor {
                 .get(&entry.worker)
                 .and_then(|w| w.run.clone()),
         };
-        self.record_fact(entry.input.operation.clone(), DispatchFact::Confirmed);
+        self.record_input(&entry.input, DispatchFact::Confirmed);
         if let InputSource::Message { id, .. } = entry.input.source {
             self.services
                 .write("confirm delegated message", None, true, move |s| {
@@ -749,10 +775,33 @@ impl Supervisor {
     }
     /// Fails a delivery that failed before it reserved a run.
     fn fail_undispatched(self: &Rc<Self>, entry: &Delivery, e: ToolError) {
-        self.record_fact(entry.input.operation.clone(), DispatchFact::Failed(e));
+        self.tell_undelivered(entry, &e);
+        self.wake_undelivered(&entry.worker, &entry.input.source, &e);
+        self.record_input(&entry.input, DispatchFact::Failed(e));
         if !matches!(entry.input.source, InputSource::Task) {
             self.drain_deferred(&entry.worker);
         }
+    }
+    /// Tells a worker's parent that a message could not reach it, unless its end says so.
+    fn tell_undelivered(self: &Rc<Self>, entry: &Delivery, e: &ToolError) {
+        let gone = self
+            .state
+            .borrow()
+            .workers
+            .get(&entry.worker)
+            .is_none_or(|w| matches!(w.row.state.as_str(), "closed" | "failed"));
+        let refused = matches!(
+            e.code,
+            ErrorCode::StaleEpoch
+                | ErrorCode::StaleRun
+                | ErrorCode::WorkerClosed
+                | ErrorCode::AuthorityDenied
+                | ErrorCode::NotFound
+        );
+        if gone || refused || !matches!(entry.input.source, InputSource::Message { .. }) {
+            return;
+        }
+        self.report_trouble(&entry.worker, undelivered(e));
     }
     fn end_failed_dispatch(self: &Rc<Self>, entry: &Delivery, used: &Dispatch, e: ToolError) {
         warn!(
@@ -766,9 +815,9 @@ impl Supervisor {
             .borrow_mut()
             .dispatching
             .remove(&entry.input.operation);
-        let fact_only = |e: ToolError| {
-            self.record_fact(entry.input.operation.clone(), DispatchFact::Failed(e));
-        };
+        self.wake_undelivered(&entry.worker, &entry.input.source, &e);
+        let wake = matches!(entry.input.source, InputSource::Wake { .. });
+        let fact_only = |e: ToolError| self.record_input(&entry.input, DispatchFact::Failed(e));
         let Some(run) = used.run.clone() else {
             fact_only(e);
             return;
@@ -814,7 +863,7 @@ impl Supervisor {
                 super::publish::RunEnd {
                     reason: Some("cancelled".into()),
                     result: Some(CANCELLED_BEFORE_ITS_TURN.into()),
-                    dispatch_failure: Some((entry.input.operation.clone(), e)),
+                    dispatch_failure: (!wake).then(|| (entry.input.operation.clone(), e)),
                     stop_after: task.then_some(used.generation),
                 },
             );
@@ -831,6 +880,9 @@ impl Supervisor {
             None,
             None,
         );
+        if self.claim_run_end(&entry.worker, &run) && !wake {
+            self.report_trouble(&entry.worker, undelivered(&e));
+        }
         let reason = e.code.as_str().to_owned();
         let operation = entry.input.operation.clone();
         let fact = DispatchFact::Failed(e);
@@ -839,11 +891,19 @@ impl Supervisor {
                 s.atomically(|s| {
                     let at = super::supervisor::now();
                     s.end_delegation_run_if_open(run.as_str(), "failed", Some(&reason), at)?;
-                    s.record_delegation_dispatch_once(&operation, &fact)?;
+                    if !wake {
+                        s.record_delegation_dispatch_once(&operation, &fact)?;
+                    }
                     Ok(())
                 })
             });
         self.notify_registry();
+    }
+    /// Records what became of an input, unless the app wrote it itself.
+    fn record_input(&self, input: &DelegatedInput, fact: DispatchFact) {
+        if !matches!(input.source, InputSource::Wake { .. }) {
+            self.record_fact(input.operation.clone(), fact);
+        }
     }
     /// Arms the deadline within which a task must open its turn.
     fn arm_task_start(self: &Rc<Self>, worker: &WorkerId, run: &RunId) {
@@ -898,6 +958,7 @@ impl Supervisor {
                 kind: agent_core::delegation::mailbox::MessageKind::Instruction,
                 reply_to: None,
                 delivery: DeliveryPolicy::NextTurn,
+                wake: None,
                 expected_run_id: None,
                 expected_authority_epoch: None,
                 idempotency_key: key,
@@ -905,6 +966,13 @@ impl Supervisor {
             sup.send_worker(&caller, r).await
         });
     }
+}
+/// What a parent is told of a message its worker never got.
+fn undelivered(e: &ToolError) -> String {
+    format!(
+        "[A message to this worker could not be delivered: {}]",
+        e.message
+    )
 }
 /// A correlation tag no earlier attempt of `operation` used.
 fn fresh_tag(operation: &agent_core::delegation::OperationId) -> String {

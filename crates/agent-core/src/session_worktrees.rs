@@ -10,7 +10,6 @@ const MAX_DEPTH: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Own,
-    Linked,
     Worker {
         name: String,
         base_commit: Option<String>,
@@ -23,10 +22,9 @@ impl Source {
     fn rank(&self) -> u8 {
         match self {
             Source::Own => 0,
-            Source::Linked => 1,
-            Source::Worker { .. } => 2,
-            Source::Edited => 3,
-            Source::Created => 4,
+            Source::Worker { .. } => 1,
+            Source::Edited => 2,
+            Source::Created => 3,
         }
     }
 }
@@ -53,7 +51,7 @@ pub struct SessionWorktrees {
     pub incomplete: bool,
 }
 
-/// Joins candidates by path: the own folder first, then linked, worker, edited and created ones, at most `MAX_WORKTREES`.
+/// Joins candidates by path: the own folder first, then worker, edited and created ones, at most `MAX_WORKTREES`.
 pub fn merge(candidates: Vec<Candidate>) -> SessionWorktrees {
     let mut ordered = candidates;
     ordered.sort_by_key(|c| c.source.rank());
@@ -111,7 +109,6 @@ pub fn label(worktree: &SessionWorktree, own: &Path) -> String {
 pub fn source_words(source: &Source) -> &'static str {
     match source {
         Source::Own => "this thread's folder",
-        Source::Linked => "linked worktree",
         Source::Worker { .. } => "delegated worker's lease",
         Source::Edited => "edited by the agent",
         Source::Created => "created by the session",
@@ -326,7 +323,7 @@ mod tests {
         let merged = merge(vec![
             cand("/c", Source::Created),
             cand("/b", Source::Edited),
-            cand("/b", Source::Linked),
+            cand("/b", Source::Created),
             cand("/a", Source::Own),
             cand("/a", Source::Edited),
             cand("/w", worker("x")),
@@ -336,9 +333,9 @@ mod tests {
             .iter()
             .map(|w| w.path.to_str().unwrap())
             .collect();
-        assert_eq!(paths, ["/a", "/b", "/w", "/c"]);
+        assert_eq!(paths, ["/a", "/w", "/b", "/c"]);
         assert_eq!(merged.list[0].sources, [Source::Own, Source::Edited]);
-        assert_eq!(merged.list[1].sources, [Source::Linked, Source::Edited]);
+        assert_eq!(merged.list[2].sources, [Source::Edited, Source::Created]);
         assert_eq!(merged.left_out, 0);
     }
 
@@ -379,7 +376,7 @@ mod tests {
         };
         assert_eq!(label(&plain("/home/me/repo", Source::Own), own), "repo");
         assert_eq!(
-            label(&plain("/home/me/other", Source::Linked), own),
+            label(&plain("/home/me/other", Source::Edited), own),
             "other"
         );
         assert_eq!(
@@ -387,7 +384,7 @@ mod tests {
             "reviewer"
         );
         assert_eq!(
-            label(&plain("/tmp/wt/repo", Source::Linked), own),
+            label(&plain("/tmp/wt/repo", Source::Created), own),
             "wt/repo"
         );
         assert_eq!(label(&plain("/", Source::Edited), own), "/");
@@ -395,13 +392,7 @@ mod tests {
 
     #[test]
     fn source_words_differ() {
-        let all = [
-            Source::Own,
-            Source::Linked,
-            worker("w"),
-            Source::Edited,
-            Source::Created,
-        ];
+        let all = [Source::Own, worker("w"), Source::Edited, Source::Created];
         let words: std::collections::HashSet<_> = all.iter().map(source_words).collect();
         assert_eq!(words.len(), all.len());
     }

@@ -25,6 +25,7 @@ use tracing::{info, warn};
 pub(super) struct PageMarks {
     caller: WorkerId,
     presented: Vec<agent_core::delegation::MessageId>,
+    read: Vec<agent_core::delegation::MessageId>,
 }
 
 /// What one page read is held to.
@@ -32,6 +33,19 @@ struct PageBounds {
     max_events: Option<u32>,
     max_bytes: Option<u32>,
     within: Duration,
+    order: Option<InboxOrder>,
+    marking: Option<AckRequest>,
+}
+
+/// Returns the messages a reply carries.
+fn carried(reply: &Value) -> Vec<agent_core::delegation::MessageId> {
+    reply["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["message_id"].as_str())
+        .filter_map(|id| agent_core::delegation::MessageId::parse(id).ok())
+        .collect()
 }
 
 pub(super) const LOST_BRIDGE: &str =
@@ -1231,7 +1245,7 @@ impl Supervisor {
             self.recheck_agy(&worker).await?;
         }
         self.still_authorized(conn, &worker)?;
-        match req {
+        let mut reply = match req {
             ToolRequest::Capabilities(r) => self.capabilities(conn, &worker, r).await,
             ToolRequest::List(r) => self.list_workers(&worker, r).await,
             ToolRequest::Read(r) => self.read_page(conn, call.id, &worker, r).await,
@@ -1244,6 +1258,28 @@ impl Supervisor {
                 self.show_images(conn, &worker, call.invocation.as_ref(), r)
                     .await
             }
+        }?;
+        reply["unread"] = self.unread(&worker, carried(&reply)).await;
+        Ok(reply)
+    }
+    /// Returns the `unread` object of a reply to `caller`, or null when it cannot be read.
+    async fn unread(
+        &self,
+        caller: &WorkerId,
+        shown: Vec<agent_core::delegation::MessageId>,
+    ) -> Value {
+        let of = caller.clone();
+        match self
+            .services
+            .read_within(WAIT_READ_FLOOR, move |s| s.delegation_inbox(&of, &shown))
+            .await
+        {
+            Some(Ok(inbox)) => json!(inbox.unread),
+            Some(Err(e)) => {
+                warn!(worker = %caller, error = %e, "cannot count unread delegation messages");
+                Value::Null
+            }
+            None => Value::Null,
         }
     }
     /// Whether an agy profile's managed MCP registration would let a child launch.
@@ -1491,6 +1527,7 @@ impl Supervisor {
             target: r.target,
             workers: Vec::new(),
             mailbox: false,
+            messages_only: false,
         };
         let (offset, ids, root_id, stream_epoch) = {
             let state = self.state.borrow();
@@ -1557,16 +1594,20 @@ impl Supervisor {
                 .filter_map(|s| serde_json::to_value(s).ok())
                 .collect::<Vec<_>>()
         };
-        let render = |workers: &[&Value], truncated: bool| json!({"api_version":1,"workers":workers,"next_cursor":if truncated{Some(encode_cursor(&CursorPayload{root:root_id.clone(),stream_epoch,last_seq:(offset+workers.len())as u64,filter_digest:filter_digest(&filter)}))}else{None},"truncated":truncated});
+        let render = |workers: &[&Value], truncated: bool| json!({"api_version":1,"workers":workers,"next_cursor":if truncated{Some(encode_cursor(&CursorPayload{root:root_id.clone(),stream_epoch,last_seq:(offset+workers.len())as u64,filter_digest:filter_digest(&filter),walk:None}))}else{None},"truncated":truncated});
         let envelope = agent_core::delegation::page::Reservation::max_envelope(&render(&[], true));
         let (page, _) = agent_core::delegation::page::assemble_list(
             envelope,
             &values,
             limit,
-            self.limits.output_budget as usize,
+            self.page_budget(),
             render,
         )?;
         Ok(page)
+    }
+    /// Returns what a page or list may cost, the `unread` object left out.
+    fn page_budget(&self) -> usize {
+        (self.limits.output_budget as usize).saturating_sub(UNREAD_RESERVE)
     }
     async fn page(
         &self,
@@ -1605,21 +1646,35 @@ impl Supervisor {
             filter,
             scope,
             after,
+            order: bounds.order,
+            mark_read: bounds.marking.is_some(),
             max_events: bounds.max_events.unwrap_or(100),
             max_bytes: bounds.max_bytes.unwrap_or(65536),
             snapshot,
             ack,
-            budget: self.limits.output_budget as usize,
+            budget: self.page_budget(),
         };
-        let out = self
-            .services
-            .read_within(bounds.within, move |s| s.read_delegation_page(&query))
-            .await
-            .ok_or_else(|| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))?
-            .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??;
+        let mut read = Vec::new();
+        let out = if let Some(marking) = bounds.marking {
+            let out = self
+                .services
+                .durable("reserve an inbox read", move |s| {
+                    s.reserve_delegation_read(&marking, &query)
+                })
+                .await??;
+            read = out.messages();
+            out
+        } else {
+            self.services
+                .read_within(bounds.within, move |s| s.read_delegation_page(&query))
+                .await
+                .ok_or_else(|| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))?
+                .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??
+        };
         let marks = PageMarks {
             caller: caller.clone(),
             presented: out.presented,
+            read,
         };
         Ok((out.page, marks))
     }
@@ -1631,13 +1686,21 @@ impl Supervisor {
     }
     /// The caller has its page.
     fn mark_page(self: &Rc<Self>, marks: PageMarks) {
-        let PageMarks { caller, presented } = marks;
-        if presented.is_empty() {
+        let PageMarks {
+            caller,
+            presented,
+            read,
+        } = marks;
+        if presented.is_empty() && read.is_empty() {
             return;
         }
         let worker = caller.clone();
-        let job =
-            move |s: &agent_kit::store::Store| s.mark_delegation_presented(&caller, &presented);
+        self.inbox_moved(&worker);
+        let job = move |s: &agent_kit::store::Store| {
+            let newly = s.mark_delegation_presented(&caller, &presented)?;
+            s.mark_delegation_read(&caller, &read)?;
+            Ok(newly)
+        };
         let report = self.services.report.clone();
         let failed = move |e| report(&format!("Cannot mark delegation messages presented: {e}"));
         let Some(writer) = self.services.handle.writer() else {
@@ -1679,6 +1742,17 @@ impl Supervisor {
                 .any(|w| !self.visible(caller, w, true))
         {
             return Err(error(ErrorCode::NotFound, "unknown worker"));
+        }
+        if filter.messages_only {
+            let state = self.state.borrow();
+            let own =
+                |w: &WorkerId| state.workers[w].row.parent_id.as_deref() == Some(caller.as_str());
+            if filter.target.as_ref().is_some_and(|w| !own(w)) {
+                return Err(ToolError::invalid("target", "not_your_direct_child"));
+            }
+            if !filter.workers.iter().all(own) {
+                return Err(ToolError::invalid("workers", "not_your_direct_child"));
+            }
         }
         let Some(after) = after else {
             return Ok(());
@@ -1768,20 +1842,24 @@ impl Supervisor {
             .filter(|id| *id != caller)
             .cloned()
             .collect::<Vec<_>>();
-        let filter = |target: Option<&WorkerId>, workers: Vec<WorkerId>, mailbox| PageFilter {
+        let filter = |target: Option<&WorkerId>,
+                      workers: Vec<WorkerId>,
+                      (mailbox, messages_only)| PageFilter {
             caller: caller.clone(),
             target: target.cloned(),
             workers,
-            mailbox,
+            mailbox: mailbox || messages_only,
+            messages_only,
         };
         let mut out = Vec::new();
-        for mailbox in [true, false] {
-            out.push(filter(None, Vec::new(), mailbox));
-            out.push(filter(None, children.clone(), mailbox));
-            out.push(filter(None, descendants.clone(), mailbox));
+        for (mailbox, messages_only) in [(true, false), (false, false), (true, true)] {
+            let of = (mailbox, messages_only);
+            out.push(filter(None, Vec::new(), of));
+            out.push(filter(None, children.clone(), of));
+            out.push(filter(None, descendants.clone(), of));
             for id in &seen {
-                out.push(filter(Some(id), Vec::new(), mailbox));
-                out.push(filter(None, vec![id.clone()], mailbox));
+                out.push(filter(Some(id), Vec::new(), of));
+                out.push(filter(None, vec![id.clone()], of));
             }
         }
         out
@@ -1798,8 +1876,13 @@ impl Supervisor {
             target: r.target.clone(),
             workers: Vec::new(),
             mailbox: true,
+            messages_only: r.inbox_only(),
         };
         self.check_page(caller, &filter, r.after.as_ref())?;
+        let marking = r.marks_all().then(|| AckRequest {
+            principal: caller.clone(),
+            request: ToolRequest::Read(r.clone()),
+        });
         let ack = if r.acknowledge.is_some() {
             let a = AckRequest {
                 principal: caller.clone(),
@@ -1824,6 +1907,8 @@ impl Supervisor {
             max_events: r.max_events,
             max_bytes: r.max_bytes,
             within: agent_kit::store_writer::READ_FLUSH_WAIT,
+            order: r.order,
+            marking,
         };
         let (page, marks) = self.page(caller, filter, r.after, bounds, ack).await?;
         self.hold_marks(conn, id, marks);
@@ -1864,6 +1949,7 @@ impl Supervisor {
                 target: None,
                 workers: r.workers.clone().unwrap_or_default(),
                 mailbox: r.mailbox.unwrap_or(true),
+                messages_only: r.messages_only == Some(true),
             };
             let within = match until {
                 Some(u) => u
@@ -1876,6 +1962,8 @@ impl Supervisor {
                 max_events: r.max_events,
                 max_bytes: r.max_bytes,
                 within,
+                order: None,
+                marking: None,
             };
             let result = self
                 .page(caller, filter, r.after.clone(), bounds, None)
@@ -2141,11 +2229,19 @@ fn describe_filter(f: &PageFilter) -> String {
         let workers = f.workers.iter().map(WorkerId::as_str).collect::<Vec<_>>();
         parts.push(format!("workers [{}]", workers.join(", ")));
     }
-    parts.push(format!("mailbox {}", f.mailbox));
+    if f.messages_only {
+        parts.push("messages_only true".to_owned());
+    } else {
+        parts.push(format!("mailbox {}", f.mailbox));
+    }
     parts.join(", ")
 }
 fn filter_json(f: &PageFilter) -> Value {
-    json!({"target": f.target, "workers": f.workers, "mailbox": f.mailbox})
+    let mut v = json!({"target": f.target, "workers": f.workers, "mailbox": f.mailbox});
+    if f.messages_only {
+        v["messages_only"] = json!(true);
+    }
+    v
 }
 /// Returns the home an agent launched with `env` has.
 fn agent_home(env: &crate::agent_proc::AgentEnv) -> Result<std::path::PathBuf, ToolError> {

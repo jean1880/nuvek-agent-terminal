@@ -23,11 +23,12 @@ use agent_core::delegation::page::{
     assemble, decode_cursor, encode_cursor, CursorPayload, PageFilter, PageParts, PageUnit,
     Reservation, UnitKind,
 };
+use agent_core::delegation::wake::WakePolicy;
 use agent_core::delegation::wire::{
     fit_summary, AckOutcome, AckRejection, CancelReceipt, CancelState, CloseReceipt, CloseState,
-    DelegationStatusCode, Delivery, EventCategory, MutationReceipt, PageEvent, PageMessage,
-    SendReceipt, SpawnAuthority, SpawnReceipt, SpawnState, StateRef, Target, ToolRequest, Warning,
-    WorkerSummary, WorkspaceInfo, MAX_RECEIPT_BYTES, MAX_WARNINGS,
+    DelegationStatusCode, Delivery, EventCategory, InboxOrder, MutationReceipt, PageEvent,
+    PageMessage, SendReceipt, SpawnAuthority, SpawnReceipt, SpawnState, StateRef, Target,
+    ToolRequest, Warning, WorkerSummary, WorkspaceInfo, MAX_RECEIPT_BYTES, MAX_WARNINGS,
 };
 use agent_core::delegation::API_VERSION;
 use agent_core::event::{Envelope, Event, ItemStatus, TurnState, WorkerState};
@@ -35,7 +36,7 @@ use agent_core::redact::redact;
 use agent_core::text::json_len;
 use rusqlite::{params, OptionalExtension};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::delegation::{
@@ -79,12 +80,12 @@ impl<T> DurableOutcome<T> {
 }
 
 /// The serde (snake case) name of a unit enum value.
-fn name_of<T: Serialize>(v: &T) -> String {
+pub(super) fn name_of<T: Serialize>(v: &T) -> String {
     agent_core::serde_name::name_of(v).unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// A stored enum value read back.
-fn parse_name<T: DeserializeOwned>(what: &str, s: &str) -> Result<T> {
+pub(super) fn parse_name<T: DeserializeOwned>(what: &str, s: &str) -> Result<T> {
     agent_core::serde_name::parse_strict(s)
         .map_err(|_| StoreError::Failed(format!("stored {what} `{s}` is not one this build knows")))
 }
@@ -106,7 +107,7 @@ fn run_id(s: &str) -> Result<RunId> {
     parse_id("run", s, RunId::parse)
 }
 
-fn message_id(s: &str) -> Result<MessageId> {
+pub(super) fn message_id(s: &str) -> Result<MessageId> {
     parse_id("message", s, MessageId::parse)
 }
 
@@ -129,7 +130,7 @@ pub fn key_and_epoch(req: &ToolRequest) -> Option<(&IdempotencyKey, Option<u64>)
         ToolRequest::Send(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
         ToolRequest::Cancel(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
         ToolRequest::Close(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
-        ToolRequest::Read(r) if r.acknowledge.is_some() => r
+        ToolRequest::Read(r) if r.acknowledge.is_some() || r.marks_all() => r
             .idempotency_key
             .as_ref()
             .map(|k| (k, r.expected_authority_epoch)),
@@ -334,6 +335,8 @@ pub struct PageQuery {
     pub filter: PageFilter,
     pub scope: Vec<WorkerId>,
     pub after: Option<Cursor>,
+    pub order: Option<InboxOrder>,
+    pub mark_read: bool,
     pub max_events: u32,
     pub max_bytes: u32,
     pub snapshot: Option<Value>,
@@ -348,6 +351,25 @@ pub struct PageOut {
     pub last_seq: Option<u64>,
     pub truncated: bool,
     pub presented: Vec<MessageId>,
+}
+
+impl PageOut {
+    /// Returns the messages the page carries.
+    pub fn messages(&self) -> Vec<MessageId> {
+        let messages = self.page["messages"].as_array().into_iter().flatten();
+        messages
+            .filter_map(|m| m["message_id"].as_str())
+            .filter_map(|id| MessageId::parse(id).ok())
+            .collect()
+    }
+}
+
+/// The messages a `mark_all_read` key stands for, and where its page ended.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct ReadReservation {
+    acknowledged: Vec<MessageId>,
+    next_cursor: Cursor,
+    truncated: bool,
 }
 
 /// A mailbox ACK .
@@ -521,6 +543,8 @@ impl Store {
             last_activity: None,
             created_at: now,
             updated_at: now,
+            wake: name_of(&WakePolicy::default()),
+            woken_seq: 0,
         };
         self.insert_delegation_root(&row, &w)?;
         Ok(RootHandle { root, worker })
@@ -743,6 +767,8 @@ impl Store {
             last_activity: None,
             created_at: now,
             updated_at: now,
+            wake: name_of(&req.wake.unwrap_or_default()),
+            woken_seq: 0,
         })?;
         self.insert_delegation_run(&RunRow {
             id: run.to_string(),
@@ -798,6 +824,7 @@ impl Store {
                 can_spawn: agent_core::delegation::authority::can_spawn(depth),
                 depth,
             },
+            wake: req.wake.unwrap_or_default(),
         };
         Ok(Ok(Effect {
             receipt: serde_json::to_value(&full)?,
@@ -849,6 +876,13 @@ impl Store {
         if !kind_allowed(direction, req.kind) {
             return Ok(Err(ToolError::invalid("kind", "direction")));
         }
+        if req.wake.is_some() && recipient.parent_id.as_deref() != Some(principal.id.as_str()) {
+            return Ok(Err(ToolError::new(
+                ErrorCode::AuthorityDenied,
+                "only a worker's direct parent may set its wake",
+            )
+            .with_detail("reason", "wake_not_parent")));
+        }
         if recipient.state == name_of(&WorkerState::Closed) {
             return Ok(Err(ToolError::new(
                 ErrorCode::WorkerClosed,
@@ -883,6 +917,9 @@ impl Store {
             }
         }
         let message = self.new_message_id()?;
+        if let Some(wake) = req.wake {
+            self.set_delegation_worker_wake(&recipient.id, wake)?;
+        }
         let row = MessageRow {
             id: message.to_string(),
             root_id: root.id.clone(),
@@ -1594,35 +1631,12 @@ impl Store {
             }
             let mut parts = Vec::new();
             if let Some(parent) = &worker.parent_id {
+                let kind = match c.state {
+                    RunState::Completed | RunState::Interrupted => MessageKind::Report,
+                    _ => MessageKind::Failure,
+                };
                 for part in c.result.iter().take(MAX_RESULT_PARTS) {
-                    let message = s.new_message_id()?;
-                    let row = MessageRow {
-                        id: message.to_string(),
-                        root_id: worker.root_id.clone(),
-                        operation_id: None,
-                        sender_worker_id: worker.id.clone(),
-                        recipient_worker_id: parent.clone(),
-                        kind: name_of(&MessageKind::Report),
-                        reply_to: None,
-                        body: truncate_bytes(&redact(part), MAX_RESULT_BYTES).to_owned(),
-                        delivery_policy: name_of(&Delivery::Auto),
-                        target_run_id: None,
-                        delivery_state: name_of(&DeliveryState::Queued),
-                        recipient_run_id: None,
-                        queued_at: now,
-                        submitted_at: None,
-                        confirmed_at: None,
-                        presented_at: None,
-                        acknowledged_at: None,
-                        updated_at: now,
-                        event_seq: None,
-                    };
-                    let seq = s.insert_message_and_event(
-                        &row,
-                        Direction::ChildToParent,
-                        MessageKind::Report,
-                    )?;
-                    parts.push((message, seq));
+                    parts.push(s.insert_worker_report(&worker, parent, kind, part, now)?);
                 }
             }
             Ok(Completed {
@@ -1630,6 +1644,53 @@ impl Store {
                 notification: parts.first().cloned(),
                 parts,
             })
+        })
+    }
+
+    /// Puts one app-written report from `worker` in its parent's mailbox.
+    fn insert_worker_report(
+        &self,
+        worker: &WorkerRow,
+        parent: &str,
+        kind: MessageKind,
+        text: &str,
+        now: i64,
+    ) -> Result<(MessageId, i64)> {
+        let message = self.new_message_id()?;
+        let row = MessageRow {
+            id: message.to_string(),
+            root_id: worker.root_id.clone(),
+            operation_id: None,
+            sender_worker_id: worker.id.clone(),
+            recipient_worker_id: parent.to_owned(),
+            kind: name_of(&kind),
+            reply_to: None,
+            body: truncate_bytes(&redact(text), MAX_RESULT_BYTES).to_owned(),
+            delivery_policy: name_of(&Delivery::Auto),
+            target_run_id: None,
+            delivery_state: name_of(&DeliveryState::Queued),
+            recipient_run_id: None,
+            queued_at: now,
+            submitted_at: None,
+            confirmed_at: None,
+            presented_at: None,
+            acknowledged_at: None,
+            updated_at: now,
+            event_seq: None,
+        };
+        let seq = self.insert_message_and_event(&row, Direction::ChildToParent, kind)?;
+        Ok((message, seq))
+    }
+
+    /// Tells an open worker's parent `text` about it, and returns that parent.
+    pub fn report_worker_trouble(&self, worker: &WorkerId, text: &str) -> Result<Option<WorkerId>> {
+        self.atomically(|s| {
+            let row = s.worker_row(worker)?;
+            let Some(parent) = row.parent_id.clone().filter(|_| row.state != "closed") else {
+                return Ok(None);
+            };
+            s.insert_worker_report(&row, &parent, MessageKind::Failure, text, s.now())?;
+            worker_id(&parent).map(Some)
         })
     }
 
@@ -2048,7 +2109,7 @@ impl Store {
     /// One read or wait page.
     pub fn read_delegation_page(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
         let tx = self.scope(rusqlite::TransactionBehavior::Deferred)?;
-        let out = self.page_in_txn(q)?;
+        let out = self.page_in_txn(q, None)?;
         tx.commit()?;
         Ok(out)
     }
@@ -2056,7 +2117,7 @@ impl Store {
     /// Reads a delegation page and the presentation marks of its messages in one transaction.
     pub fn read_and_present_delegation_page(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
         self.atomically(|s| {
-            let mut out = match s.page_in_txn(q)? {
+            let mut out = match s.page_in_txn(q, None)? {
                 Ok(out) => out,
                 Err(e) => return Ok(Err(e)),
             };
@@ -2075,7 +2136,7 @@ impl Store {
     }
 
     fn present_in_txn(&self, caller: &WorkerId, ids: &[MessageId]) -> Result<Vec<MessageId>> {
-        let now = self.now();
+        let now = self.now().max(self.last_presented(caller)? + 1);
         let mut out = Vec::new();
         for id in ids {
             let mine = self
@@ -2088,7 +2149,12 @@ impl Store {
         Ok(out)
     }
 
-    fn page_in_txn(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
+    /// Reads a page, or the one `replay` was reserved for.
+    fn page_in_txn(
+        &self,
+        q: &PageQuery,
+        replay: Option<&ReadReservation>,
+    ) -> Result<Verdict<PageOut>> {
         let Some(root) = self
             .delegation_root_of_worker(&q.root_worker)?
             .filter(|r| r.root_worker_id == q.root_worker.as_str())
@@ -2096,10 +2162,10 @@ impl Store {
             return Ok(Err(ToolError::new(ErrorCode::NotFound, "unknown root")));
         };
         let stream_epoch = u64_of(root.stream_epoch);
-        let last = match &q.after {
-            None => 0,
+        let (last, walk) = match &q.after {
+            None => (0, None),
             Some(c) => match decode_cursor(c, &q.filter, stream_epoch) {
-                Ok(p) if p.root == q.root_worker => p.last_seq,
+                Ok(p) if p.root == q.root_worker => (p.last_seq, p.walk),
                 Ok(_) => return Ok(Err(ToolError::invalid("after", "root"))),
                 Err(ErrorCode::CursorExpired) => {
                     return Ok(Err(ToolError::new(
@@ -2110,6 +2176,11 @@ impl Store {
                 Err(_) => return Ok(Err(ToolError::invalid("after", "filter"))),
             },
         };
+        if let (Some(walk), Some(order)) = (&walk, q.order) {
+            if walk.part.order() != order {
+                return Ok(Err(ToolError::invalid("order", "not_the_cursors")));
+            }
+        }
         let scope: Vec<&str> = q.scope.iter().map(WorkerId::as_str).collect();
         let scope_set: HashSet<&str> = scope.iter().copied().collect();
         let caller = q.filter.caller.as_str();
@@ -2122,7 +2193,17 @@ impl Store {
         let mut units: Vec<PageUnit> = Vec::new();
         let mut json_sum = snapshot.as_ref().map_or(0, json_len);
         let mut transport_sum = 0usize;
-        {
+        let inbox = if q.filter.messages_only {
+            let mut inbox = match replay {
+                Some(r) => self.named_units(q, &r.acknowledged)?,
+                None => self.inbox_units(q, &root.id, last, walk)?,
+            };
+            units = std::mem::take(&mut inbox.units);
+            Some(inbox)
+        } else {
+            None
+        };
+        if inbox.is_none() {
             let limit = i64::from(q.max_events).saturating_add(1);
             let seqs = self.page_seqs(
                 &root.id,
@@ -2158,19 +2239,39 @@ impl Store {
                 stream_epoch,
                 last_seq: seq,
                 filter_digest: digest,
+                walk: None,
             })
         };
         let render = |parts: &PageParts<'_>| {
-            json!({
+            let next_cursor = match (&inbox, replay) {
+                (_, Some(r)) => r.next_cursor.clone(),
+                (None, None) => cursor_at(parts.last_seq.unwrap_or(last)),
+                (Some(inbox), None) => match parts.last_seq.filter(|_| parts.truncated) {
+                    None => cursor_at(inbox.high_water),
+                    Some(seq) => encode_cursor(&CursorPayload {
+                        root: q.root_worker.clone(),
+                        stream_epoch,
+                        last_seq: seq,
+                        filter_digest: digest,
+                        walk: inbox.walk_after(parts.messages.len()),
+                    }),
+                },
+            };
+            let truncated = parts.truncated || replay.is_some_and(|r| r.truncated);
+            let mut page = json!({
                 "api_version": API_VERSION,
                 "snapshot": parts.snapshot,
                 "events": parts.events,
                 "messages": parts.messages,
-                "next_cursor": cursor_at(parts.last_seq.unwrap_or(last)),
-                "truncated": parts.truncated,
+                "next_cursor": next_cursor,
+                "truncated": truncated,
                 "epoch_changed": false,
                 "ack": q.ack,
-            })
+            });
+            if q.mark_read {
+                page["marked_read"] = json!(parts.messages.len());
+            }
+            page
         };
         let envelope = Reservation::max_envelope(&json!({
             "api_version": API_VERSION,
@@ -2181,13 +2282,18 @@ impl Store {
             "truncated": true,
             "epoch_changed": true,
             "ack": q.ack,
+            "marked_read": u64::MAX,
         }));
+        let (max_events, max_bytes) = match replay {
+            None => (q.max_events, q.max_bytes),
+            Some(_) => (u32::MAX, u32::MAX),
+        };
         let assembled = match assemble(
             envelope,
             snapshot.as_ref(),
             &units,
-            q.max_events,
-            q.max_bytes,
+            max_events,
+            max_bytes,
             q.budget,
             render,
         ) {
@@ -2229,7 +2335,7 @@ impl Store {
     }
 
     /// The page unit of one seq for this filter, or `None` if it is not in it.
-    fn page_unit(
+    pub(super) fn page_unit(
         &self,
         seq: i64,
         scope: &HashSet<&str>,
@@ -2401,6 +2507,96 @@ impl Store {
                 }),
             }
         }
+        let receipt = self.record_ack(
+            &principal,
+            &root,
+            read,
+            &canonical,
+            acknowledged,
+            rejected,
+            None,
+        )?;
+        Ok(Ok(AckResult::New(receipt)))
+    }
+
+    /// Reads the page a `mark_all_read` key stands for, choosing its messages on the key's first use.
+    pub fn reserve_delegation_read(
+        &self,
+        a: &AckRequest,
+        q: &PageQuery,
+    ) -> Result<Verdict<PageOut>> {
+        self.atomically(|s| {
+            let ToolRequest::Read(read) = &a.request else {
+                return Err(StoreError::Failed("not a read".into()));
+            };
+            let principal = s.worker_row(&a.principal)?;
+            let root = s.root_row(&principal.root_id)?;
+            let front = s.idempotency_front(&principal, &root, &a.request, &HashSet::new())?;
+            let canonical = match front {
+                Front::New { canonical, .. } => canonical,
+                Front::Done(Err(e)) => return Ok(Err(e)),
+                Front::Done(Ok(ReplayOutcome::Receipt(receipt))) => {
+                    let reserved: ReadReservation = serde_json::from_value(receipt)?;
+                    return s.page_in_txn(q, Some(&reserved));
+                }
+                Front::Done(Ok(ReplayOutcome::Error(e) | ReplayOutcome::DeliveryUnknown(e))) => {
+                    return Ok(Err(e))
+                }
+                Front::Done(Ok(ReplayOutcome::WaitForDispatch)) => {
+                    return Ok(Err(ToolError::new(
+                        ErrorCode::InternalError,
+                        "an acknowledgement is never dispatched",
+                    )))
+                }
+            };
+            let out = match s.page_in_txn(q, None)? {
+                Ok(out) => out,
+                Err(e) => return Ok(Err(e)),
+            };
+            let chosen = out.messages();
+            let page = Some(&out.page);
+            s.record_ack(
+                &principal,
+                &root,
+                read,
+                &canonical,
+                chosen,
+                Vec::new(),
+                page,
+            )?;
+            Ok(Ok(out))
+        })
+    }
+
+    /// Marks messages a delivered page showed `caller` as presented and acknowledged.
+    pub fn mark_delegation_read(&self, caller: &WorkerId, ids: &[MessageId]) -> Result<()> {
+        self.atomically(|s| {
+            s.present_in_txn(caller, ids)?;
+            let now = s.now();
+            for id in ids {
+                s.conn.execute(
+                    "UPDATE delegation_messages SET acknowledged_at = ?3, updated_at = ?3
+                     WHERE id = ?1 AND recipient_worker_id = ?2 AND acknowledged_at IS NULL",
+                    params![id.as_str(), caller.as_str(), now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores an acknowledgement as a confirmed operation and returns its receipt.
+    #[allow(clippy::too_many_arguments)]
+    fn record_ack(
+        &self,
+        principal: &WorkerRow,
+        root: &RootRow,
+        read: &agent_core::delegation::wire::ReadRequest,
+        canonical: &CanonicalRequest,
+        acknowledged: Vec<MessageId>,
+        rejected: Vec<AckRejection>,
+        page: Option<&Value>,
+    ) -> Result<Value> {
+        let now = self.now();
         let op = self.new_operation_id()?;
         let outcome = AckOutcome {
             receipt: MutationReceipt {
@@ -2414,7 +2610,11 @@ impl Store {
             acknowledged,
             rejected,
         };
-        let receipt = serde_json::to_value(&outcome)?;
+        let mut receipt = serde_json::to_value(&outcome)?;
+        if let Some(page) = page {
+            receipt["next_cursor"] = page["next_cursor"].clone();
+            receipt["truncated"] = page["truncated"].clone();
+        }
         let key = read
             .idempotency_key
             .as_ref()
@@ -2423,8 +2623,8 @@ impl Store {
         self.insert_delegation_operation(&OperationRow {
             id: op.to_string(),
             root_id: root.id.clone(),
-            principal_worker_id: principal.id,
-            kind: name_of(&kind),
+            principal_worker_id: principal.id.clone(),
+            kind: name_of(&OperationKind::Ack),
             idempotency_key: key,
             authority_epoch: root.authority_epoch,
             canonical_request: canonical.as_str().to_owned(),
@@ -2439,7 +2639,7 @@ impl Store {
         })?;
         self.step_operation(&op, OperationState::DispatchReserved, None, now)?;
         self.step_operation(&op, OperationState::Confirmed, None, now)?;
-        Ok(Ok(AckResult::New(receipt)))
+        Ok(receipt)
     }
 
     /// Marks a clean shutdown.
@@ -2983,6 +3183,7 @@ mod tests {
     use std::time::Duration;
 
     mod delivery_tests;
+    mod inbox_tests;
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -3136,6 +3337,7 @@ mod tests {
             target: None,
             workers: Vec::new(),
             mailbox: true,
+            messages_only: false,
         }
     }
 
@@ -3150,6 +3352,8 @@ mod tests {
             filter: filter(caller),
             scope,
             after,
+            order: None,
+            mark_read: false,
             max_events: 100,
             max_bytes: 64 * 1024,
             snapshot: None,

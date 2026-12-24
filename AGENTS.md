@@ -29,7 +29,7 @@ Architectural mandates, standards, and workflows for this codebase.
   that followed the window re-wrapped every row in the panel on each resize. Each is pinned
   (`keep_shown_through_collapse`): hidden when it collapses, and shown again on uncollapse only
   if it was shown beside the page, so a panel the user hid stays hidden through a resize. A new pane needs a role, a label and an entry there. Display tests press
-  real keys through `testutil::XKeyboard` (XTest, libXtst loaded with `dlopen`; a test without
+  real keys and move a real pointer through `testutil::XKeyboard` (XTest, libXtst loaded with `dlopen`; a test without
   it says so and skips on a developer machine, and fails on CI, where `libxtst6` is installed). The text scale (`font_scale`) is the whole app's: one provider,
   `style::set_text_scale` (`window { font-size: N% }`), so app CSS font sizes are relative, never
   `pt`/`px`; it is held to `style::TEXT_SCALE_RANGE` wherever it comes in (the setting, a zoom,
@@ -119,7 +119,14 @@ Architectural mandates, standards, and workflows for this codebase.
     makes only the plain words an FTS5 query: quoted phrases, the last a prefix, never a syntax
     error) and `thread_tag` (a thread's tags: one lowercased word of at most 32 characters, at
     most 8 a thread, refused, never masked, when redaction would change it; and `TagColour`, a
-    tag's optional colour as a theme token) and `thread_error` (`ErrorMark`: whether a thread's
+    tag's optional colour as a theme token) and `change_owner` (whose change a file is,
+    from the turns, edits and per-turn records of the thread and of every other: `Own`,
+    `OwnAtLeast` (its own, maybe another's too), `Shared`, `Other` or `Uncertain`; certain only by an edit naming the file or by a turn's record no
+    rival's turn overlaps, begun after the diff's `Range::settled` (before it the work may be in a
+    commit, so it is only possible), and `Own` alone, which undo needs, only when the others'
+    work is known whole since the diff's base and each of their turns was recorded as leaving
+    the file alone or had the thread's own edit of it inside; and a file with neither is the thread's only while it is alone in the
+    folder) and `thread_error` (`ErrorMark`: whether a thread's
     work ended on an error, its last turn to end failed or its process exited unexpectedly and
     none started since; a completed turn clears it, an interrupted one changes nothing; the
     sidebar's `Badge::Failed`, which puts the thread in the Active section)
@@ -214,12 +221,25 @@ Architectural mandates, standards, and workflows for this codebase.
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
-    `session_worktrees` (every worktree a thread's session touched: its own folder, the repo's
-    linked worktrees, its workers' lease worktrees, folders its edits and `git worktree add`
-    commands named and Claude's isolation worktrees, from `Store::session_worktree_inputs`; only
+    `session_worktrees` (every worktree a thread's session touched: its own folder, its workers'
+    lease worktrees, folders its edits that went through and `git worktree add` commands named
+    and Claude's isolation worktrees; the repo's other linked worktrees only help recognise a
+    path and are never listed, nor given a baseline, for being linked; read from
+    `Store::session_worktree_inputs`; only
     existing git top folders are kept; the rule for reading a command is `agent_core`'s
     `session_worktrees`; the Changes panel lists each as its own collapsible section, diffed
     against its first baseline, with its own actions),
+    `ownership` (whose each file of a diff is: `evidence` turns the stored work of a thread with
+    its workers, and of everyone else, into `agent_core::change_owner`'s parties for one
+    worktree; `Judge` answers for a file, and `divide` takes the files only another thread
+    changed out of a diff and says which are uncertain or both threads'; `Floors` says, for
+    Uncommitted and Target branch, from when a file's work may be and certainly is in the diff,
+    from the folder states the app recorded at each turn's start and end (`FolderState`: the
+    commit out and the files that differed from it), never from a commit's date, which anyone may
+    set; `moved` ends certainty, on every base, at the first state seen after a checkout or reset
+    off the commit that was out (the one before no longer behind it); an edit's path is followed as the system follows it, each link before the `..` after it,
+    and one that cannot be followed is no evidence; no evidence is "unknown", never the
+    thread's),
     `paths` (`~` expansion), `provider_models` (a model server's model list), `local_agent` and
     `local_tools` (the Local agent's runner: its chat client, loop, transcript and tools),
     `local_instructions` (its bounded instruction-file discovery and reads), `mcp_transport`
@@ -265,7 +285,11 @@ Architectural mandates, standards, and workflows for this codebase.
     before another query does); and `threads_pinned` indexes pinned threads, its WHERE term
     repeated in `RENUMBER_PINS_SQL`.
     Schema v13 loosens `delegation_workers.depth` to 0–255 in place (`store/schema_v13.rs`:
-    the stored table text edited under `writable_schema`, no rebuild). Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
+    the stored table text edited under `writable_schema`, no rebuild). Schema v14
+    (`store/schema_v14.rs`) admits the `blocked` and `failure` message kinds the same way and adds
+    `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
+    upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
+    inbox reads through. Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
@@ -278,6 +302,27 @@ Architectural mandates, standards, and workflows for this codebase.
     `agent_core::thread_error` rule in SQL, their WHERE terms repeated literally;
     `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
     per-thread meta key, and only later events count).
+    `store/ownership.rs` reads the work of a thread and everyone else for whose a change is
+    (`Store::work_history`, bounded, a cut history saying from when it is whole), through
+    `events_work` (`Store::ensure_work_index`, by the writer when first idle). A turn's
+    `TurnChanges` carries a `ChangeRecord` (the worktree, the turn's two snapshots' times, at most
+    `CHANGE_RECORD_PATHS` paths, the folder's `FolderState` at each end); an older row has none.
+    Its counts and paths are the thread's own files only, `unsure` when others may be too (with
+    none of its own, no line is drawn or exported).
+    `delete_thread` keeps the thread's and its workers' work under `deleted_work:<ended>:<thread>`
+    in `meta` (`keep_deleted_work`: folder, times and redacted paths, never content; at most
+    256 KiB each, the newest 200 within 4 MiB). Each edited path is kept as named and where its
+    links led when the thread was deleted (`EditTargets`, followed off the main thread before the
+    writer is asked, for at most 5 s: `thread_menu::edit_targets`); one that could not be followed
+    makes the time until then uncertain everywhere. It is read by `work_history` as that of a
+    thread that ended. Whatever drops any of it (the limits, an unreadable record, the sweep) records in
+    the same transaction that it is lost (`deleted_work_lost`, `LostWork`: until when, by folder,
+    `everywhere` only when no folder is known or there are over 1,000), and nothing in such a
+    folder from before then is certain; never delete a record another way. Threads deleted
+    before records were kept are lost in their folders (`ensure_lost_work`, by the writer at its
+    start). The start-up sweep (`threads::sweep_deleted_work`) forgets one whose folders are all
+    gone with the repository they were in, never under an empty parent, which may be an
+    unmounted disk.
     `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer when
     first idle: the attachment sweep and `Store::thread_images` read through it (only slower
     without it), repeating its WHERE term.
@@ -389,7 +434,9 @@ Architectural mandates, standards, and workflows for this codebase.
     server definitions, discovery and the Codex import), `window/imp/spending.rs` (the Spending dialog: reads and sums in one `store_job`, then
     only draws; Settings → General → Spending, whose amounts are refused inline unless
     `spend::parse_budget` accepts them; and the budget check, started by a metered turn or a
-    new extra-usage reading, run once at a time, its toasts what the writer recorded as due), `window/imp/remote.rs` (Settings →
+    new extra-usage reading, run once at a time, its toasts what the writer recorded as due), `window/imp/ownership.rs`
+    (`Attribution`: a page's thread, session start and the agents in terminal pages, asked for
+    every diff, count, section and undo of the Changes panel), `window/imp/remote.rs` (Settings →
     General → Remote Machines, the New Terminal Thread on Another Machine dialog and New Thread
     on Another Machine, which probes the agent and checks the folder off the main thread on
     Create),
@@ -524,6 +571,27 @@ Architectural mandates, standards, and workflows for this codebase.
     four runs too; an older card compares against the agent's own edit.
   - Anything that needs `config.rs`, GTK or the command cache stays in the
     app; a crate never depends on the app.
+  - Text is selected across the transcript's rows by `chat/view/selection.rs` (`Selection`), over
+    the pure half in `agent_core::text_selection` (reading order, ranges in characters, joining,
+    word and line bounds). Inside one selectable label or text view the widget's own selection
+    stays (keyboard caret, double click, a diff's Comment button); once a drag leaves it, or
+    starts anywhere else, `Selection` takes over: it resets the pressed widgets' gestures, since
+    a label claims its press and denies every gesture above it, and reads the pointer from a
+    capture-phase event controller. An end is a row's key, a text in it and a character, so it
+    outlives a row that is evicted and built again; rows come through the `Rows` trait
+    (`TranscriptView` by item id, a sub-agent's page through `BoxRows`), and an unbuilt row's
+    text is read from a copy that is never shown. Texts are found by walking a row's visible
+    labels and read-only text views, so a new row widget needs nothing to be selectable; a label
+    of a plain button is left out. The highlight is one overlay (`Marks`) drawn only for the rows
+    on screen after each layout. A table is never left to its text view, whose copy would hold the
+    drawn rules. Every way a drag ends without a release (Escape, the window left, a broken grab,
+    the view unmapped) goes through `Selection::cancel`, which also lets the rows go
+    (`Rows::hold`). A press elsewhere in the window clears the highlight but keeps the ends
+    (`parked`) for a saved prompt until the next user message. A pointer move costs no walk of the
+    history: a row's place comes from `Transcript::position`, or `BoxRows`' cached list. A row
+    whose selected text changed drops the selection:
+    `TranscriptView` reports each change through `recheck_selection`. `selected_text` is what a
+    saved prompt's `{selection}` reads first.
   - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session
     and one for each docked sub-agent, below the one that started it (`SubagentSummary::parent`;
     an unknown starter is the session). A worker's own provider's sub-agents come from that
@@ -573,7 +641,23 @@ Architectural mandates, standards, and workflows for this codebase.
   always pins the current working tree first (even if unchanged), refuses to
   run if the tree moved since that pin, never touches HEAD or the index, never
   deletes outside the toplevel or through a symlinked directory, and leaves
-  files checkpoints skip alone. `restore::tests` proves each of these.
+  files checkpoints skip alone. An undo from a thread puts back only files certain to be its own
+  alone (`RestorePlan::leave`): one another thread changed too, or may have, stays, and nothing is
+  undone when that cannot be read. `restore::tests` proves each of these.
+- **The Changes panel shows a thread's own changes, and opens for them only**: a page's panel
+  starts closed (no setting opens it) and opens once by itself on the first change of the
+  thread's own (`opens_on_first_change`), never when the user closed it on that page or it would
+  be laid over it. The panel, badge, sidebar count and every base go through `Attribution`: a file
+  only another thread changed is hidden, an uncertain one is in the closed "May be from another
+  thread" group, not counted and unticked for a commit. The transcript's changed-files line goes
+  through it too (`Attribution::turn_files`), drawn only once it is known. Never show a file as a thread's on a
+  guess: with no readable evidence every file is uncertain and the count is left as it was.
+  `two_threads_in_one_folder_each_count_show_and_undo_only_their_own_files`,
+  `a_deleted_threads_files_never_become_another_threads`,
+  `work_forgotten_by_a_limit_keeps_a_threads_edit_from_being_its_alone`,
+  `work_forgotten_with_its_folder_never_becomes_another_threads`,
+  `a_reset_ends_what_is_certain_of_the_work_before_it`,
+  `a_turns_changed_files_line_counts_only_the_threads_own` and `change_owner::tests` prove these.
 - **Live GUI checks run in an isolated session**: use
   `dbus-run-session -- ./target/debug/agent-terminal`, or a Broadway display with its own
   D-Bus session and XDG homes, so a run never reaches a live instance or the user's settings.
@@ -778,19 +862,57 @@ Architectural mandates, standards, and workflows for this codebase.
   start-up, and only against the file store (an in-memory or demo store knows no thread's images).
   "Open in Image Viewer" hands another app a private copy under `$XDG_RUNTIME_DIR/agent-terminal/
   open`, removed at quit. No image is ever fetched from the network.
-- **The app never prompts a parent for its sub-agents**: agents run unmonitored. A child's
-  finished run, failure or message to its parent goes to the parent's mailbox and the child's
-  page, and nothing more: no turn is started in the root, no notice is posted in its thread, no
-  news rides on the user's next message, and no timer reports a long run. A parent learns of
-  its children only by calling `cross_agent_wait` or `cross_agent_read`, and the tool
-  descriptions say so. A run is never stopped for its length. Do not add a path that starts a
-  root's turn on a child's behalf; `root_tests::an_idle_root_is_never_prompted_by_its_childs_result_or_report`
-  guards it. The one sign shown to the user, never the agent, is the root's sidebar badge
+- **A parent chooses which of a child's messages wake it**: everything a child has to say goes to
+  its parent's mailbox: a finished run's final reply alone (`publish.rs`: the last message its agent
+  marked as final, `Envelope::phase`, which Codex gives, else its last message, with every text
+  block of that one message, `Driver::message_of`; its own sub-agents' messages left out, its end
+  kept when it is too long; the commentary stays in the child's transcript), what it sends (`report`, `question`, `reply`, `blocked`, the
+  last to a parent only) and exactly one app-written `failure` for a failed run, a dead process or
+  a usage limit (`report_trouble`; `MessageKind::Failure` cannot be sent by an agent). `wake` on
+  `cross_agent_spawn`, or later on `cross_agent_send` from the direct parent alone
+  (`wake_not_parent` otherwise), decides which of them start a turn in an idle parent
+  (`agent_core::delegation::wake::WakePolicy`): `needs_me` (the default, and what an unreadable
+  stored value reads as: question, blocked, failure), `all` (finished runs too) or `none`. A
+  progress report never wakes, a child waiting on the user's approval sends nothing, and a closed
+  child's messages wake nobody. It decides waking only: every message is stored and counted.
+  `src/delegation/wake.rs` is the one path that starts such a turn. `schedule_wake(parent)`, asked
+  for when a message commits or is shown, a turn or run ends, a session attaches or starts, a
+  revocation commits, and by the window's minute sweep (`wake_parents`), reads the unread messages
+  from the store (`Store::delegation_inbox`) and judges the setting then, not when the message
+  arrived; nothing pending is kept only in memory. What it read is stale once the parent is shown a
+  message or a child's setting changes (`inbox_moved`, a count taken before the read): a look that
+  finds the count moved starts nothing and looks again, and a worker's wake is judged once more,
+  by that count and the user's Stop, right before its prompt is written (`wake_overtaken`). `woken_seq`, on the parent's row, is the newest
+  message it was woken for: the same messages never start a second turn, and those that came
+  while it was busy start one turn together. The prompt (`wake_prompt`) gives counts, kinds and
+  redacted names, never a message's text, and is stored and shown as a notice, never as the user's
+  message. A root's goes through `ChatSession::wake_for_inbox` (`TurnPurpose::InboxWake`), which
+  starts a gone process again; a worker's is a run of its own (`InputSource::Wake`, with no
+  stored operation, so nothing records a dispatch for it). Never into a running turn, never a root
+  the user stopped (nor a worker under it) until they speak, one its usage limit stopped,
+  whether or not it continues on its own (`Inner::limit_holds`: until the reset it reported, or,
+  with none, until its agent works again, the user speaks or it moves to another agent), or one
+  closed, revoking, transferring or with a switch or start pending; never a worker whose last
+  run was cancelled or failed; and a thread that is not open is not opened. A run is never stopped
+  for its length, and no timer reports a long one. Do not add another path that starts a parent's
+  turn on a child's behalf; `supervisor::tests::wake_tests` guard this one. The sign shown to the
+  user is the root's sidebar badge
   (`ThreadSummary::unread_reports`): how many of those messages no read or wait of the root has
   shown it (`presented_at` unset), read by the summary query, so nothing is stored. The
   supervisor asks for it again through `AppServices::reports_changed`, once per pass of the
   main loop, when a message to a root commits (a send, a run's result) or a page shows a root its
   messages (`root_tests::a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_shown`).
+  Every tool reply carries `unread` (total, questions, and at most `MAX_UNREAD_LISTED` ids,
+  questions first), read after the call and leaving out the messages that reply itself carries;
+  null when it cannot be read. Pages and lists leave `UNREAD_RESERVE` of the output budget for it.
+  `messages_only` makes `cross_agent_read` and `cross_agent_wait` cover the caller's inbox alone
+  (messages from its direct children), with a cursor of its own that starts at the messages not
+  acknowledged; `order` lists the whole inbox, and a page cut short gives a cursor that goes on in
+  that order after what it returned (`InboxWalk`, over the inbox as it was at the start), while one
+  read to the end gives the inbox's newest message. `mark_all_read` reserves the messages it
+  chose under its idempotency key before the page is returned (`Store::reserve_delegation_read`),
+  so a call that overlaps or replays it returns the same ones, and marks exactly those, only once
+  a reply carrying them was delivered. `supervisor::tests::inbox_tests` prove these.
   Root-to-descendant messages (direct child or deeper descendant, such as root → grandchild) are
   classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling). Peer
   messages (`Direction::Peer`) go between any two non-root workers under the same

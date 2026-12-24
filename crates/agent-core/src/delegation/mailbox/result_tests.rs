@@ -6,7 +6,9 @@ fn body(part: &str) -> &str {
         .strip_prefix("[part ")
         .and_then(|rest| rest.split_once("]\n"))
         .map_or(part, |(_, text)| text);
-    text.split("\n[… ").next().unwrap_or(text)
+    text.strip_prefix("[… ")
+        .and_then(|rest| rest.split_once("]\n"))
+        .map_or(text, |(_, text)| text)
 }
 
 fn joined(parts: &[String]) -> String {
@@ -45,31 +47,32 @@ fn a_long_result_is_split_in_order_every_part_within_the_cap() {
     }
     assert_eq!(joined(&split.parts), text, "read back in full and in order");
     assert_eq!(split.omitted, 0);
-    assert!(!split.parts[n - 1].contains("were cut"));
+    assert!(!split.parts[0].contains("were cut"));
 }
 
 #[test]
-fn past_eight_parts_the_last_says_how_much_was_cut() {
+fn past_eight_parts_the_end_is_kept_and_the_first_says_how_much_was_cut() {
     let cap = 512;
-    let text = "y".repeat(cap * 12);
+    let text = format!("{}the final word", "y".repeat(cap * 12));
     let split = result_parts(&text, cap, 0);
     assert_eq!(split.parts.len(), MAX_RESULT_PARTS);
     for part in &split.parts {
         assert!(part.len() <= cap, "{} bytes", part.len());
     }
     let carried = joined(&split.parts);
-    assert!(text.starts_with(&carried));
+    assert!(text.ends_with(&carried));
     assert_eq!(split.omitted, text.len() - carried.len());
-    let last = &split.parts[MAX_RESULT_PARTS - 1];
+    let first = &split.parts[0];
     assert!(
-        last.ends_with(&omission_note(split.omitted)),
-        "the last part names the cut: {last}"
+        first.starts_with(&format!("[part 1/8]\n{}", omission_note(split.omitted))),
+        "the first part names the cut: {first}"
     );
+    assert!(split.parts[MAX_RESULT_PARTS - 1].ends_with("the final word"));
     let earlier = result_parts("tail", cap, 300);
     assert_eq!(earlier.omitted, 300);
     assert_eq!(earlier.parts.len(), 1);
-    assert!(earlier.parts[0].contains("tail"));
-    assert!(earlier.parts[0].ends_with(&omission_note(300)));
+    assert!(earlier.parts[0].ends_with("tail"));
+    assert!(earlier.parts[0].contains(&omission_note(300)));
 }
 
 #[test]
@@ -81,7 +84,7 @@ fn a_cut_never_splits_a_character() {
             assert!(part.len() <= cap, "cap {cap}: {} bytes", part.len());
         }
         let carried = joined(&split.parts);
-        assert!(text.starts_with(&carried), "cap {cap}");
+        assert!(text.ends_with(&carried), "cap {cap}");
         assert_eq!(split.omitted, text.len() - carried.len(), "cap {cap}");
         assert!(split.omitted > 0, "cap {cap}: the cut is exercised");
         let whole = "日本語🦀".repeat(10);
@@ -133,10 +136,10 @@ fn the_omission_note_survives_every_boundary_of_a_cap_that_fits_it() {
                 if split.omitted == 0 {
                     continue;
                 }
-                let last = split.parts.last().expect("a part");
+                let first = split.parts.first().expect("a part");
                 assert!(
-                    last.ends_with(&omission_note(split.omitted)),
-                    "cap {cap} len {len} cut {already_cut}: {last:?}"
+                    first.contains(&omission_note(split.omitted)),
+                    "cap {cap} len {len} cut {already_cut}: {first:?}"
                 );
                 assert!(split.parts.iter().all(|p| p.len() <= cap));
             }
@@ -155,4 +158,20 @@ fn only_an_overdue_steer_is_confirmed_late() {
         );
     }
     assert!(delivery_step(D::Unknown, D::ProviderConfirmed).is_err());
+}
+
+#[test]
+fn a_run_report_says_how_a_run_ended_unless_it_completed_with_words() {
+    use crate::event::TurnState::{Completed, Failed, Interrupted};
+    assert_eq!(run_report(Completed, "All done.", Some("x")), "All done.");
+    assert!(run_report(Completed, " \n", None).contains("without a closing message"));
+    let failed = run_report(Failed, "Half way.", Some("connection reset"));
+    assert!(failed.starts_with("Half way.\n\n["), "{failed}");
+    assert!(failed.ends_with("connection reset]"), "{failed}");
+    assert_eq!(run_report(Failed, "", None), "[The run failed.]");
+    assert!(run_report(Interrupted, "", Some("cancelled")).contains("interrupted"));
+    let spent = run_report(Failed, "", Some("You have exhausted your quota"));
+    assert!(spent.contains("usage limit"), "{spent}");
+    let secret = format!("bad key {}_{}", "ghp", "Ab3D".repeat(9));
+    assert!(!run_report(Failed, "", Some(&secret)).contains("Ab3DAb3D"));
 }

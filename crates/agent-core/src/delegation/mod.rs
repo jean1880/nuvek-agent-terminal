@@ -17,6 +17,7 @@ pub mod sandbox;
 pub mod scope;
 pub mod token;
 pub mod tools;
+pub mod wake;
 pub mod wire;
 
 pub const API_VERSION: u32 = 1;

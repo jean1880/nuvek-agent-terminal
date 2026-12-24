@@ -536,6 +536,7 @@ impl Supervisor {
                             ErrorCode::UnsupportedWorkspace,
                             "cannot create child worktree",
                         ),
+                        true,
                     )
                     .await;
                     return Ok(accepted.receipt);
@@ -567,6 +568,7 @@ impl Supervisor {
                     accepted.run.clone(),
                     Some(accepted.operation.clone()),
                     e,
+                    true,
                 )
                 .await;
                 return Ok(accepted.receipt);
@@ -994,12 +996,63 @@ impl Supervisor {
             }
         });
     }
+    /// Claims the one report `run`'s end gets, or returns false if it was claimed.
+    pub(super) fn claim_run_end(
+        &self,
+        worker: &WorkerId,
+        run: &agent_core::delegation::RunId,
+    ) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(w) = state.workers.get_mut(worker) else {
+            return true;
+        };
+        w.told_run.replace(run.clone()).as_ref() != Some(run)
+    }
+    /// Claims the one report a worker's failure or death gets, with its open run's if it has one.
+    pub(super) fn claim_failure(
+        &self,
+        worker: &WorkerId,
+        run: Option<&agent_core::delegation::RunId>,
+    ) -> bool {
+        let fresh = {
+            let mut state = self.state.borrow_mut();
+            let Some(w) = state.workers.get_mut(worker) else {
+                return true;
+            };
+            let generation = w.generation;
+            w.told_generation.replace(generation) != Some(generation)
+        };
+        match run {
+            Some(run) => self.claim_run_end(worker, run),
+            None => fresh,
+        }
+    }
+    /// Tells `worker`'s parent, once, what went wrong with it.
+    pub(super) fn report_trouble(self: &Rc<Self>, worker: &WorkerId, text: String) {
+        let sup = self.clone();
+        let worker = worker.clone();
+        gtk4::glib::spawn_future_local(async move {
+            let told = sup
+                .services
+                .durable("report delegated worker trouble", move |s| {
+                    s.report_worker_trouble(&worker, &text)
+                })
+                .await;
+            match told {
+                Ok(Some(parent)) => sup.notify_reports(&parent),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(reason = %e.message, "a worker's trouble was not told"),
+            }
+        });
+    }
+    /// Stores a worker's failure, with a report of it when `tell` is set.
     pub(super) async fn persist_worker_failure(
         self: &Rc<Self>,
         worker: WorkerId,
         run: Option<agent_core::delegation::RunId>,
         operation: Option<agent_core::delegation::OperationId>,
         e: ToolError,
+        tell: bool,
     ) {
         let reason = format!("worker failed: {}", e.message);
         let notice = self.publication(
@@ -1013,6 +1066,7 @@ impl Supervisor {
             .services
             .durable("fail delegated worker", move |s| {
                 let at = super::supervisor::now();
+                let mut parent = None;
                 if let Some(run) = run {
                     s.end_delegation_run_if_open(run.as_str(), "failed", Some(&e.message), at)?;
                 }
@@ -1023,13 +1077,20 @@ impl Supervisor {
                     if let Some(notice) = &notice {
                         s.publish_delegation_event(notice)?;
                     }
+                    if tell {
+                        let text = format!("[The worker failed: {}]", e.message);
+                        parent = s.report_worker_trouble(&worker, &text)?;
+                    }
                 }
                 if let Some(operation) = operation {
                     s.record_delegation_dispatch(&operation, &DispatchFact::Failed(e))?;
                 }
-                Ok(())
+                Ok(parent)
             })
             .await;
+        if let Ok(Some(parent)) = &failed {
+            self.notify_reports(parent);
+        }
         if failed.is_err() {
             (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown.");
         }
@@ -1250,6 +1311,7 @@ impl Supervisor {
             })
         };
         if let Some((run, pending, root, root_session)) = data {
+            let tell = self.claim_failure(worker, run.as_ref());
             if let Some(session) = &root_session {
                 session.note(format!(
                     "Sub-agents are unavailable in this thread: {}. The agent keeps running \
@@ -1296,7 +1358,8 @@ impl Supervisor {
             let sup = self.clone();
             let worker = worker.clone();
             gtk4::glib::spawn_future_local(async move {
-                sup.persist_worker_failure(worker, run, operation, e).await;
+                sup.persist_worker_failure(worker, run, operation, e, tell)
+                    .await;
             });
         }
         self.notify_registry();

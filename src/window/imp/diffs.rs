@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use agent_core::event::FolderState;
 use agent_kit::filediff::{self, TurnBase};
 use gtk4::glib;
 use tracing::{info, warn};
@@ -33,6 +34,8 @@ fn path_to_open(dir: &str, path: &str) -> String {
 struct BaseSlot {
     state: RefCell<BaseState>,
     next: RefCell<Option<Rc<BaseSlot>>>,
+    at: Cell<i64>,
+    folder: RefCell<Option<FolderState>>,
 }
 
 /// One turn, held after it ends.
@@ -44,6 +47,16 @@ impl TurnMark {
         let slot = self.0.clone();
         wait_until(BASE_WAIT, Duration::from_millis(100), || !slot.pending()).await;
         slot.ready()
+    }
+
+    /// When the turn started, in milliseconds.
+    pub(super) fn since(&self) -> i64 {
+        self.0.at.get()
+    }
+
+    /// How the folder stood against its commit when the turn started, once known.
+    pub(super) fn folder(&self) -> Option<FolderState> {
+        self.0.folder.borrow().clone()
     }
 
     /// The turn that started after this one, if one has.
@@ -92,13 +105,36 @@ fn off_main_snapshot_taker() -> BaselineTaker {
     })
 }
 
-/// Takes a worktree's baseline on a worker thread, a panic answering as an error.
-fn off_main_taker() -> BaselineTaker {
-    Rc::new(|toplevel| {
+/// Takes a worktree's baseline on a worker thread, one found after the session started from the commit it had out then, a panic answering as an error.
+fn off_main_taker(me: std::rc::Weak<ThreadDiffs>) -> BaselineTaker {
+    Rc::new(move |toplevel| {
+        let late = me
+            .upgrade()
+            .and_then(|d| d.worktree_from(&toplevel))
+            .filter(|from| from.late)
+            .map(|from| from.since);
         Box::pin(off_main("recording a worktree's state", move || {
+            if let Some(since) = late {
+                if let Some(commit) = agent_kit::git::worktree_commit_at(&toplevel, since)? {
+                    return Ok(Some(commit));
+                }
+            }
             agent_kit::git::take_worktree_baseline(&toplevel)
         }))
     })
+}
+
+/// Milliseconds since the epoch.
+pub(super) fn now_ms() -> i64 {
+    glib::real_time() / 1000
+}
+
+/// From when a worktree's baseline counts, whether it was found only after the session had started, and whether the session made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorktreeFrom {
+    pub since: i64,
+    pub late: bool,
+    pub made: bool,
 }
 
 const WORKTREE_BASES_AT_ONCE: usize = 4;
@@ -184,7 +220,10 @@ pub(super) struct ThreadDiffs {
     bases: RefCell<HashMap<String, Rc<BaseSlot>>>,
     current: RefCell<Option<Rc<BaseSlot>>>,
     session: RefCell<Option<Rc<BaseSlot>>>,
+    session_since: Cell<Option<i64>>,
     worktree_bases: RefCell<HashMap<PathBuf, Rc<BaseSlot>>>,
+    worktree_froms: RefCell<HashMap<PathBuf, WorktreeFrom>>,
+    made_worktrees: RefCell<HashSet<PathBuf>>,
     worktree_queue: RefCell<BaselineQueue<SnapshotJob>>,
     turn_snapshots: RefCell<HashMap<PathBuf, TurnSnapshots>>,
     turn_epoch: Cell<u64>,
@@ -200,6 +239,7 @@ pub(super) struct ThreadDiffs {
 impl ThreadDiffs {
     /// The diffs of a thread whose stored folder is `dir`.
     pub(super) fn new(dir: &str, key: u64, label: &str, toast: Toast) -> Rc<Self> {
+        super::ownership::live_since();
         Rc::new_cyclic(|me| Self {
             me: me.clone(),
             dir: dir.to_owned(),
@@ -208,11 +248,14 @@ impl ThreadDiffs {
             bases: RefCell::default(),
             current: RefCell::default(),
             session: RefCell::default(),
+            session_since: Cell::new(None),
             worktree_bases: RefCell::default(),
+            worktree_froms: RefCell::default(),
+            made_worktrees: RefCell::default(),
             worktree_queue: RefCell::new(BaselineQueue::new(WORKTREE_BASES_AT_ONCE)),
             turn_snapshots: RefCell::default(),
             turn_epoch: Cell::new(0),
-            worktree_taker: RefCell::new(off_main_taker()),
+            worktree_taker: RefCell::new(off_main_taker(me.clone())),
             turn_taker: RefCell::new(off_main_snapshot_taker()),
             settle_waiters: RefCell::default(),
             in_turn: Cell::new(false),
@@ -242,6 +285,7 @@ impl ThreadDiffs {
             return;
         }
         let slot = Rc::new(BaseSlot::default());
+        slot.at.set(now_ms());
         if let Some(previous) = self.current.replace(Some(slot.clone())) {
             *previous.next.borrow_mut() = Some(slot.clone());
         }
@@ -252,17 +296,21 @@ impl ThreadDiffs {
                 .is_none_or(|s| !s.pending() && s.ready().is_none())
             {
                 *session = Some(slot.clone());
+                self.session_since.set(Some(slot.at.get()));
             }
         }
         self.snapshot_worktrees_for_turn();
         let (dir, key, label) = (self.dir.clone(), self.key, self.label.clone());
         glib::MainContext::default().spawn_local(async move {
             let taken = gtk4::gio::spawn_blocking(move || {
-                filediff::take_turn_base(Path::new(&dir), key, &label, keep_ref)
+                filediff::take_turn_start(Path::new(&dir), key, &label, keep_ref)
             })
             .await;
             let state = match taken {
-                Ok(Ok(Some(base))) => BaseState::Ready(base),
+                Ok(Ok(Some((base, folder)))) => {
+                    *slot.folder.borrow_mut() = folder;
+                    BaseState::Ready(base)
+                }
                 Ok(Ok(None)) => BaseState::Unavailable,
                 Ok(Err(why)) => {
                     warn!("could not record the pre-turn state: {why}");
@@ -296,12 +344,55 @@ impl ThreadDiffs {
         self.current.borrow().clone().map(TurnMark)
     }
 
+    /// When this thread's session started, in milliseconds, once its first turn has.
+    pub(super) fn session_since(&self) -> Option<i64> {
+        self.session_since.get()
+    }
+
     /// Where this thread's session starts, for "This session".
     pub(super) fn session_start(&self) -> crate::diff::SessionStart {
         match self.session.borrow().as_ref().and_then(|s| s.ready()) {
             Some(base) => crate::diff::SessionStart::At(base.rev),
             None => crate::diff::SessionStart::NotStarted,
         }
+    }
+
+    /// From when the baseline of the noted worktree at `toplevel` counts.
+    pub(super) fn worktree_from(&self, toplevel: &Path) -> Option<WorktreeFrom> {
+        let from = self.worktree_froms.borrow().get(toplevel).copied()?;
+        Some(WorktreeFrom {
+            made: from.made || self.made_worktrees.borrow().contains(toplevel),
+            ..from
+        })
+    }
+
+    /// Records the worktrees this thread's session made.
+    pub(super) fn note_made(&self, worktrees: impl Iterator<Item = PathBuf>) {
+        self.made_worktrees.borrow_mut().extend(worktrees);
+    }
+
+    /// Records from when a worktree's baseline counts: a lease's from always, one found late from the session's start, otherwise now.
+    fn set_worktree_from(&self, toplevel: &Path, lease: bool) {
+        let from = match self.session_since.get() {
+            _ if lease => WorktreeFrom {
+                since: i64::MIN,
+                late: false,
+                made: true,
+            },
+            Some(since) => WorktreeFrom {
+                since,
+                late: true,
+                made: false,
+            },
+            None => WorktreeFrom {
+                since: now_ms(),
+                late: false,
+                made: false,
+            },
+        };
+        self.worktree_froms
+            .borrow_mut()
+            .insert(toplevel.to_path_buf(), from);
     }
 
     /// Records each worktree's first baseline: a lease's base commit at once (even over a pending snapshot), otherwise a snapshot off the main thread.
@@ -318,12 +409,14 @@ impl ThreadDiffs {
             let known = self.worktree_bases.borrow().get(&toplevel).cloned();
             if let Some(slot) = known {
                 if let Some(rev) = commit.filter(|_| slot.pending()) {
+                    self.set_worktree_from(&toplevel, true);
                     *slot.state.borrow_mut() = BaseState::Ready(TurnBase { toplevel, rev });
                     self.wake_settled();
                 }
                 continue;
             }
             let slot = Rc::new(BaseSlot::default());
+            self.set_worktree_from(&toplevel, commit.is_some());
             if let Some(rev) = commit {
                 *slot.state.borrow_mut() = BaseState::Ready(TurnBase {
                     toplevel: toplevel.clone(),
@@ -366,6 +459,9 @@ impl ThreadDiffs {
                     });
                 }
             }
+            if let Some(entry) = self.turn_snapshots.borrow().get(&toplevel) {
+                entry.current.start.at.set(now_ms());
+            }
             start.extend(
                 self.worktree_queue
                     .borrow_mut()
@@ -405,6 +501,18 @@ impl ThreadDiffs {
             &entry.current
         };
         Some((record.start.ready()?.rev, record.end.ready()?.rev))
+    }
+
+    /// When the snapshots of [`Self::worktree_last_turn`] were asked for and taken, in milliseconds.
+    pub(super) fn worktree_last_turn_times(&self, toplevel: &Path) -> Option<(i64, i64)> {
+        let snapshots = self.turn_snapshots.borrow();
+        let entry = snapshots.get(toplevel)?;
+        let record = if self.in_turn.get() {
+            entry.last.as_ref()?
+        } else {
+            &entry.current
+        };
+        Some((record.start.at.get(), record.end.at.get()))
     }
 
     /// Whether a turn job still describes the moment it was queued for: a start while its turn runs, an end before the next turn begins.
@@ -476,6 +584,9 @@ impl ThreadDiffs {
             };
             let current = me.upgrade().is_none_or(|d| d.turn_job_current(&job));
             if slot.pending() {
+                if matches!(job, SnapshotJob::TurnEnd(..)) {
+                    slot.at.set(now_ms());
+                }
                 *slot.state.borrow_mut() = if current {
                     state
                 } else {

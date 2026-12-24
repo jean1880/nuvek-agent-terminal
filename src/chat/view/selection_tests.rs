@@ -2,10 +2,15 @@ use super::ux_tests::{find_with_class, item_started, shown_view};
 use super::*;
 use crate::testutil::{descendants, keysym, pump_until, settle, GtkWarningCapture, XKeyboard};
 use agent_core::event::{ItemKind, ItemStatus, StreamKind};
+use std::time::Duration;
+
+mod edges;
 
 const REPLY: &str = "# Déjà vu\n\nFirst paragraph with `code` in it.\n\n- one\n- two\n\n\
     ```rust\nfn main() {\n    run();\n}\n```\n\n| Name | Size |\n|---|---|\n| 漢字 | 1 |\n\n\
     > A quote 😀\n\nThe last paragraph has [a link](https://example.com/page).";
+
+const DOUBLE_CLICK_MS: u32 = 3_000;
 
 /// A shown conversation with a real pointer and keyboard on it.
 struct Stage {
@@ -26,12 +31,20 @@ impl Stage {
         window.set_default_size(width, 1000);
         settle(&ctx);
         match XKeyboard::open(&window) {
-            Ok(hands) => Some(Self {
-                ctx,
-                window,
-                view,
-                hands,
-            }),
+            Ok(hands) => {
+                hands.focus();
+                assert!(
+                    pump_until(&ctx, 10, || window.is_active()),
+                    "the window has the keyboard focus"
+                );
+                settle(&ctx);
+                Some(Self {
+                    ctx,
+                    window,
+                    view,
+                    hands,
+                })
+            }
             Err(why) => {
                 assert!(
                     !crate::testutil::real_keys_required(),
@@ -119,10 +132,24 @@ impl Stage {
 
     /// Double-clicks where the pointer is.
     fn press_twice(&self) {
-        for down in [true, false, true, false] {
-            self.hands.button(1, down);
+        self.press_times(2);
+    }
+
+    /// Clicks `times` times where the pointer is, as one multiple click the next one is not part of.
+    fn press_times(&self, times: usize) {
+        let settings = gtk4::Settings::default().expect("settings");
+        let before = settings.gtk_double_click_time();
+        settings.set_gtk_double_click_time(DOUBLE_CLICK_MS as i32);
+        for _ in 0..times {
+            self.hands.button(1, true);
+            self.hands.button(1, false);
+            settle(&self.ctx);
         }
-        settle(&self.ctx);
+        settings.set_gtk_double_click_time(before);
+        self.ctx
+            .block_on(glib::timeout_future(Duration::from_millis(
+                DOUBLE_CLICK_MS.into(),
+            )));
     }
 
     fn control(&self, key: char) {

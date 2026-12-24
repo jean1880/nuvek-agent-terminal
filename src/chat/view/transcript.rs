@@ -94,13 +94,10 @@ impl Rows for TranscriptView {
     }
 
     fn index(&self, key: &str) -> Option<usize> {
-        self.with_model(|model| model.order().iter().rposition(|id| id == key))?
+        self.with_model(|model| model.position(key))?
     }
 
     fn widget(&self, at: usize) -> Option<gtk4::Widget> {
-        if !self.built().contains(&at) {
-            return None;
-        }
         self.with_model(|model| {
             let id = model.order().get(at)?;
             self.rows.borrow().get(id).map(Row::widget)
@@ -109,6 +106,11 @@ impl Rows for TranscriptView {
 
     fn built(&self) -> std::ops::Range<usize> {
         self.first.get()..self.count().saturating_sub(self.tail.get())
+    }
+
+    fn above(&self) -> Option<usize> {
+        let id = self.pinned.borrow().clone()?;
+        self.index(&id).filter(|at| *at < self.first.get())
     }
 
     fn detached(&self, at: usize) -> Option<gtk4::Widget> {
@@ -402,6 +404,7 @@ impl TranscriptView {
     pub fn selected_text(&self, enough: usize) -> Option<String> {
         self.selection
             .text(enough)
+            .or_else(|| self.selection.parked_text(enough))
             .filter(|text| !text.trim().is_empty())
     }
 
@@ -411,9 +414,15 @@ impl TranscriptView {
         &self.selection
     }
 
+    /// Returns whether the view stays put for the pointer, for tests.
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.holding.get()
+    }
+
     /// Checks the selection after the item `id` changed.
     fn recheck_selection(&self, model: &Transcript, id: &str) {
-        if !self.selection.is_active() {
+        if !self.selection.is_kept() {
             return;
         }
         let mut top = id;
@@ -1755,6 +1764,9 @@ impl TranscriptView {
             return;
         };
         self.empty.set_visible(false);
+        if matches!(item.body, Body::User { .. }) {
+            self.selection.forget();
+        }
         match &item.parent {
             Some(parent) => {
                 let parent_box = self

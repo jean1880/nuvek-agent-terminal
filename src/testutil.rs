@@ -861,6 +861,14 @@ impl XKeyboard {
         }
     }
 
+    /// Gives the window the keyboard focus.
+    pub fn focus(&self) {
+        unsafe {
+            (self.set_focus)(self.xdisplay, self.xid, 2, 0);
+            (self.flush)(self.xdisplay);
+        }
+    }
+
     /// Presses or releases a pointer button.
     pub fn button(&self, number: u32, down: bool) {
         unsafe {

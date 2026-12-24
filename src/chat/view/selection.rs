@@ -5,13 +5,15 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use agent_core::text_selection::{
-    byte_at, char_at, line_at, nearest, ordered, scroll_speed, slice, span, still_holds, word_at,
-    write_parts, Area, Kind, Part, Place,
+    byte_at, char_at, line_at, nearest, ordered, scroll_speed, slice, span, still_holds, stretches,
+    turns_text, word_at, write_parts, Area, Kind, Part, Place,
 };
 use gtk4::graphene::{Point, Rect};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, pango};
+
+use super::follow::Follow;
 
 const BETWEEN_ROWS: &str = "\n\n";
 const BUILT_AT_ONCE: usize = 40;
@@ -30,6 +32,10 @@ pub trait Rows {
     fn widget(&self, at: usize) -> Option<gtk4::Widget>;
     /// Returns which rows are built.
     fn built(&self) -> Range<usize>;
+    /// Returns the row shown above the built ones out of its place, if there is one.
+    fn above(&self) -> Option<usize> {
+        None
+    }
     /// Builds a copy of an unbuilt row that is never shown.
     fn detached(&self, _at: usize) -> Option<gtk4::Widget> {
         None
@@ -42,14 +48,69 @@ pub trait Rows {
 pub struct BoxRows {
     body: gtk4::Box,
     steps: gtk4::Box,
+    known: RefCell<Option<Known>>,
+    _watched: [gtk4::gio::ListModel; 2],
+    scroller: gtk4::ScrolledWindow,
+    follow: Rc<Follow>,
+    #[cfg(test)]
+    read: Cell<usize>,
+}
+
+/// The row widgets as last read, and where each is.
+#[derive(Default)]
+struct Known {
+    rows: Vec<gtk4::Widget>,
+    at: HashMap<String, usize>,
 }
 
 impl BoxRows {
-    pub fn new(body: &gtk4::Box, steps: &gtk4::Box) -> Rc<Self> {
-        Rc::new(Self {
+    pub fn new(
+        body: &gtk4::Box,
+        steps: &gtk4::Box,
+        scroller: &gtk4::ScrolledWindow,
+        follow: Rc<Follow>,
+    ) -> Rc<Self> {
+        Rc::new_cyclic(|this: &Weak<Self>| Self {
             body: body.clone(),
             steps: steps.clone(),
+            known: RefCell::new(None),
+            _watched: [body, steps].map(|parent| {
+                let list = parent.observe_children();
+                let this = this.clone();
+                list.connect_items_changed(move |_, _, _, _| {
+                    if let Some(this) = this.upgrade() {
+                        this.known.take();
+                    }
+                });
+                list
+            }),
+            scroller: scroller.clone(),
+            follow,
+            #[cfg(test)]
+            read: Cell::new(0),
         })
+    }
+
+    /// Runs `f` on the rows, read again only once they changed.
+    fn with_known<R>(&self, f: impl FnOnce(&Known) -> R) -> R {
+        let mut known = self.known.borrow_mut();
+        f(known.get_or_insert_with(|| {
+            let rows = self.all();
+            #[cfg(test)]
+            self.read.set(self.read.get() + rows.len());
+            let at = rows
+                .iter()
+                .enumerate()
+                .map(|(at, row)| (Self::name(row), at))
+                .collect();
+            Known { rows, at }
+        }))
+    }
+
+    /// Returns how many rows were read from the widgets, for tests.
+    #[cfg(test)]
+    pub fn rows_read(&self) -> usize {
+        self.read.get()
     }
 
     /// Returns every row widget in reading order.
@@ -73,23 +134,27 @@ impl BoxRows {
 
 impl Rows for BoxRows {
     fn count(&self) -> usize {
-        self.all().len()
+        self.with_known(|known| known.rows.len())
     }
 
     fn key(&self, at: usize) -> Option<String> {
-        self.all().get(at).map(Self::name)
+        self.with_known(|known| known.rows.get(at).map(Self::name))
     }
 
     fn index(&self, key: &str) -> Option<usize> {
-        self.all().iter().position(|w| Self::name(w) == key)
+        self.with_known(|known| known.at.get(key).copied())
     }
 
     fn widget(&self, at: usize) -> Option<gtk4::Widget> {
-        self.all().into_iter().nth(at)
+        self.with_known(|known| known.rows.get(at).cloned())
     }
 
     fn built(&self) -> Range<usize> {
         0..self.count()
+    }
+
+    fn hold(&self, holding: bool) {
+        self.follow.hold(&self.scroller.vadjustment(), holding);
     }
 }
 
@@ -104,6 +169,7 @@ struct Piece {
     gap: &'static str,
     kind: Kind,
     text: String,
+    aside: bool,
 }
 
 /// Returns whether `button` shows a command rather than text of the conversation.
@@ -124,7 +190,6 @@ fn is_skipped(widget: &gtk4::Widget) -> bool {
         || widget.is::<gtk4::MenuButton>()
         || widget.is::<gtk4::Scrollbar>()
         || widget.has_css_class("stream-caret")
-        || widget.has_css_class("code-lang")
         || widget.downcast_ref::<gtk4::Button>().is_some_and(is_action)
         || widget
             .downcast_ref::<gtk4::Revealer>()
@@ -138,6 +203,13 @@ fn is_table(block: &gtk4::Widget) -> bool {
         .and_then(|header| header.first_child())
         .and_downcast::<gtk4::Label>()
         .is_some_and(|lang| lang.has_css_class("code-lang") && lang.text() == "table")
+}
+
+/// Returns whether `view` draws a table.
+fn draws_table(view: &gtk4::Widget) -> bool {
+    std::iter::successors(view.parent(), gtk4::Widget::parent)
+        .find(|w| w.has_css_class("code-block"))
+        .is_some_and(|block| is_table(&block))
 }
 
 /// Returns what separates `child` from the text before it in `parent`.
@@ -182,6 +254,7 @@ fn gather(widget: &gtk4::Widget, gap: &'static str, table: bool, out: &mut Vec<P
                 gap,
                 kind,
                 text,
+                aside: widget.has_css_class("code-lang"),
             });
         }
     };
@@ -262,6 +335,13 @@ struct Press {
     native: Option<gtk4::Widget>,
 }
 
+/// The window around a conversation and what is connected to it.
+struct Outside {
+    root: gtk4::Widget,
+    presses: gtk4::EventController,
+    active: Option<glib::SignalHandlerId>,
+}
+
 /// What a copy of a long selection has yet to read.
 struct LongCopy {
     keys: Vec<String>,
@@ -314,6 +394,7 @@ impl Marks {
         let marks: Self = glib::Object::builder().build();
         marks.set_can_target(false);
         marks.set_can_focus(false);
+        marks.set_overflow(gtk4::Overflow::Hidden);
         marks.add_css_class("selection-marks");
         marks
     }
@@ -335,10 +416,14 @@ pub struct Selection {
     marks: Marks,
     rows: Weak<dyn Rows>,
     ends: RefCell<Option<(End, End)>>,
+    parked: RefCell<Option<(End, End)>>,
     pivot: RefCell<Option<End>>,
+    offers: Cell<u64>,
+    outside: RefCell<Option<Outside>>,
     press: RefCell<Option<Press>>,
     native: glib::WeakRef<gtk4::Widget>,
     dragging: Cell<bool>,
+    holding: Cell<bool>,
     pointer: Cell<(f64, f64)>,
     pieces: RefCell<HashMap<String, Rc<Vec<Piece>>>>,
     held: RefCell<HashMap<String, Vec<String>>>,
@@ -352,6 +437,7 @@ impl Drop for Selection {
         if let Some((clock, handler)) = self.layout.get_mut().take() {
             clock.disconnect(handler);
         }
+        self.leave_window();
     }
 }
 
@@ -368,10 +454,14 @@ impl Selection {
             marks: marks.clone(),
             rows,
             ends: RefCell::new(None),
+            parked: RefCell::new(None),
             pivot: RefCell::new(None),
+            offers: Cell::new(0),
+            outside: RefCell::new(None),
             press: RefCell::new(None),
             native: glib::WeakRef::new(),
             dragging: Cell::new(false),
+            holding: Cell::new(false),
             pointer: Cell::new((0.0, 0.0)),
             pieces: RefCell::default(),
             held: RefCell::default(),
@@ -414,6 +504,8 @@ impl Selection {
             },
         );
         click.connect_pressed(move |click, times, x, y| pressed((click.clone(), times, x, y)));
+        let cancelled = self.with(|this, ()| this.cancel());
+        click.connect_cancel(move |_, _| cancelled(()));
         let this = self.this.clone();
         events.connect_event(move |_, event| {
             if let Some(this) = this.upgrade() {
@@ -424,6 +516,8 @@ impl Selection {
         let asked = self.with(|this, (menu, x, y): (gtk4::GestureClick, f64, f64)| {
             if this.has_menu_at(x, y) {
                 menu.set_state(gtk4::EventSequenceState::Claimed);
+                let focus = this.scroller.root().and_then(|root| root.focus());
+                this.adopt(focus.as_ref());
                 this.open_menu(x, y);
             }
         });
@@ -442,8 +536,66 @@ impl Selection {
         self.scroller.add_controller(keys);
     }
 
+    /// Clears the selection on a press elsewhere in the window and ends a drag when it is left.
+    fn watch_window(&self) {
+        self.leave_window();
+        let Some(root) = self.view.root().map(|root| root.upcast::<gtk4::Widget>()) else {
+            return;
+        };
+        let presses = gtk4::EventControllerLegacy::new();
+        presses.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let this = self.this.clone();
+        presses.connect_event(move |_, event| {
+            let primary = event
+                .downcast_ref::<gdk::ButtonEvent>()
+                .is_some_and(|e| e.button() == gdk::BUTTON_PRIMARY)
+                && event.event_type() == gdk::EventType::ButtonPress;
+            if let Some(this) = this.upgrade().filter(|this| primary && this.is_active()) {
+                if !this.is_on_view(event) {
+                    this.park();
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        root.add_controller(presses.clone());
+        let left = self.with(|this, ()| this.cancel());
+        let active = root.downcast_ref::<gtk4::Window>().map(|window| {
+            window.connect_is_active_notify(move |window| {
+                if !window.is_active() {
+                    left(());
+                }
+            })
+        });
+        self.outside.replace(Some(Outside {
+            root,
+            presses: presses.upcast(),
+            active,
+        }));
+    }
+
+    /// Stops watching the window's presses.
+    fn leave_window(&self) {
+        if let Some(outside) = self.outside.take() {
+            outside.root.remove_controller(&outside.presses);
+            if let Some(active) = outside.active {
+                outside.root.disconnect(active);
+            }
+        }
+    }
+
+    /// Returns whether an event is on the conversation.
+    fn is_on_view(&self, event: &gdk::Event) -> bool {
+        let Some(root) = self.view.root().map(|root| root.upcast::<gtk4::Widget>()) else {
+            return false;
+        };
+        self.position_in(event, &root)
+            .and_then(|(x, y)| root.pick(x, y, gtk4::PickFlags::DEFAULT))
+            .is_some_and(|on| on == self.view || on.is_ancestor(&self.view))
+    }
+
     fn connect_layout(&self) {
         let shown = self.with(|this, ()| {
+            this.watch_window();
             let Some(clock) = this.view.frame_clock() else {
                 return;
             };
@@ -458,7 +610,8 @@ impl Selection {
         });
         self.view.connect_map(move |_| shown(()));
         let hidden = self.with(|this, ()| {
-            this.released();
+            this.cancel();
+            this.leave_window();
             if let Some((clock, handler)) = this.layout.take() {
                 clock.disconnect(handler);
             }
@@ -471,9 +624,49 @@ impl Selection {
         self.ends.borrow().is_some()
     }
 
+    /// Returns whether a selection is shown, or was until a press elsewhere.
+    pub fn is_kept(&self) -> bool {
+        self.is_active() || self.parked.borrow().is_some()
+    }
+
+    /// Takes the highlight away and keeps what it covered for a saved prompt.
+    fn park(&self) {
+        let ends = self.ends.borrow().clone();
+        self.clear();
+        self.parked.replace(ends);
+    }
+
+    /// Forgets what was selected before a press elsewhere.
+    pub fn forget(&self) {
+        self.parked.take();
+    }
+
+    /// Takes the selection and any drag away.
+    pub fn drop_all(&self) {
+        self.cancel();
+        self.pivot.take();
+        self.clear();
+    }
+
+    /// Ends the drag under way and keeps what it selected.
+    fn cancel(&self) {
+        self.stop_scrolling();
+        self.hold_rows(false);
+        if self.press.borrow().is_none() {
+            return;
+        }
+        self.let_go();
+        self.press.take();
+        self.pivot.take();
+        if self.dragging.replace(false) {
+            self.offer_primary();
+        }
+    }
+
     /// Takes the selection away.
     pub fn clear(&self) {
         self.stop_scrolling();
+        self.parked.take();
         if self.ends.take().is_some() {
             tracing::debug!("chat transcript: selection cleared");
         }
@@ -510,6 +703,17 @@ impl Selection {
     /// Checks the selection against a row that was changed or taken away.
     pub fn row_changed(&self, key: &str) {
         self.pieces.borrow_mut().remove(key);
+        let parked = self.parked.borrow().clone();
+        if let Some(ends) = parked {
+            let at = self.rows.upgrade().and_then(|rows| rows.index(key));
+            let kept = self
+                .places_of(&ends)
+                .zip(at)
+                .is_some_and(|((from, to), at)| !(from.row..=to.row).contains(&at));
+            if !kept {
+                self.forget();
+            }
+        }
         if !self.is_active() {
             return;
         }
@@ -530,9 +734,20 @@ impl Selection {
         }
     }
 
+    /// Returns the text a press elsewhere took the highlight from, or its beginning.
+    pub fn parked_text(&self, enough: usize) -> Option<String> {
+        let ends = self.parked.borrow().clone()?;
+        self.read(self.places_of(&ends)?, enough)
+    }
+
     /// Returns the selected text, or its beginning once it is longer than `enough` bytes.
     pub fn text(&self, enough: usize) -> Option<String> {
-        let mut copy = self.long_copy()?;
+        self.read(self.places()?, enough)
+    }
+
+    /// Returns the text between two places, or its beginning.
+    fn read(&self, places: (Place, Place), enough: usize) -> Option<String> {
+        let mut copy = self.long_copy(places)?;
         while copy.next < copy.keys.len() && copy.out.len() < enough {
             self.copy_row(&mut copy);
         }
@@ -541,14 +756,26 @@ impl Selection {
 
     /// Puts the selected text on the clipboard.
     pub fn copy(&self) {
-        let Some(mut copy) = self.long_copy() else {
+        self.gather_text(
+            |_| true,
+            |this, text| this.scroller.clipboard().set_text(text),
+        );
+    }
+
+    /// Reads the selected text while `wanted` and gives it to `done`, at once when it is short.
+    fn gather_text(
+        &self,
+        wanted: impl Fn(&Self) -> bool + 'static,
+        done: impl Fn(&Self, &str) + 'static,
+    ) {
+        let Some(mut copy) = self.places().and_then(|places| self.long_copy(places)) else {
             return;
         };
         if self.unbuilt() <= BUILT_AT_ONCE {
             while copy.next < copy.keys.len() {
                 self.copy_row(&mut copy);
             }
-            self.scroller.clipboard().set_text(&copy.out);
+            done(self, &copy.out);
             return;
         }
         let this = self.this.clone();
@@ -556,6 +783,9 @@ impl Selection {
             let Some(this) = this.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if !wanted(&this) {
+                return glib::ControlFlow::Break;
+            }
             let started = Instant::now();
             while copy.next < copy.keys.len() {
                 if started.elapsed() > COPY_BUDGET {
@@ -563,14 +793,13 @@ impl Selection {
                 }
                 this.copy_row(&mut copy);
             }
-            this.scroller.clipboard().set_text(&copy.out);
+            done(&this, &copy.out);
             glib::ControlFlow::Break
         });
     }
 
-    /// Returns a copy of the selection with nothing read yet.
-    fn long_copy(&self) -> Option<LongCopy> {
-        let (from, to) = self.places()?;
+    /// Returns a copy of what is between two places with nothing read yet.
+    fn long_copy(&self, (from, to): (Place, Place)) -> Option<LongCopy> {
         let rows = self.rows.upgrade()?;
         Some(LongCopy {
             keys: (from.row..=to.row).filter_map(|at| rows.key(at)).collect(),
@@ -615,12 +844,25 @@ impl Selection {
 
     /// Offers the selected text for a middle click.
     fn offer_primary(&self) {
-        if self.unbuilt() > BUILT_AT_ONCE {
+        if !self.is_active() {
             return;
         }
-        if let Some(text) = self.text(usize::MAX) {
-            self.scroller.primary_clipboard().set_text(&text);
+        let offer = self.offers.get() + 1;
+        self.offers.set(offer);
+        let empty = gdk::ContentProvider::for_value(&"".to_value());
+        if self.unbuilt() > BUILT_AT_ONCE {
+            let primary = self.scroller.primary_clipboard();
+            if let Err(error) = primary.set_content(Some(&empty)) {
+                tracing::debug!(%error, "chat transcript: could not clear the primary selection");
+            }
         }
+        let ours = move |this: &Self| {
+            this.offers.get() == offer
+                && this.scroller.primary_clipboard().content().as_ref() == Some(&empty)
+        };
+        self.gather_text(ours, |this, text| {
+            this.scroller.primary_clipboard().set_text(text);
+        });
     }
 
     /// Returns the texts of the row named `key`.
@@ -668,12 +910,18 @@ impl Selection {
     /// Returns the ends of the selection in reading order.
     fn places(&self) -> Option<(Place, Place)> {
         let ends = self.ends.borrow().clone()?;
+        self.places_of(&ends)
+    }
+
+    /// Returns where two ends are, in reading order.
+    fn places_of(&self, ends: &(End, End)) -> Option<(Place, Place)> {
         Some(ordered(self.place(&ends.0)?, self.place(&ends.1)?))
     }
 
     /// Selects from `from` to `to`.
     fn set_ends(&self, from: End, to: End) {
         self.held.borrow_mut().clear();
+        self.parked.take();
         self.ends.replace(Some((from, to)));
         self.paint();
     }
@@ -701,7 +949,11 @@ impl Selection {
     /// Follows the texts to where a layout put them.
     fn laid_out(&self) {
         if self.is_active() {
-            self.pieces.borrow_mut().clear();
+            if let Some(rows) = self.rows.upgrade() {
+                self.pieces
+                    .borrow_mut()
+                    .retain(|key, _| rows.index(key).is_some_and(|at| rows.widget(at).is_none()));
+            }
             self.paint();
         }
     }
@@ -721,7 +973,12 @@ impl Selection {
             self.marks.show(rects);
             return;
         };
-        for at in first..rows.built().end {
+        let built = rows.built();
+        for at in rows
+            .above()
+            .into_iter()
+            .chain(first.max(built.start)..built.end)
+        {
             let Some(bounds) = self.row_bounds(rows.as_ref(), at) else {
                 continue;
             };
@@ -824,6 +1081,13 @@ impl Selection {
 
     /// Returns the first row that ends below `y`.
     fn row_at(&self, rows: &dyn Rows, y: f32) -> Option<(usize, Rect)> {
+        let above = rows
+            .above()
+            .and_then(|at| Some((at, self.row_bounds(rows, at)?)))
+            .filter(|(_, bounds)| bounds.y() + bounds.height() > y);
+        if above.is_some() {
+            return above;
+        }
         let Range { mut start, mut end } = rows.built();
         let mut found = None;
         while start < end {
@@ -946,8 +1210,7 @@ impl Selection {
     }
 
     fn pressed(&self, click: &gtk4::GestureClick, times: i32, x: f64, y: f64) {
-        self.press.take();
-        self.dragging.set(false);
+        self.cancel();
         let touch = click
             .current_event_device()
             .is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
@@ -955,8 +1218,11 @@ impl Selection {
             return;
         }
         let Under::Text { native, clickable } = self.under(x, y) else {
+            self.clear();
             return;
         };
+        let table = native.as_ref().is_some_and(draws_table);
+        let native = native.filter(|_| !table);
         self.pointer.set((x, y));
         let on = self
             .view
@@ -970,7 +1236,8 @@ impl Selection {
         let shift = click
             .current_event_state()
             .contains(gdk::ModifierType::SHIFT_MASK);
-        let pivot = self.pivot.borrow().clone();
+        let start = self.ends.borrow().as_ref().map(|ends| ends.0.clone());
+        let pivot = self.pivot.borrow().clone().or(start);
         if let Some(pivot) = pivot.filter(|p| shift && self.place(p).is_some()) {
             let within = native.is_some() && pivot.widget() == native && end.widget() == native;
             if self.is_active() || !within {
@@ -989,6 +1256,10 @@ impl Selection {
         self.drop_native(native.as_ref());
         self.native.set(native.as_ref());
         self.pivot.replace(Some(end.clone()));
+        if table {
+            click.set_state(gtk4::EventSequenceState::Claimed);
+            self.take_focus();
+        }
         if times > 1 && native.is_none() && !clickable {
             self.select_around(&end, times == 2);
         }
@@ -1039,6 +1310,7 @@ impl Selection {
             .modifier_state()
             .contains(gdk::ModifierType::BUTTON1_MASK);
         match event.event_type() {
+            gdk::EventType::GrabBroken => self.cancel(),
             gdk::EventType::MotionNotify if held => {
                 if let Some((x, y)) = self.position(event) {
                     self.moved(x, y);
@@ -1051,11 +1323,16 @@ impl Selection {
 
     /// Returns where an event is in the view.
     fn position(&self, event: &gdk::Event) -> Option<(f64, f64)> {
+        self.position_in(event, &self.view)
+    }
+
+    /// Returns where an event is in `widget`.
+    fn position_in(&self, event: &gdk::Event, widget: &gtk4::Widget) -> Option<(f64, f64)> {
         let (x, y) = event.position()?;
         let native = self.view.native()?;
         let (left, top) = native.surface_transform();
         let at = Point::new((x - left) as f32, (y - top) as f32);
-        let at = native.compute_point(&self.view, &at)?;
+        let at = native.compute_point(widget, &at)?;
         Some((at.x().into(), at.y().into()))
     }
 
@@ -1080,6 +1357,7 @@ impl Selection {
             let still_native = native.is_some()
                 && !outside
                 && self.end_at(x, y).and_then(|end| end.widget()) == native;
+            self.hold_rows(true);
             if still_native {
                 return;
             }
@@ -1116,8 +1394,15 @@ impl Selection {
         self.dragging.set(true);
         self.drop_native(None);
         self.take_focus();
-        if let Some(rows) = self.rows.upgrade() {
-            rows.hold(true);
+        self.hold_rows(true);
+    }
+
+    /// Keeps the rows where they are while the pointer selects, or lets them move again.
+    fn hold_rows(&self, hold: bool) {
+        if self.holding.replace(hold) != hold {
+            if let Some(rows) = self.rows.upgrade() {
+                rows.hold(hold);
+            }
         }
     }
 
@@ -1145,11 +1430,9 @@ impl Selection {
     fn released(&self) {
         self.press.take();
         self.stop_scrolling();
+        self.hold_rows(false);
         if !self.dragging.replace(false) {
             return;
-        }
-        if let Some(rows) = self.rows.upgrade() {
-            rows.hold(false);
         }
         if !self.hand_over() {
             self.offer_primary();
@@ -1180,7 +1463,10 @@ impl Selection {
             self.clear();
             label.grab_focus();
             label.select_region(start, end);
-        } else if let Some(view) = widget.downcast_ref::<gtk4::TextView>() {
+        } else if let Some(view) = widget
+            .downcast_ref::<gtk4::TextView>()
+            .filter(|_| !draws_table(&widget))
+        {
             self.clear();
             view.grab_focus();
             let buffer = view.buffer();
@@ -1230,6 +1516,14 @@ impl Selection {
         }
         let control = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let copies = matches!(key.to_lower(), gdk::Key::c | gdk::Key::Insert) && control;
+        let menu = key == gdk::Key::Menu || (key == gdk::Key::F10 && shift);
+        if copies || menu {
+            self.adopt(focus.as_ref());
+        }
+        if key == gdk::Key::Escape {
+            self.forget();
+        }
         let active = self.is_active();
         match key.to_lower() {
             gdk::Key::a if control && !shift => {
@@ -1240,8 +1534,9 @@ impl Selection {
                 self.copy();
                 true
             }
-            gdk::Key::Escape if active => {
-                self.clear();
+            gdk::Key::Escape if active || self.press.borrow().is_some() => {
+                self.drop_all();
+                self.drop_native(None);
                 true
             }
             gdk::Key::Escape => focus.is_some_and(|f| f != self.scroller && collapse(&f)),
@@ -1255,11 +1550,54 @@ impl Selection {
         }
     }
 
+    /// Takes over a selection a table made itself.
+    fn adopt(&self, focus: Option<&gtk4::Widget>) {
+        let table = focus.filter(|w| !self.is_active() && draws_table(w));
+        let (Some(table), Some(rows)) = (table, self.rows.upgrade()) else {
+            return;
+        };
+        let picked = table
+            .downcast_ref::<gtk4::TextView>()
+            .and_then(|view| view.buffer().selection_bounds());
+        let row = std::iter::successors(Some(table.clone()), gtk4::Widget::parent)
+            .find_map(|w| self.key_of(rows.as_ref(), &w));
+        let (Some((from, to)), Some((at, row))) = (picked, row) else {
+            return;
+        };
+        let pieces = self.pieces(rows.as_ref(), &row, at);
+        let Some(piece) = pieces
+            .iter()
+            .position(|p| p.widget.upgrade().as_ref() == Some(table))
+        else {
+            return;
+        };
+        let end = |iter: gtk4::TextIter| End {
+            row: row.clone(),
+            spot: Spot::Text {
+                widget: table.downgrade(),
+                piece,
+                offset: usize::try_from(iter.offset()).unwrap_or(0),
+            },
+        };
+        self.set_ends(end(from), end(to));
+        collapse(table);
+        self.offer_primary();
+    }
+
+    /// Returns where the shown row `widget` is and its name.
+    fn key_of(&self, rows: &dyn Rows, widget: &gtk4::Widget) -> Option<(usize, String)> {
+        let bounds = widget.compute_bounds(&self.view)?;
+        let (at, _) = self.row_at(rows, bounds.y() + bounds.height() / 2.0)?;
+        (rows.widget(at).as_ref() == Some(widget)).then(|| rows.key(at).map(|key| (at, key)))?
+    }
+
     /// Returns whether a secondary click at a point opens the conversation's menu.
     fn has_menu_at(&self, x: f64, y: f64) -> bool {
         match self.under(x, y) {
             Under::Control => false,
-            Under::Text { native, .. } => self.is_active() || native.is_none(),
+            Under::Text { native, .. } => {
+                self.is_active() || native.is_none_or(|text| draws_table(&text))
+            }
         }
     }
 
@@ -1328,6 +1666,12 @@ impl Selection {
         popover.popup();
     }
 
+    /// Returns the widget that draws the highlight, for tests.
+    #[cfg(test)]
+    pub fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
     /// Returns the areas highlighted, for tests.
     #[cfg(test)]
     pub fn marked(&self) -> Vec<Rect> {
@@ -1345,18 +1689,24 @@ fn takes_typing(widget: &gtk4::Widget) -> bool {
 
 /// Returns the selected parts of a row's texts.
 fn selected(pieces: &[Piece], row: usize, from: Place, to: Place) -> Vec<Part> {
-    pieces
-        .iter()
-        .enumerate()
-        .filter_map(|(i, piece)| {
-            let range = span(from, to, row, i, piece.text.chars().count())?;
-            Some(Part {
-                gap: piece.gap,
-                kind: piece.kind,
-                text: slice(&piece.text, range).to_owned(),
-            })
-        })
-        .collect()
+    let mut passed = None;
+    let mut out = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        let Some(range) = span(from, to, row, i, piece.text.chars().count()) else {
+            continue;
+        };
+        let ends_here = [from, to].iter().any(|p| (p.row, p.piece) == (row, i));
+        if piece.aside && !ends_here {
+            passed.get_or_insert(piece.gap);
+            continue;
+        }
+        out.push(Part {
+            gap: passed.take().unwrap_or(piece.gap),
+            kind: piece.kind,
+            text: slice(&piece.text, range).to_owned(),
+        });
+    }
+    out
 }
 
 /// Takes away the selection `widget` made itself and returns whether it had one.
@@ -1395,10 +1745,69 @@ fn offset_at(widget: &gtk4::Widget, text: &str, at: Point) -> usize {
     };
     let (x, y) =
         view.window_to_buffer_coords(gtk4::TextWindowType::Widget, at.x() as i32, at.y() as i32);
-    let Some((iter, trailing)) = view.iter_at_position(x, y) else {
-        return text.chars().count();
+    let offset = match view.iter_at_position(x, y) {
+        Some((iter, trailing)) => iter.offset() + trailing,
+        None => beside_line(view, x, y).offset(),
     };
-    usize::try_from(iter.offset() + trailing).unwrap_or(0)
+    usize::try_from(offset).unwrap_or(0)
+}
+
+/// Returns the end of the shown line at `y` that is nearest `x`.
+fn beside_line(view: &gtk4::TextView, x: i32, y: i32) -> gtk4::TextIter {
+    let mut first = view.line_at_y(y).0;
+    loop {
+        let mut next = first;
+        if !view.forward_display_line(&mut next)
+            || next.line() != first.line()
+            || view.iter_location(&next).y() > y
+        {
+            break;
+        }
+        first = next;
+    }
+    let mut last = first;
+    if !last.ends_line() {
+        view.forward_display_line_end(&mut last);
+    }
+    let far = |iter: &gtk4::TextIter| (view.iter_location(iter).x() - x).abs();
+    if far(&first) < far(&last) {
+        first
+    } else {
+        last
+    }
+}
+
+/// Returns the edges of each stretch of one direction in `from..to` of a line of `view`.
+fn edges_of(
+    view: &gtk4::TextView,
+    line: &str,
+    from: gtk4::TextIter,
+    to: gtk4::TextIter,
+) -> Vec<(i32, i32)> {
+    let start = from.offset() - from.line_offset();
+    let (from, to) = (from.offset(), to.offset());
+    let layout = view.create_pango_layout(Some(line));
+    let runs = layout
+        .line_readonly(0)
+        .map(|l| l.runs())
+        .unwrap_or_default();
+    let place = |byte: i32| start + char_at(line, usize::try_from(byte).unwrap_or(0)) as i32;
+    let edge = |at: i32| {
+        let spot = view.iter_location(&view.buffer().iter_at_offset(at));
+        (spot.x(), spot.x() + spot.width())
+    };
+    runs.iter()
+        .filter_map(|run| {
+            let item = run.item();
+            let first = place(item.offset()).max(from);
+            let last = place(item.offset() + item.length()).min(to) - 1;
+            if first > last {
+                return None;
+            }
+            let ((a, b), (c, d)) = (edge(first), edge(last));
+            Some((a.min(b).min(c).min(d), a.max(b).max(c).max(d)))
+        })
+        .collect()
 }
 
 /// Calls `push` with the area of each line of characters `range` in `label`.
@@ -1472,12 +1881,32 @@ fn mark_view(
             continue;
         }
         let (left, right) = (view.iter_location(&from), view.iter_location(&to));
-        let (x, y) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, left.x(), left.y());
-        push(
-            x as f32,
-            y as f32,
-            ((right.x() - left.x()) as f32).max(LEAST_WIDTH),
-            left.height() as f32,
-        );
+        let mut whole = from;
+        whole.set_line_offset(0);
+        let mut finish = whole;
+        if !finish.ends_line() {
+            finish.forward_to_line_end();
+        }
+        let text = buffer.slice(&whole, &finish, true);
+        let edges = if text.chars().any(turns_text) {
+            edges_of(view, &text, from, to)
+        } else {
+            vec![(left.x(), right.x())]
+        };
+        let edges = if edges.is_empty() {
+            vec![(left.x(), left.x())]
+        } else {
+            edges
+        };
+        for (start, width) in stretches(&edges) {
+            let (x, y) =
+                view.buffer_to_window_coords(gtk4::TextWindowType::Widget, start, left.y());
+            push(
+                x as f32,
+                y as f32,
+                (width as f32).max(LEAST_WIDTH),
+                left.height() as f32,
+            );
+        }
     }
 }

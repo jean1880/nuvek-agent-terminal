@@ -914,9 +914,11 @@ code, tool cards and what they show. Dragging past the top or bottom edge scroll
 on, and `Shift`+click extends the selection. `Ctrl+C`, or right-click → **Copy**, copies it in
 reading order, with a blank line between blocks, a table's cells separated by tabs and code as
 it is; a middle click pastes it too. `Ctrl+A` with the focus in the transcript selects the
-whole conversation, older messages not loaded yet included. `Escape` or a click elsewhere
-clears it. What a closed card hides is not selected, and button labels and a code block's
-language are left out. A click still opens a link or a card, and a drag that starts on a card's
+whole conversation, older messages not loaded yet included. `Escape` or a click anywhere else
+in the window clears it, and a saved prompt's `{selection}` can still take it after a click in
+the message box, until you send a message. What a closed card hides is not selected, and
+button labels are left out. A code block's language is copied only when the drag starts or
+ends in it, so copied code stays clean. A click still opens a link or a card, and a drag that starts on a card's
 title selects without opening it. A selection stays while other text arrives and goes when its
 own text changes. A sub-agent's page selects the same way.
 

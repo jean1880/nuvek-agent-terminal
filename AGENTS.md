@@ -536,7 +536,13 @@ Architectural mandates, standards, and workflows for this codebase.
     text is read from a copy that is never shown. Texts are found by walking a row's visible
     labels and read-only text views, so a new row widget needs nothing to be selectable; a label
     of a plain button is left out. The highlight is one overlay (`Marks`) drawn only for the rows
-    on screen after each layout. A row whose selected text changed drops the selection:
+    on screen after each layout. A table is never left to its text view, whose copy would hold the
+    drawn rules. Every way a drag ends without a release (Escape, the window left, a broken grab,
+    the view unmapped) goes through `Selection::cancel`, which also lets the rows go
+    (`Rows::hold`). A press elsewhere in the window clears the highlight but keeps the ends
+    (`parked`) for a saved prompt until the next user message. A pointer move costs no walk of the
+    history: a row's place comes from `Transcript::position`, or `BoxRows`' cached list. A row
+    whose selected text changed drops the selection:
     `TranscriptView` reports each change through `recheck_selection`. `selected_text` is what a
     saved prompt's `{selection}` reads first.
   - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session

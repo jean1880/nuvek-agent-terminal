@@ -38,6 +38,29 @@ pub struct Area {
     pub height: f64,
 }
 
+/// Returns whether `c` is written from right to left or changes the direction.
+pub fn turns_text(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'
+        | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+}
+
+/// Returns the start and width of each stretch that boxes given by two edges cover.
+pub fn stretches(edges: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut boxes: Vec<(i32, i32)> = edges.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+    boxes.sort_unstable();
+    let mut out: Vec<(i32, i32)> = Vec::new();
+    for (start, end) in boxes {
+        match out.last_mut() {
+            Some((_, reached)) if start <= *reached => *reached = end.max(*reached),
+            _ => out.push((start, end)),
+        }
+    }
+    out.iter()
+        .map(|&(start, end)| (start, end - start))
+        .collect()
+}
+
 /// Returns two places in reading order.
 pub fn ordered(a: Place, b: Place) -> (Place, Place) {
     if a <= b {
@@ -316,6 +339,17 @@ mod tests {
         assert_eq!(scroll_speed(101.0, 100.0), SCROLL_MIN);
         assert!(scroll_speed(140.0, 100.0) > scroll_speed(110.0, 100.0));
         assert_eq!(scroll_speed(9999.0, 100.0), SCROLL_MAX);
+    }
+
+    #[test]
+    fn text_in_both_directions_is_covered_where_it_is_drawn() {
+        let mixed = [(0, 10), (10, 20), (60, 50), (50, 40), (80, 90)];
+        assert_eq!(stretches(&mixed), [(0, 20), (40, 20), (80, 10)]);
+        assert_eq!(stretches(&[(30, 0)]), [(0, 30)], "never a negative width");
+        assert_eq!(stretches(&[(0, 50), (10, 20)]), [(0, 50)]);
+        assert!(stretches(&[]).is_empty());
+        assert!("שלום".chars().all(turns_text) && "سلام".chars().all(turns_text));
+        assert!(!"déjà 漢字 → 😀".chars().any(turns_text));
     }
 
     #[test]

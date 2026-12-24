@@ -429,7 +429,7 @@ pub struct SubagentPanel {
     refresher: RefCell<Option<Rc<dyn Fn()>>>,
     this: Weak<Self>,
     selection: Rc<Selection>,
-    _texts: Rc<dyn Rows>,
+    _texts: Rc<BoxRows>,
 }
 
 impl SubagentPanel {
@@ -437,6 +437,18 @@ impl SubagentPanel {
     #[cfg(test)]
     pub(super) fn selection(&self) -> &Rc<Selection> {
         &self.selection
+    }
+
+    /// Returns the texts the selection reads, for tests.
+    #[cfg(test)]
+    pub(super) fn texts(&self) -> &BoxRows {
+        &self._texts
+    }
+
+    /// Returns where the panel is scrolled to, for tests.
+    #[cfg(test)]
+    pub(super) fn scroll_position(&self) -> gtk4::Adjustment {
+        self.scroller.vadjustment()
     }
 
     pub fn new(id: &str, sink: RowSink) -> Rc<Self> {
@@ -469,13 +481,14 @@ impl SubagentPanel {
         body.append(&error);
 
         let scroller = scrolled(&body);
-        super::follow::follow_end(&scroller);
+        let follow = super::follow::follow_end(&scroller);
         let shown = gtk4::Overlay::new();
         shown.set_child(Some(&scroller));
         let marks = Marks::new();
         shown.add_overlay(&marks);
-        let texts: Rc<dyn Rows> = BoxRows::new(&body, &steps);
-        let selection = Selection::new(&scroller, &marks, Rc::downgrade(&texts));
+        let texts = BoxRows::new(&body, &steps, &scroller, follow);
+        let rows: Rc<dyn Rows> = texts.clone();
+        let selection = Selection::new(&scroller, &marks, Rc::downgrade(&rows));
         let dialog = follow_dialog("", 760, 640, &shown);
         Rc::new_cyclic(|this| Self {
             selection,
@@ -586,7 +599,7 @@ impl SubagentPanel {
         while let Some(child) = self.steps.first_child() {
             self.steps.remove(&child);
         }
-        self.selection.clear();
+        self.selection.drop_all();
     }
 
     pub(super) fn focus_pending_card(&self, id: &str) {

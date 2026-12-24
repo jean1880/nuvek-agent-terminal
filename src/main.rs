@@ -219,11 +219,17 @@ fn main() -> glib::ExitCode {
             info!("Activation refused: Agent Terminal is being uninstalled");
             return;
         }
-        info!("Application activated: creating window");
-        let window = AgentTerminalWindow::new(app);
-        info!("Window created, presenting...");
-        window.present();
-        info!("Window presented");
+        if window::present_upgrade() {
+            info!("Application activated: the store is being upgraded");
+            return;
+        }
+        window::when_store_ready(app, |app| {
+            info!("Application activated: creating window");
+            let window = AgentTerminalWindow::new(app);
+            info!("Window created, presenting...");
+            window.present();
+            info!("Window presented");
+        });
     });
 
     info!("Running application loop...");
@@ -320,13 +326,15 @@ fn handle_command_line(
         });
 
     info!("Command line asks to resume session {session_id}");
-    let window = app
-        .active_window()
-        .and_downcast::<AgentTerminalWindow>()
-        .filter(|w| !w.is_closing())
-        .unwrap_or_else(|| AgentTerminalWindow::new(app));
-    window.resume_session(session_id, dir);
-    window.present();
+    window::when_store_ready(app, move |app| {
+        let window = app
+            .active_window()
+            .and_downcast::<AgentTerminalWindow>()
+            .filter(|w| !w.is_closing())
+            .unwrap_or_else(|| AgentTerminalWindow::new(app));
+        window.resume_session(session_id, dir);
+        window.present();
+    });
     glib::ExitCode::SUCCESS
 }
 

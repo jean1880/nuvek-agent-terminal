@@ -29,6 +29,35 @@ fn load_style() {
 
 /// Builds the splash.
 pub(super) fn splash(status: &str) -> gtk4::Widget {
+    clipped(&splash_with(&status_label(status)))
+}
+
+fn status_label(status: &str) -> Label {
+    Label::builder()
+        .label(status)
+        .css_classes(["splash-status"])
+        .build()
+}
+
+/// Builds the splash of a store upgrade and returns it with its status line.
+pub(super) fn upgrade_splash(status: &str, note: &str) -> (gtk4::Widget, Label) {
+    let line = |text: &str, class: &str, role| {
+        Label::builder()
+            .label(text)
+            .wrap(true)
+            .justify(gtk4::Justification::Center)
+            .css_classes(["splash-status", "splash-status-now", class])
+            .accessible_role(role)
+            .build()
+    };
+    let status = line(status, "splash-step", gtk4::AccessibleRole::Status);
+    let root = splash_with(&status);
+    root.append(&line(note, "splash-note", gtk4::AccessibleRole::Label));
+    (clipped(&root), status)
+}
+
+/// Builds the icon and name with `status` below them.
+fn splash_with(status: &Label) -> Box {
     load_style();
     let root = Box::builder()
         .orientation(Orientation::Vertical)
@@ -71,13 +100,8 @@ pub(super) fn splash(status: &str) -> gtk4::Widget {
             .css_classes(["splash-name"])
             .build(),
     );
-    root.append(
-        &Label::builder()
-            .label(status)
-            .css_classes(["splash-status"])
-            .build(),
-    );
-    clipped(&root)
+    root.append(status);
+    root
 }
 
 /// Wraps `child` in a frame that asks for no size of its own.
@@ -392,6 +416,8 @@ mod tests {
             ".dot-codex",
             ".splash-name",
             ".splash-status",
+            ".splash-status-now",
+            ".splash-step",
             ".loaded-in",
         ] {
             assert!(STYLE.contains(class), "no rule for {class}");

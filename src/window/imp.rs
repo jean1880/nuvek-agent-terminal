@@ -33,7 +33,10 @@ pub(super) mod test_support;
 
 use threads::{blocking_or, off_main};
 
+#[cfg(test)]
+pub(super) use threads::opens_refused;
 pub(crate) use threads::{close_store_writer, flush_store_for_panic};
+pub(super) use threads::{refuse_store, store_file};
 
 use super::diff_panel::DiffPanel;
 use super::loading;

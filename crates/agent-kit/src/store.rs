@@ -43,7 +43,9 @@ pub use compare::{
 pub use delegation_inbox::Inbox;
 pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
-pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
+#[cfg(any(test, feature = "test-support"))]
+pub use preflight::create_old_store;
+pub use preflight::{needs_upgrade, UpgradeStep, BACKUP_DIR, PRE_V4_BACKUP_KEY};
 pub use review::ReviewDraft;
 pub use schedules::{NewSchedule, ScheduleRecord, ScheduleRunUpdate};
 pub use search::{
@@ -61,6 +63,7 @@ pub type ProviderThreadId = String;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_VERSION: i64 = 14;
+const REBUILDING_STEPS: [i64; 6] = [3, 6, 7, 8, 9, 10];
 const SYNC_FULL: i64 = 2;
 const DISMISSED_KEY: &str = "dismissed_natives";
 const FORGOTTEN_FOLDERS_KEY: &str = "thread_folders_forgotten";
@@ -1613,6 +1616,15 @@ impl Store {
     /// Opens or creates the database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, &preflight::Hooks::default())
+    }
+
+    /// Upgrades the existing store at `path` to this build's schema, telling `progress` each step.
+    pub fn upgrade(
+        path: &Path,
+        progress: impl Fn(UpgradeStep) + Send + Sync + 'static,
+    ) -> Result<()> {
+        let hooks = preflight::Hooks::default().telling(progress);
+        preflight::run_once(&preflight::resolve(path)?, &hooks)
     }
 
     fn open_with(path: &Path, hooks: &preflight::Hooks) -> Result<Self> {
@@ -4363,7 +4375,7 @@ fn migrate_with(conn: &Connection, allow_upgrade: bool) -> Result<()> {
 
 fn migrate_in_txn(conn: &Connection, allow_upgrade: bool) -> Result<()> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    match migrate_locked(conn, allow_upgrade) {
+    match migrate_locked(conn, allow_upgrade, &|_| {}) {
         Ok(()) => conn.execute_batch("COMMIT").map_err(Into::into),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -4397,34 +4409,65 @@ fn is_missing_module(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.starts_with("no such module"))
 }
 
-/// Brings the schema to the current version inside the caller's transaction.
-fn migrate_locked(conn: &Connection, allow_upgrade: bool) -> Result<()> {
+/// Brings the schema to the current version inside the caller's transaction, announcing each step.
+fn migrate_locked(conn: &Connection, allow_upgrade: bool, announce: &dyn Fn(i64)) -> Result<()> {
     let current = schema_version(conn)?;
     if !allow_upgrade && (1..SCHEMA_VERSION).contains(&current) {
         return Err(StoreError::Upgrade(format!(
-            "schema v{current} must be upgraded by the preflight, after a backup"
+            "schema v{current} must be upgraded by the preflight"
         )));
     }
-    migrate_locked_to(conn, current, SCHEMA_VERSION)
+    migrate_steps(conn, current, SCHEMA_VERSION, announce)
 }
 
 /// Runs the migration steps from `current` up to `target`.
+#[cfg(any(test, feature = "test-support"))]
 fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()> {
-    if current < 1 && target >= 1 {
-        conn.execute_batch(SCHEMA_V1)?;
+    migrate_steps(conn, current, target, &|_| {})
+}
+
+/// Returns whether a step from `current` up to `target` rebuilds rows the store already holds.
+fn rebuilds_rows(current: i64, target: i64) -> bool {
+    REBUILDING_STEPS
+        .iter()
+        .any(|step| (current + 1..=target).contains(step))
+}
+
+/// Runs and announces the migration steps from `current` up to `target`.
+fn migrate_steps(
+    conn: &Connection,
+    current: i64,
+    target: i64,
+    announce: &dyn Fn(i64),
+) -> Result<()> {
+    for version in current + 1..=target {
+        announce(version);
+        migrate_step(conn, version)?;
     }
-    if current < 2 && target >= 2 {
-        conn.execute_batch(
-            "CREATE TABLE meta (
+    if rebuilds_rows(current, target) {
+        check_foreign_keys(conn, target)?;
+    }
+    Ok(())
+}
+
+/// Runs the one migration step that makes schema `version`.
+fn migrate_step(conn: &Connection, version: i64) -> Result<()> {
+    match version {
+        1 => {
+            conn.execute_batch(SCHEMA_V1)?;
+        }
+        2 => {
+            conn.execute_batch(
+                "CREATE TABLE meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
              INSERT INTO schema_version (version) VALUES (2);",
-        )?;
-    }
-    if current < 3 && target >= 3 {
-        conn.execute_batch(
-            "CREATE TABLE provider_threads_v3 (
+            )?;
+        }
+        3 => {
+            conn.execute_batch(
+                "CREATE TABLE provider_threads_v3 (
                  id TEXT PRIMARY KEY,
                  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
                  driver TEXT NOT NULL CHECK (driver IN ('claude', 'agy', 'codex')),
@@ -4441,21 +4484,21 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
              ALTER TABLE provider_threads_v3 RENAME TO provider_threads;
              CREATE INDEX provider_threads_thread ON provider_threads(thread_id);
              INSERT INTO schema_version (version) VALUES (3);",
-        )?;
-    }
-    if current < 4 && target >= 4 {
-        conn.execute_batch(delegation::SCHEMA_V4)?;
-    }
-    if current < 5 && target >= 5 {
-        conn.execute_batch(
-            "ALTER TABLE delegation_event_links ADD COLUMN process_generation INTEGER NOT NULL
+            )?;
+        }
+        4 => {
+            conn.execute_batch(delegation::SCHEMA_V4)?;
+        }
+        5 => {
+            conn.execute_batch(
+                "ALTER TABLE delegation_event_links ADD COLUMN process_generation INTEGER NOT NULL
                  DEFAULT 0 CHECK (process_generation >= 0);
              INSERT INTO schema_version (version) VALUES (5);",
-        )?;
-    }
-    if current < 6 && target >= 6 {
-        conn.execute_batch(
-            "CREATE TABLE provider_threads_v6 (
+            )?;
+        }
+        6 => {
+            conn.execute_batch(
+                "CREATE TABLE provider_threads_v6 (
                  id TEXT PRIMARY KEY,
                  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
                  driver TEXT NOT NULL CHECK (driver IN ('claude', 'agy', 'codex', 'local')),
@@ -4472,33 +4515,44 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
              ALTER TABLE provider_threads_v6 RENAME TO provider_threads;
              CREATE INDEX provider_threads_thread ON provider_threads(thread_id);
              INSERT INTO schema_version (version) VALUES (6);",
-        )?;
+            )?;
+        }
+        7 => {
+            conn.execute_batch(delegation::SCHEMA_V7)?;
+        }
+        8 => {
+            conn.execute_batch(schema_v8::SCHEMA_V8)?;
+        }
+        9 => {
+            conn.execute_batch(delegation::SCHEMA_V9)?;
+            delegation::migrate_v9_carried_epochs(conn)?;
+        }
+        10 => {
+            conn.execute_batch(delegation::SCHEMA_V10)?;
+        }
+        11 => {
+            conn.execute_batch(schema_v11::SCHEMA_V11)?;
+        }
+        12 => {
+            conn.execute_batch(schema_v12::SCHEMA_V12)?;
+        }
+        13 => {
+            schema_v13::migrate(conn)?;
+        }
+        14 => {
+            schema_v14::migrate(conn)?;
+        }
+        _ => {
+            return Err(StoreError::Upgrade(format!(
+                "there is no migration step to schema v{version}"
+            )))
+        }
     }
-    if current < 7 && target >= 7 {
-        conn.execute_batch(delegation::SCHEMA_V7)?;
-    }
-    if current < 8 && target >= 8 {
-        conn.execute_batch(schema_v8::SCHEMA_V8)?;
-    }
-    if current < 9 && target >= 9 {
-        conn.execute_batch(delegation::SCHEMA_V9)?;
-        delegation::migrate_v9_carried_epochs(conn)?;
-    }
-    if current < 10 && target >= 10 {
-        conn.execute_batch(delegation::SCHEMA_V10)?;
-    }
-    if current < 11 && target >= 11 {
-        conn.execute_batch(schema_v11::SCHEMA_V11)?;
-    }
-    if current < 12 && target >= 12 {
-        conn.execute_batch(schema_v12::SCHEMA_V12)?;
-    }
-    if current < 13 && target >= 13 {
-        schema_v13::migrate(conn)?;
-    }
-    if current < 14 && target >= 14 {
-        schema_v14::migrate(conn)?;
-    }
+    Ok(())
+}
+
+/// Refuses a migration that left a row referring to one that is gone.
+fn check_foreign_keys(conn: &Connection, target: i64) -> Result<()> {
     let broken: Option<String> = conn
         .query_row(
             "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",

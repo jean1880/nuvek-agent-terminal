@@ -1,13 +1,14 @@
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use super::{migrate_locked, StoreError, BUSY_TIMEOUT, SCHEMA_VERSION};
+use super::{migrate_locked, rebuilds_rows, StoreError, BUSY_TIMEOUT, SCHEMA_VERSION};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -16,13 +17,97 @@ pub const PRE_V4_BACKUP_KEY: &str = "pre_v4_backup";
 pub const BACKUP_DIR: &str = "backups";
 
 const BACKUPS_KEPT: usize = 2;
+const TMP_PREFIX: &str = ".tmp-";
+const COPY_PAGES: i32 = 4096;
+
+/// What an upgrade is doing now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeStep {
+    Waiting,
+    BackingUp { percent: Option<u8> },
+    CheckingBackup,
+    Migrating { version: i64 },
+    Saving,
+    RemovingOldBackups,
+}
+
+const MIGRATION_SAYS: [&str; SCHEMA_VERSION as usize] = [
+    "creating the store",
+    "adding room for app state",
+    "rebuilding the agent session list for Codex",
+    "adding sub-agents",
+    "linking events to sub-agent runs",
+    "rebuilding the agent session list for local models",
+    "rebuilding sub-agent records for local models",
+    "rebuilding thread and sub-agent records",
+    "moving sub-agent request state",
+    "rebuilding sub-agent requests",
+    "adding pins, tags, search, schedules and spending",
+    "updating the sub-agent activity index",
+    "allowing deeper sub-agents",
+    "adding sub-agent wake-ups",
+];
+
+impl UpgradeStep {
+    /// Returns the line the user is shown for this step.
+    pub fn says(self) -> String {
+        match self {
+            Self::Waiting => "Preparing to update your threads…".to_owned(),
+            Self::BackingUp { percent: None } => "Backing up your threads…".to_owned(),
+            Self::BackingUp { percent: Some(n) } => format!("Backing up your threads… {n}%"),
+            Self::CheckingBackup => "Checking the backup…".to_owned(),
+            Self::Migrating { version } => {
+                let what = usize::try_from(version - 1)
+                    .ok()
+                    .and_then(|i| MIGRATION_SAYS.get(i))
+                    .copied()
+                    .unwrap_or("changing the store");
+                format!("Updating your threads: {what}…")
+            }
+            Self::Saving => "Saving the updated threads…".to_owned(),
+            Self::RemovingOldBackups => "Removing old backups…".to_owned(),
+        }
+    }
+}
+
+type ProgressFn = dyn Fn(UpgradeStep) + Send + Sync;
+
+/// Who is told the steps of an upgrade.
+#[derive(Clone, Default)]
+pub(crate) struct Progress(Option<Arc<ProgressFn>>);
+
+impl Progress {
+    fn tell(&self, step: UpgradeStep) {
+        if let Some(tell) = &self.0 {
+            tell(step);
+        }
+    }
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Progress").field(&self.0.is_some()).finish()
+    }
+}
+
+/// Returns whether the store at `path` is at an older schema than this build's.
+pub fn needs_upgrade(path: &Path) -> bool {
+    path.exists()
+        && Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(StoreError::from)
+        .and_then(|conn| read_version(&conn))
+        .is_ok_and(|version| (1..SCHEMA_VERSION).contains(&version))
+}
 
 /// What the preflight did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Fresh,
     Current { backup: Option<String> },
-    Migrated { from: i64, backup: PathBuf },
+    Migrated { from: i64, backup: Option<PathBuf> },
 }
 
 /// Points in the sequence a test can make fail.
@@ -36,9 +121,12 @@ pub(crate) enum Fault {
     BeforeCommit,
 }
 
-/// Test hooks of the preflight.
+/// Who follows the preflight, and its test hooks.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Hooks {
+    pub progress: Progress,
+    #[cfg(test)]
+    pub no_clone: bool,
     #[cfg(test)]
     pub fault: Option<Fault>,
     #[cfg(test)]
@@ -58,6 +146,12 @@ pub(crate) struct Hooks {
 }
 
 impl Hooks {
+    /// Returns the hooks with `tell` told each step.
+    pub(crate) fn telling(mut self, tell: impl Fn(UpgradeStep) + Send + Sync + 'static) -> Self {
+        self.progress = Progress(Some(Arc::new(tell)));
+        self
+    }
+
     #[cfg(test)]
     fn fail_at(&self, at: Fault) -> Result<()> {
         if self.fault == Some(at) {
@@ -403,60 +497,165 @@ fn private_backup_dir(db: &Path, hooks: &Hooks) -> Result<(PathBuf, FileId)> {
     Ok((dir, FileId::of(&meta)))
 }
 
-/// Backs the database up into a private temporary file and verifies it.
-fn backup_and_verify(
-    db: &Path,
-    db_id: FileId,
-    dir: &Path,
-    version: i64,
-    hooks: &Hooks,
-) -> Result<PathBuf> {
-    let tmp = dir.join(format!(".tmp-{}-{}.db", std::process::id(), nanos()));
+/// Makes `to` share every block of `from`, where the filesystem can.
+#[cfg(target_os = "linux")]
+fn clone_file(from: &fs::File, to: &fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    match unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Refuses: only Linux filesystems are asked to share blocks.
+#[cfg(not(target_os = "linux"))]
+fn clone_file(_from: &fs::File, _to: &fs::File) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Returns `path` with `suffix` added to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn create_private(path: &Path) -> Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
-        .map_err(upgrade_err("create the backup file"))?;
-    let result = (|| -> Result<()> {
-        let src = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        src.busy_timeout(BUSY_TIMEOUT)?;
-        expect_same(db, db_id, "the database")?;
-        let mut dst = Connection::open(&tmp)?;
-        #[cfg(test)]
-        if let Some(pages) = hooks.backup_max_pages {
-            let _: i64 = dst.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
-                r.get(0)
-            })?;
+        .open(path)
+        .map_err(upgrade_err("create the backup file"))
+}
+
+/// Removes a temporary backup and what SQLite keeps beside it.
+fn remove_tmp(tmp: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(beside(tmp, suffix));
+    }
+}
+
+/// Removes the temporary backups an interrupted upgrade left.
+fn sweep_tmp(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(TMP_PREFIX)
+            && entry.file_type().is_ok_and(|t| t.is_file());
+        if ours && fs::remove_file(entry.path()).is_ok() {
+            tracing::info!(path = %entry.path().display(), "removed an unfinished store backup");
         }
-        src.execute_batch("BEGIN")?;
-        let expected = counts(&src)?;
-        {
-            let backup = Backup::new(&src, &mut dst)?;
-            match backup.step(-1)? {
-                StepResult::Done => {}
+    }
+}
+
+/// Clones the database and its WAL into `tmp`, returning whether the filesystem could.
+fn clone_store(db: &Path, held: &fs::File, tmp: &Path, hooks: &Hooks) -> Result<bool> {
+    #[cfg(test)]
+    if hooks.no_clone {
+        return Ok(false);
+    }
+    #[cfg(not(test))]
+    let _ = hooks;
+    let main = create_private(tmp)?;
+    let wal = match fs::File::open(beside(db, "-wal")) {
+        Ok(wal) => Some(wal),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(upgrade_err("open the store's WAL")(e)),
+    };
+    let cloned = clone_file(held, &main).and_then(|()| match &wal {
+        Some(wal) if wal.metadata()?.len() > 0 => {
+            let to = create_private(&beside(tmp, "-wal")).map_err(std::io::Error::other)?;
+            clone_file(wal, &to)
+        }
+        _ => Ok(()),
+    });
+    if let Err(e) = cloned {
+        tracing::debug!(error = %e, "the store cannot be cloned here");
+        remove_tmp(tmp);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Copies every page of the database into `tmp`, returning the rows it must hold.
+fn copy_store(db: &Path, db_id: FileId, tmp: &Path, hooks: &Hooks) -> Result<(i64, i64, i64)> {
+    drop(create_private(tmp)?);
+    let src = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    src.busy_timeout(BUSY_TIMEOUT)?;
+    expect_same(db, db_id, "the database")?;
+    let mut dst = Connection::open(tmp)?;
+    #[cfg(test)]
+    if let Some(pages) = hooks.backup_max_pages {
+        let _: i64 = dst.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
+            r.get(0)
+        })?;
+    }
+    src.execute_batch("BEGIN")?;
+    let expected = counts(&src)?;
+    {
+        let backup = Backup::new(&src, &mut dst)?;
+        loop {
+            let step = backup.step(COPY_PAGES)?;
+            let at = backup.progress();
+            let done = i64::from(at.pagecount - at.remaining) * 100;
+            let percent = done / i64::from(at.pagecount.max(1));
+            hooks.progress.tell(UpgradeStep::BackingUp {
+                percent: u8::try_from(percent).ok(),
+            });
+            match step {
+                StepResult::Done => break,
+                StepResult::More => {}
                 other => {
                     return Err(StoreError::Upgrade(format!(
-                        "the backup did not finish in one step ({other:?})"
+                        "the backup could not read the store ({other:?})"
                     )))
                 }
             }
         }
-        src.execute_batch("COMMIT")?;
-        drop(src);
-        let mode: String = dst.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return Err(StoreError::Upgrade(format!(
-                "the backup stayed in journal mode {mode}"
-            )));
-        }
-        dst.close().map_err(|(_, e)| StoreError::Sqlite(e))?;
-        fs::File::open(&tmp)
-            .and_then(|f| f.sync_all())
-            .map_err(upgrade_err("sync the backup file"))?;
+    }
+    src.execute_batch("COMMIT")?;
+    Ok(expected)
+}
+
+/// Makes a backup one self-contained file and syncs it.
+fn settle_backup(tmp: &Path) -> Result<()> {
+    let conn = Connection::open(tmp)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(StoreError::Upgrade(format!(
+            "the backup stayed in journal mode {mode}"
+        )));
+    }
+    conn.close().map_err(|(_, e)| StoreError::Sqlite(e))?;
+    fs::File::open(tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(upgrade_err("sync the backup file"))
+}
+
+/// Backs the database up into a verified temporary file: a clone, else a copy when `must_copy`.
+fn backup_and_verify(
+    db: &Path,
+    (held, db_id): (&fs::File, FileId),
+    dir: &Path,
+    version: i64,
+    must_copy: bool,
+    hooks: &Hooks,
+) -> Result<Option<PathBuf>> {
+    let tmp = dir.join(format!("{TMP_PREFIX}{}-{}.db", std::process::id(), nanos()));
+    let result = (|| -> Result<bool> {
+        hooks
+            .progress
+            .tell(UpgradeStep::BackingUp { percent: None });
+        let expected = if clone_store(db, held, &tmp, hooks)? {
+            None
+        } else if must_copy {
+            Some(copy_store(db, db_id, &tmp, hooks)?)
+        } else {
+            return Ok(false);
+        };
+        settle_backup(&tmp)?;
         fail_at!(hooks, AfterBackup);
         #[cfg(test)]
         if hooks.fault == Some(Fault::CorruptBackup) {
@@ -466,44 +665,70 @@ fn backup_and_verify(
                 .open(&tmp)?
                 .set_len(len / 2)?;
         }
-        verify(&tmp, version, expected)
+        hooks.progress.tell(UpgradeStep::CheckingBackup);
+        verify(&tmp, version, expected)?;
+        Ok(true)
     })();
     match result {
-        Ok(()) => Ok(tmp),
+        Ok(true) => Ok(Some(tmp)),
+        Ok(false) => Ok(None),
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            remove_tmp(&tmp);
             Err(e)
         }
     }
 }
 
-/// Verifies a backup on a fresh read-only connection.
-fn verify(path: &Path, version: i64, expected: (i64, i64, i64)) -> Result<()> {
+/// Returns whether a database file has a header and exactly the pages it names.
+fn is_whole(path: &Path) -> bool {
+    let mut header = [0u8; 100];
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    if file.read_exact(&mut header).is_err() || !header.starts_with(b"SQLite format 3\0") {
+        return false;
+    }
+    let page = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536,
+        size => u64::from(size),
+    };
+    let pages = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    file.metadata()
+        .is_ok_and(|m| m.len() == page * u64::from(pages))
+}
+
+/// Verifies a backup on a fresh read-only connection, reading a copy (`expected` rows) whole.
+fn verify(path: &Path, version: i64, expected: Option<(i64, i64, i64)>) -> Result<()> {
+    if !is_whole(path) {
+        return Err(StoreError::Upgrade("the backup is cut short".into()));
+    }
     let check = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let integrity: Vec<String> = check
-        .prepare("PRAGMA integrity_check")?
-        .query_map([], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    if integrity != ["ok"] {
-        return Err(StoreError::Upgrade(format!(
-            "the backup failed its integrity check: {}",
-            integrity.join("; ")
-        )));
-    }
     let found = read_version(&check)?;
     if found != version {
         return Err(StoreError::Upgrade(format!(
             "the backup is at schema v{found}, not v{version}"
         )));
     }
-    let got = counts(&check)?;
-    if got != expected {
-        return Err(StoreError::Upgrade(format!(
-            "the backup holds {got:?} rows, the store {expected:?}"
-        )));
+    if let Some(expected) = expected {
+        let integrity: Vec<String> = check
+            .prepare("PRAGMA integrity_check")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        if integrity != ["ok"] {
+            return Err(StoreError::Upgrade(format!(
+                "the backup failed its integrity check: {}",
+                integrity.join("; ")
+            )));
+        }
+        let got = counts(&check)?;
+        if got != expected {
+            return Err(StoreError::Upgrade(format!(
+                "the backup holds {got:?} rows, the store {expected:?}"
+            )));
+        }
     }
     let mode = fs::metadata(path)?.mode() & 0o777;
     if mode != 0o600 {
@@ -551,6 +776,7 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     if let Ok(mut runs) = RUNS.lock() {
         runs.push(db.to_owned());
     }
+    hooks.progress.tell(UpgradeStep::Waiting);
     let lock = upgrade_lock(db, false, hooks)?;
     let db_id = id_of_path(db, "the database")?;
     let held = fs::File::open(db).map_err(upgrade_err("open the database"))?;
@@ -595,7 +821,10 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     conn.execute_batch("ROLLBACK")?;
     conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = reserved(&conn, db, db_id, hooks);
+    let result = reserved(&conn, db, (&held, db_id), hooks);
+    if matches!(result, Ok(Outcome::Migrated { .. })) {
+        hooks.progress.tell(UpgradeStep::Saving);
+    }
     let out = match result {
         Ok(outcome) => match conn.execute_batch("COMMIT") {
             Ok(()) => Ok(outcome),
@@ -613,8 +842,12 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     };
     drop(conn);
     drop(held);
-    if let Ok(Outcome::Migrated { backup, .. }) = &out {
-        prune_backups(db, backup);
+    if let Ok(Outcome::Migrated {
+        backup: Some(_), ..
+    }) = &out
+    {
+        hooks.progress.tell(UpgradeStep::RemovingOldBackups);
+        prune_backups(db);
     }
     drop(lock);
     out
@@ -672,17 +905,14 @@ pub(super) fn newest_intact_backup(db: &Path) -> Option<PathBuf> {
     published_backups(db).into_iter().find(|p| is_intact(p))
 }
 
-/// Removes the backups of `db` beyond the newest intact ones.
-fn prune_backups(db: &Path, verified: &Path) {
+/// Removes the backups of `db` beyond the newest whole ones, without reading them through.
+fn prune_backups(db: &Path) {
     let mut kept = 0;
     for path in published_backups(db) {
         if kept < BACKUPS_KEPT {
-            if path == verified || is_intact(&path) {
+            if is_whole(&path) {
                 kept += 1;
             }
-            continue;
-        }
-        if path == verified {
             continue;
         }
         match fs::remove_file(&path) {
@@ -695,7 +925,12 @@ fn prune_backups(db: &Path, verified: &Path) {
 }
 
 /// The body of [`run`] under the reservation: recheck, back up, publish, migrate.
-fn reserved(conn: &Connection, db: &Path, db_id: FileId, hooks: &Hooks) -> Result<Outcome> {
+fn reserved(
+    conn: &Connection,
+    db: &Path,
+    (held, db_id): (&fs::File, FileId),
+    hooks: &Hooks,
+) -> Result<Outcome> {
     let version = read_version(conn)?;
     if version == SCHEMA_VERSION {
         return Ok(Outcome::Current {
@@ -715,118 +950,143 @@ fn reserved(conn: &Connection, db: &Path, db_id: FileId, hooks: &Hooks) -> Resul
         swap(db);
     }
     let (dir, dir_id) = private_backup_dir(db, hooks)?;
-    let tmp = backup_and_verify(db, db_id, &dir, version, hooks)?;
+    sweep_tmp(&dir);
+    let must_copy = rebuilds_rows(version, SCHEMA_VERSION);
+    let tmp = backup_and_verify(db, (held, db_id), &dir, version, must_copy, hooks)?;
+    let backup = match tmp {
+        Some(tmp) => Some(publish_backup(db, (&dir, dir_id), &tmp, version, hooks)?),
+        None => None,
+    };
+    expect_same(db, db_id, "the database")?;
+    hooks.note("migrate");
+    migrate_locked(conn, true, &|version| {
+        hooks.progress.tell(UpgradeStep::Migrating { version });
+    })?;
+    if let Some(backup) = &backup {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![PRE_V4_BACKUP_KEY, backup.display().to_string()],
+        )?;
+    }
+    fail_at!(hooks, BeforeCommit);
+    tracing::info!(
+        from = version,
+        to = SCHEMA_VERSION,
+        backup = backup.is_some(),
+        "store upgraded"
+    );
+    Ok(Outcome::Migrated {
+        from: version,
+        backup,
+    })
+}
+
+/// Gives a verified temporary backup its published name and returns it.
+fn publish_backup(
+    db: &Path,
+    (dir, dir_id): (&Path, FileId),
+    tmp: &Path,
+    version: i64,
+    hooks: &Hooks,
+) -> Result<PathBuf> {
     #[cfg(test)]
     if hooks.fault == Some(Fault::AfterVerify) {
-        let _ = fs::remove_file(&tmp);
+        remove_tmp(tmp);
         return Err(StoreError::Upgrade("injected failure: AfterVerify".into()));
     }
-    let stem = stem_of(db);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let published = dir.join(format!(
-        "{stem}-v{version}-{secs}-{}-{}.db",
+        "{}-v{version}-{secs}-{}-{}.db",
+        stem_of(db),
         std::process::id(),
         nanos()
     ));
     #[cfg(test)]
     if let Some(swap) = hooks.before_publish {
-        swap(&dir);
+        swap(dir);
     }
-    let published_ok = expect_same(&dir, dir_id, "the backup directory")
-        .and_then(|()| publish(&tmp, &published, hooks));
+    let published_ok = expect_same(dir, dir_id, "the backup directory")
+        .and_then(|()| publish(tmp, &published, hooks));
     if let Err(e) = published_ok {
-        let _ = fs::remove_file(&tmp);
+        remove_tmp(tmp);
         return Err(e);
     }
-    expect_same(&dir, dir_id, "the backup directory")?;
-    expect_same(db, db_id, "the database")?;
-    hooks.note("migrate");
-    migrate_locked(conn, true)?;
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        rusqlite::params![PRE_V4_BACKUP_KEY, published.display().to_string()],
-    )?;
-    fail_at!(hooks, BeforeCommit);
-    tracing::info!(
-        from = version,
-        to = SCHEMA_VERSION,
-        "store upgraded after a verified backup"
-    );
-    Ok(Outcome::Migrated {
-        from: version,
-        backup: published,
-    })
+    expect_same(dir, dir_id, "the backup directory")?;
+    Ok(published)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+const EVENTS: i64 = 60;
+
+/// Builds a real store at schema `version` as a test fixture.
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_old_store(path: &Path, version: i64) {
+    let dir = path.parent().expect("parent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .expect("dir");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("db file");
+    let conn = Connection::open(path).expect("open");
+    let _: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .expect("wal");
+    conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        .expect("version table");
+    conn.execute_batch("PRAGMA foreign_keys = OFF")
+        .expect("foreign keys off");
+    conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+    super::migrate_locked_to(&conn, 0, version).expect("old schema");
+    conn.execute_batch(
+        "INSERT INTO threads (id, title, cwd, created_at, updated_at, active_provider_thread)
+             VALUES ('t1', 'first', '/w', 1, 2, NULL), ('t2', 'second', '/w', 3, 4, NULL);
+         INSERT INTO provider_threads (id, thread_id, driver, model, native_id, created_at, updated_at)
+             VALUES ('p1', 't1', 'claude', 'opus', 'native-1', 1, 2),
+                    ('p2', 't2', 'agy', 'gemini', NULL, 3, 4);
+         UPDATE threads SET active_provider_thread = 'p1' WHERE id = 't1';",
+    )
+    .expect("rows");
+    for i in 0..EVENTS {
+        let (thread, provider) = if i % 2 == 0 {
+            ("t1", "p1")
+        } else {
+            ("t2", "p2")
+        };
+        let pt = if i % 3 == 0 { None } else { Some(provider) };
+        conn.execute(
+            "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
+             VALUES (?1, ?2, ?3, '{}')",
+            rusqlite::params![thread, pt, i],
+        )
+        .expect("event");
+    }
+    if version >= 2 {
+        conn.execute_batch("INSERT INTO meta (key, value) VALUES ('open_threads', '[\"t1\"]')")
+            .expect("meta");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .expect("checkpoint");
 }
 
 #[cfg(test)]
 mod tests {
+    use super::create_old_store as fixture;
     use super::*;
     use crate::store::{migrate_locked_to, migrate_with, Store};
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
-
-    const EVENTS: i64 = 60;
-
-    /// Builds a real store at schema `version` as a test fixture.
-    fn fixture(path: &Path, version: i64) {
-        let dir = path.parent().expect("parent");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .expect("dir");
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .expect("db file");
-        let conn = Connection::open(path).expect("open");
-        let _: String = conn
-            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-            .expect("wal");
-        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL)")
-            .expect("version table");
-        conn.execute_batch("PRAGMA foreign_keys = OFF")
-            .expect("foreign keys off");
-        conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
-        migrate_locked_to(&conn, 0, version).expect("old schema");
-        conn.execute_batch(
-            "INSERT INTO threads (id, title, cwd, created_at, updated_at, active_provider_thread)
-                 VALUES ('t1', 'first', '/w', 1, 2, NULL), ('t2', 'second', '/w', 3, 4, NULL);
-             INSERT INTO provider_threads (id, thread_id, driver, model, native_id, created_at, updated_at)
-                 VALUES ('p1', 't1', 'claude', 'opus', 'native-1', 1, 2),
-                        ('p2', 't2', 'agy', 'gemini', NULL, 3, 4);
-             UPDATE threads SET active_provider_thread = 'p1' WHERE id = 't1';",
-        )
-        .expect("rows");
-        for i in 0..EVENTS {
-            let (thread, provider) = if i % 2 == 0 {
-                ("t1", "p1")
-            } else {
-                ("t2", "p2")
-            };
-            let pt = if i % 3 == 0 { None } else { Some(provider) };
-            conn.execute(
-                "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
-                 VALUES (?1, ?2, ?3, '{}')",
-                rusqlite::params![thread, pt, i],
-            )
-            .expect("event");
-        }
-        if version >= 2 {
-            conn.execute_batch("INSERT INTO meta (key, value) VALUES ('open_threads', '[\"t1\"]')")
-                .expect("meta");
-        }
-        conn.execute_batch("COMMIT").expect("commit");
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .expect("checkpoint");
-    }
 
     fn db_in(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("agent-terminal").join("threads.db")
@@ -981,11 +1241,17 @@ mod tests {
                     Some("[\"t1\"]")
                 );
             }
-            let recorded = s
-                .meta(PRE_V4_BACKUP_KEY)
-                .expect("meta")
-                .expect("the backup is recorded");
+            let recorded = s.meta(PRE_V4_BACKUP_KEY).expect("meta");
             let (done, tmp) = backups(&db);
+            if !rebuilds_rows(version, SCHEMA_VERSION) && done.is_empty() {
+                assert_eq!(
+                    recorded, None,
+                    "v{version}: nothing it could copy was changed"
+                );
+                assert!(tmp.is_empty());
+                continue;
+            }
+            let recorded = recorded.expect("the backup is recorded");
             assert_eq!(done, vec![PathBuf::from(&recorded)], "v{version}");
             assert!(tmp.is_empty());
             let backup = PathBuf::from(recorded);
@@ -1005,7 +1271,9 @@ mod tests {
     /// Checks that a v10 store is backed up and upgraded keeping its tables.
     #[test]
     fn a_v10_store_is_backed_up_and_upgraded_keeping_its_tables() {
-        let dir = tempfile::tempdir().expect("tmp");
+        let cloning = cloning_dir();
+        let clones = cloning.is_some();
+        let dir = cloning.unwrap_or_else(|| tempfile::tempdir().expect("tmp"));
         let db = db_in(&dir);
         fixture(&db, 10);
         let objects = |c: &Connection| -> Vec<(String, String, Option<String>)> {
@@ -1077,18 +1345,18 @@ mod tests {
             assert!(after.contains(object), "{object:?} is kept as it was");
         }
         let s = Store::open(&db).expect("open");
-        let recorded = s
-            .meta(PRE_V4_BACKUP_KEY)
-            .expect("meta")
-            .expect("the backup is recorded");
-        let b = read_only(Path::new(&recorded));
-        assert_eq!(read_version(&b).expect("v"), 10, "the preimage");
-        assert_eq!(counts(&b).expect("counts"), (2, 2, EVENTS));
-        assert!(!has_table(&b, "thread_tags"));
-        let ok: String = b
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .expect("integrity");
-        assert_eq!(ok, "ok");
+        let recorded = s.meta(PRE_V4_BACKUP_KEY).expect("meta");
+        assert_eq!(recorded.is_some(), clones, "a clone, or no copy");
+        if let Some(recorded) = recorded {
+            let b = read_only(Path::new(&recorded));
+            assert_eq!(read_version(&b).expect("v"), 10, "the preimage");
+            assert_eq!(counts(&b).expect("counts"), (2, 2, EVENTS));
+            assert!(!has_table(&b, "thread_tags"));
+            let ok: String = b
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .expect("integrity");
+            assert_eq!(ok, "ok");
+        }
         for table in crate::store::schema_v11::V11_TABLES {
             let rows: i64 = s
                 .conn
@@ -1219,8 +1487,8 @@ mod tests {
         let others = [
             put("other-v1-100-7-100.db", true),
             put("threads-mine.db", true),
-            put(".tmp-7-1.db", true),
         ];
+        let unfinished = put(".tmp-7-1.db", true);
 
         let failing = Hooks {
             fault: Some(Fault::BeforeCommit),
@@ -1242,6 +1510,194 @@ mod tests {
         for path in others {
             assert!(path.exists(), "{}", path.display());
         }
+        assert!(!unfinished.exists(), "an interrupted upgrade's leftover");
+    }
+
+    /// Returns a directory whose filesystem can clone files, or says why the test is skipped.
+    fn cloning_dir() -> Option<tempfile::TempDir> {
+        let exe = std::env::current_exe().expect("test binary");
+        let dir = tempfile::tempdir_in(exe.parent().expect("target")).expect("tmp");
+        let from = dir.path().join("from");
+        fs::write(&from, [1u8; 8192]).expect("write");
+        let to = fs::File::create(dir.path().join("to")).expect("create");
+        match clone_file(&fs::File::open(&from).expect("open"), &to) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                eprintln!("skipped: {} cannot clone files ({e})", dir.path().display());
+                None
+            }
+        }
+    }
+
+    /// Runs the upgrade of `db` and returns its outcome and the steps it told.
+    fn steps_of(db: &Path, hooks: Hooks) -> (Result<Outcome>, Vec<UpgradeStep>) {
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let told = steps.clone();
+        let hooks = hooks.telling(move |step| told.lock().expect("steps").push(step));
+        let outcome = run(db, &hooks);
+        let steps = steps.lock().expect("steps").clone();
+        (outcome, steps)
+    }
+
+    #[test]
+    fn a_cloned_backup_holds_the_wal_only_rows_and_is_one_file() {
+        let Some(dir) = cloning_dir() else { return };
+        let db = db_in(&dir);
+        fixture(&db, 13);
+        let writer = Connection::open(&db).expect("writer");
+        writer
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .expect("no autocheckpoint");
+        writer
+            .execute(
+                "INSERT INTO events (thread_id, at, envelope_json) VALUES ('t1', 1, '{}')",
+                [],
+            )
+            .expect("insert");
+
+        let (outcome, steps) = steps_of(&db, Hooks::default());
+        let Ok(Outcome::Migrated {
+            from: 13,
+            backup: Some(backup),
+        }) = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, UpgradeStep::BackingUp { percent: Some(_) })),
+            "no page was copied: {steps:?}"
+        );
+        assert_eq!(backups(&db), (vec![backup.clone()], Vec::new()));
+        assert_eq!(mode(&backup), 0o600);
+        let b = read_only(&backup);
+        assert_eq!(read_version(&b).expect("v"), 13);
+        assert_eq!(counts(&b).expect("counts"), (2, 2, EVENTS + 1));
+        let ok: String = b
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .expect("integrity");
+        assert_eq!(ok, "ok");
+        drop(writer);
+    }
+
+    #[test]
+    fn a_clone_cut_short_is_refused_and_the_store_left_alone() {
+        let Some(dir) = cloning_dir() else { return };
+        let db = db_in(&dir);
+        fixture(&db, 13);
+        let hooks = Hooks {
+            fault: Some(Fault::CorruptBackup),
+            ..Hooks::default()
+        };
+        assert!(run(&db, &hooks).is_err());
+        assert_eq!(read_version(&read_only(&db)).expect("v"), 13);
+        assert_eq!(backups(&db), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn steps_that_keep_every_row_are_never_preceded_by_a_copy() {
+        for version in [11, 12, 13] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let db = db_in(&dir);
+            fixture(&db, version);
+            let hooks = Hooks {
+                no_clone: true,
+                ..Hooks::default()
+            };
+            let (outcome, steps) = steps_of(&db, hooks);
+            assert_eq!(
+                outcome.expect("upgraded"),
+                Outcome::Migrated {
+                    from: version,
+                    backup: None
+                }
+            );
+            let mut expected = vec![
+                UpgradeStep::Waiting,
+                UpgradeStep::BackingUp { percent: None },
+            ];
+            expected.extend(
+                (version + 1..=SCHEMA_VERSION).map(|version| UpgradeStep::Migrating { version }),
+            );
+            expected.push(UpgradeStep::Saving);
+            assert_eq!(steps, expected);
+            assert_eq!(backups(&db), (Vec::new(), Vec::new()));
+            assert_preserved(&db);
+        }
+    }
+
+    #[test]
+    fn a_step_that_rebuilds_rows_is_preceded_by_a_copy_that_tells_its_progress() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = db_in(&dir);
+        fixture(&db, 9);
+        let hooks = Hooks {
+            no_clone: true,
+            ..Hooks::default()
+        };
+        let (outcome, steps) = steps_of(&db, hooks);
+        assert!(matches!(
+            outcome,
+            Ok(Outcome::Migrated {
+                backup: Some(_),
+                ..
+            })
+        ));
+        assert!(steps.contains(&UpgradeStep::BackingUp { percent: Some(100) }));
+        assert!(steps.contains(&UpgradeStep::CheckingBackup));
+        assert_eq!(steps.last(), Some(&UpgradeStep::RemovingOldBackups));
+    }
+
+    /// Checks that a step keeping every row leaves the pages of the events table as they were.
+    #[test]
+    fn the_newest_steps_leave_the_events_pages_untouched() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = db_in(&dir);
+        fixture(&db, 11);
+        {
+            let conn = Connection::open(&db).expect("open");
+            conn.execute_batch("BEGIN").expect("begin");
+            for i in 0..5000 {
+                conn.execute(
+                    "INSERT INTO events (thread_id, at, envelope_json) VALUES ('t1', ?1, ?2)",
+                    rusqlite::params![i, "x".repeat(900)],
+                )
+                .expect("event");
+            }
+            conn.execute_batch("COMMIT").expect("commit");
+        }
+        let before = fs::read(&db).expect("read");
+        assert!(matches!(
+            run(&db, &Hooks::default()),
+            Ok(Outcome::Migrated { .. })
+        ));
+        let conn = Connection::open(&db).expect("open");
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("checkpoint");
+        let after = fs::read(&db).expect("read");
+        let changed = before
+            .chunks(4096)
+            .zip(after.chunks(4096))
+            .filter(|(a, b)| a != b)
+            .count();
+        let pages = before.len() / 4096;
+        assert!(pages > 1000, "{pages}");
+        assert!(changed < 60, "{changed} of {pages} pages were rewritten");
+    }
+
+    #[test]
+    fn only_an_older_store_needs_an_upgrade() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = db_in(&dir);
+        assert!(!needs_upgrade(&db), "no store yet");
+        fixture(&db, SCHEMA_VERSION - 1);
+        assert!(needs_upgrade(&db));
+        Store::upgrade(&db, |_| {}).expect("upgraded");
+        assert!(!needs_upgrade(&db));
+        assert_preserved(&db);
+        fs::write(&db, "damaged ".repeat(600)).expect("write");
+        assert!(!needs_upgrade(&db), "the open says what is wrong with it");
     }
 
     #[test]

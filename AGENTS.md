@@ -283,9 +283,11 @@ Architectural mandates, standards, and workflows for this codebase.
     the filesystem cannot, the store is copied only when a pending step rebuilds rows it holds
     (`REBUILDING_STEPS`), else there is no backup and the one transaction is the undo. Only then
     does the whole-store foreign key check run. A new migration must not touch `events` rows, and
-    adds columns, tables or indexes rather than rebuilding a table. Of the backups the newest two
-    whole ones (`is_whole`: header and length, never read through) stay, and `store/health.rs` runs `quick_check` at most once a day, off the main
-    thread, reporting damage and changing nothing.
+    adds columns, tables or indexes rather than rebuilding a table. An upgrade removes
+    no backup, since a clone of a damaged store is damaged too. `store/health.rs` runs
+    `quick_check` at most once a day, off the main thread: damage is reported and nothing changed;
+    only a sound store has its backups pruned to the newest two whole ones (`is_whole`: header and
+    length, never read through).
     Schema v12 (`store/schema_v12.rs`) changes indexes only, and like every migration an older
     build refuses the upgraded store (the after-open indexes below, an older build ignores):
     `delegation_event_links_worker` is rebuilt as `(worker_id, event_seq, root_id)` so it covers

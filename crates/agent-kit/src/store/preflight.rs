@@ -28,7 +28,6 @@ pub enum UpgradeStep {
     CheckingBackup,
     Migrating { version: i64 },
     Saving,
-    RemovingOldBackups,
 }
 
 const MIGRATION_SAYS: [&str; SCHEMA_VERSION as usize] = [
@@ -65,7 +64,6 @@ impl UpgradeStep {
                 format!("Updating your threads: {what}…")
             }
             Self::Saving => "Saving the updated threads…".to_owned(),
-            Self::RemovingOldBackups => "Removing old backups…".to_owned(),
         }
     }
 }
@@ -842,13 +840,6 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     };
     drop(conn);
     drop(held);
-    if let Ok(Outcome::Migrated {
-        backup: Some(_), ..
-    }) = &out
-    {
-        hooks.progress.tell(UpgradeStep::RemovingOldBackups);
-        prune_backups(db);
-    }
     drop(lock);
     out
 }
@@ -906,7 +897,7 @@ pub(super) fn newest_intact_backup(db: &Path) -> Option<PathBuf> {
 }
 
 /// Removes the backups of `db` beyond the newest whole ones, without reading them through.
-fn prune_backups(db: &Path) {
+pub(super) fn prune_backups(db: &Path) {
     let mut kept = 0;
     for path in published_backups(db) {
         if kept < BACKUPS_KEPT {
@@ -1462,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_upgrade_keeps_the_newest_two_intact_backups() {
+    fn an_upgrade_removes_no_backup_and_pruning_keeps_the_newest_two_whole_ones() {
         let dir = tempfile::tempdir().expect("tmp");
         let db = db_in(&dir);
         fixture(&db, 3);
@@ -1503,6 +1494,10 @@ mod tests {
         let s = Store::open(&db).expect("migrated");
         let recorded = PathBuf::from(s.meta(PRE_V4_BACKUP_KEY).expect("m").expect("set"));
         assert!(recorded.exists() && orphan.exists());
+        for path in [&oldest, &older, &previous, &damaged] {
+            assert!(path.exists(), "{}", path.display());
+        }
+        prune_backups(&db);
         assert_eq!(published_backups(&db), vec![recorded, orphan]);
         for path in [&oldest, &older, &previous, &damaged] {
             assert!(!path.exists(), "{}", path.display());
@@ -1646,7 +1641,7 @@ mod tests {
         ));
         assert!(steps.contains(&UpgradeStep::BackingUp { percent: Some(100) }));
         assert!(steps.contains(&UpgradeStep::CheckingBackup));
-        assert_eq!(steps.last(), Some(&UpgradeStep::RemovingOldBackups));
+        assert_eq!(steps.last(), Some(&UpgradeStep::Saving));
     }
 
     /// Checks that a step keeping every row leaves the pages of the events table as they were.

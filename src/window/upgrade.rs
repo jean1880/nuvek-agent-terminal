@@ -181,7 +181,7 @@ mod tests {
         })
     }
 
-    fn version(path: &Path) -> bool {
+    fn is_current(path: &Path) -> bool {
         !needs_upgrade(path)
     }
 
@@ -203,23 +203,33 @@ mod tests {
         let gate = std::fs::File::create(path.with_extension("db.upgrade-lock")).expect("lock");
         gate.lock().expect("hold the upgrade");
         when_ready_at(&app, Some(path.clone()), open("window"));
-        assert!(!version(&path), "nothing is upgraded before the splash");
+        assert!(!is_current(&path), "nothing is upgraded before the splash");
         let window = RUNNING.with(|r| r.borrow().as_ref().map(|r| r.window.clone()));
         let window = window.expect("the splash's window");
         assert!(pump_until(&ctx, 5, || window.is_mapped()));
         assert_eq!(status(), UpgradeStep::Waiting.says());
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let heard = said.clone();
+        RUNNING.with(|r| {
+            let running = r.borrow();
+            let label = &running.as_ref().expect("running").status;
+            label.connect_label_notify(move |l| heard.borrow_mut().push(l.text().to_string()));
+        });
         crate::testutil::settle(&ctx);
         crate::testutil::capture_window(window.upcast_ref(), "store-upgrade");
 
         when_ready_at(&app, Some(path.clone()), open("resume"));
         assert!(present_running(), "a second launch finds the splash");
         assert!(opened.borrow().is_empty(), "both wait for the store");
-        assert!(!version(&path));
+        assert!(!is_current(&path));
 
         gate.unlock().expect("let the upgrade go on");
         assert!(pump_until(&ctx, 10, || opened.borrow().len() == 2));
         assert_eq!(*opened.borrow(), ["window", "resume"]);
-        assert!(version(&path));
+        for step in [UpgradeStep::Migrating { version: 14 }, UpgradeStep::Saving] {
+            assert!(said.borrow().contains(&step.says()), "{:?}", said.borrow());
+        }
+        assert!(is_current(&path));
         assert!(!present_running());
         assert!(pump_until(&ctx, 2, || !window.is_visible()));
 
@@ -241,12 +251,12 @@ mod tests {
         let seen = opened.clone();
         when_ready_at(&app, Some(path.clone()), Box::new(move |_| seen.set(true)));
         assert!(pump_until(&ctx, 10, || opened.get()));
-        assert!(!version(&path), "the store is as it was");
+        assert!(!is_current(&path), "the store is as it was");
         std::fs::remove_file(path.with_file_name("backups")).expect("unblock");
         assert!(
             imp::opens_refused(&path),
             "the failure is kept for the open"
         );
-        assert!(!version(&path), "the open did not upgrade it");
+        assert!(!is_current(&path), "the open did not upgrade it");
     }
 }

@@ -571,6 +571,7 @@ fn clone_store(db: &Path, held: &fs::File, tmp: &Path, hooks: &Hooks) -> Result<
         remove_tmp(tmp);
         return Ok(false);
     }
+    expect_same(db, FileId::of(&held.metadata()?), "the database")?;
     Ok(true)
 }
 
@@ -2180,6 +2181,7 @@ mod tests {
         let db = db_in(&dir);
         fixture(&db, 3);
         let hooks = Hooks {
+            no_clone: true,
             backup_max_pages: Some(1),
             ..Hooks::default()
         };

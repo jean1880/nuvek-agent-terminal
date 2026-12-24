@@ -1625,11 +1625,7 @@ fn open_store() -> Result<Rc<Store>, String> {
         }
         return Ok(store);
     }
-    let path = agent_kit::store::default_path(
-        env::var("XDG_STATE_HOME").ok().as_deref(),
-        env::var("HOME").ok().as_deref(),
-    );
-    match path {
+    match store_file() {
         Some(path) => {
             if let Some(store) = open_file_store(&path) {
                 match StoreWriter::spawn(&path) {
@@ -1683,9 +1679,40 @@ fn set_store_notice(notice: StoreNotice) {
     WRITER_START_ERROR.with(|s| *s.borrow_mut() = Some(notice));
 }
 
+/// Returns the file the app keeps its threads in, unless this run shows demo threads.
+pub(in crate::window) fn store_file() -> Option<std::path::PathBuf> {
+    #[cfg(not(test))]
+    if crate::chat::view::demo::demo_threads_requested() {
+        return None;
+    }
+    agent_kit::store::default_path(
+        env::var("XDG_STATE_HOME").ok().as_deref(),
+        env::var("HOME").ok().as_deref(),
+    )
+}
+
+thread_local! {
+    static REFUSED: RefCell<Option<agent_kit::store::StoreError>> = const { RefCell::new(None) };
+}
+
+/// Makes the store's open answer `error`, the failure of its upgrade, instead of trying again.
+pub(in crate::window) fn refuse_store(error: agent_kit::store::StoreError) {
+    REFUSED.with(|r| *r.borrow_mut() = Some(error));
+}
+
+/// Returns whether opening the store at `path` is refused with a notice.
+#[cfg(test)]
+pub(in crate::window) fn opens_refused(path: &std::path::Path) -> bool {
+    open_file_store(path).is_none() && take_store_failure().is_some()
+}
+
 /// Opens the file store at `path`.
 fn open_file_store(path: &std::path::Path) -> Option<Store> {
-    match Store::open(path) {
+    let opened = match REFUSED.with(|r| r.borrow_mut().take()) {
+        Some(error) => Err(error),
+        None => Store::open(path),
+    };
+    match opened {
         Ok(store) => Some(store),
         Err(e) => {
             error!("Cannot open the thread store at {}: {e}", path.display());

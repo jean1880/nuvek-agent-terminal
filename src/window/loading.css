@@ -70,6 +70,13 @@ label.splash-status {
     color: mix(@at_fg_soft, @at_fg_dim, 0.5);
     animation: splash-fade 600ms ease-out 1800ms both;
 }
+label.splash-status-now {
+    animation: none;
+}
+label.splash-step {
+    font-size: 110%;
+    color: @at_fg_strong;
+}
 
 
 @keyframes bone-pulse {

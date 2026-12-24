@@ -8,6 +8,8 @@ mod loading;
 pub(crate) use loading::demo as loading_demo;
 pub(crate) mod schedule_model;
 pub(crate) mod sidebar_model;
+mod upgrade;
+pub(crate) use upgrade::{present_running as present_upgrade, when_store_ready};
 
 use gtk4::gio;
 use gtk4::glib;

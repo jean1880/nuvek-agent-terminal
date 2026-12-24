@@ -274,9 +274,20 @@ Architectural mandates, standards, and workflows for this codebase.
     if the schema version is not this build's), and waits for its lock only so long (then busy).
     A store that cannot open is never moved or removed: the run keeps threads in memory and a
     dialog says why (`threads::open_file_store`). A panic of the writer itself fails what was
-    queued and starts it again on a new connection. After an upgrade only the newest two intact
-    backups stay, and `store/health.rs` runs `quick_check` at most once a day, off the main
-    thread, reporting damage and changing nothing.
+    queued and starts it again on a new connection. **An upgrade is shown and rewrites only what it
+    changes**: a store at an older schema (`needs_upgrade`, one read) is upgraded off the main thread
+    by `window/upgrade.rs`, started only once its splash is drawn, which says each `UpgradeStep` (a
+    new migration adds its line to `MIGRATION_SAYS`); windows and `--resume` wait for it, and a
+    failure is kept for the open (`refuse_store`), never tried again on the main thread. The backup
+    is a clone sharing the store's blocks (`FICLONE`, its WAL included, under the write lock); where
+    the filesystem cannot, the store is copied only when a pending step rebuilds rows it holds
+    (`REBUILDING_STEPS`), else there is no backup and the one transaction is the undo. Only then
+    does the whole-store foreign key check run. A new migration must not touch `events` rows, and
+    adds columns, tables or indexes rather than rebuilding a table. An upgrade removes
+    no backup, since a clone of a damaged store is damaged too. `store/health.rs` runs
+    `quick_check` at most once a day, off the main thread: damage is reported and nothing changed;
+    only a sound store has its backups pruned to the newest two whole ones (`is_whole`: header and
+    length, never read through).
     Schema v12 (`store/schema_v12.rs`) changes indexes only, and like every migration an older
     build refuses the upgraded store (the after-open indexes below, an older build ignores):
     `delegation_event_links_worker` is rebuilt as `(worker_id, event_seq, root_id)` so it covers

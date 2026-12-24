@@ -495,7 +495,7 @@ pub fn native_init() -> glib::MainContext {
     glib::MainContext::default()
 }
 
-/// Returns whether pressing `widget` does something by itself.
+/// Returns whether pressing `widget` does something a child can take from it.
 fn is_click_target(widget: &gtk4::Widget) -> bool {
     use gtk4::prelude::*;
     widget.is::<gtk4::Button>()
@@ -507,7 +507,8 @@ fn is_click_target(widget: &gtk4::Widget) -> bool {
             .observe_controllers()
             .into_iter()
             .flatten()
-            .any(|c| c.is::<gtk4::GestureClick>())
+            .filter_map(|c| c.downcast::<gtk4::GestureClick>().ok())
+            .any(|click| click.propagation_phase() != gtk4::PropagationPhase::Capture)
 }
 
 /// Describes every selectable label inside a button or click target.
@@ -709,9 +710,11 @@ pub fn icon_only_without_label(root: &gtk4::Widget) -> Vec<String> {
 pub mod keysym {
     pub const F6: u64 = 0xffc3;
     pub const SHIFT_L: u64 = 0xffe1;
+    pub const CONTROL_L: u64 = 0xffe3;
+    pub const ESCAPE: u64 = 0xff1b;
 }
 
-/// A keyboard on a window's X display for display tests.
+/// A keyboard and pointer on a window's X display for display tests.
 #[cfg(target_os = "linux")]
 pub struct XKeyboard {
     xdisplay: *mut std::ffi::c_void,
@@ -730,7 +733,31 @@ pub struct XKeyboard {
         std::ffi::c_int,
         std::ffi::c_ulong,
     ) -> std::ffi::c_int,
-    _window: gtk4::Window,
+    button: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        std::ffi::c_uint,
+        std::ffi::c_int,
+        std::ffi::c_ulong,
+    ) -> std::ffi::c_int,
+    motion: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        std::ffi::c_int,
+        std::ffi::c_int,
+        std::ffi::c_int,
+        std::ffi::c_ulong,
+    ) -> std::ffi::c_int,
+    root: unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_ulong,
+    translate: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        std::ffi::c_ulong,
+        std::ffi::c_ulong,
+        std::ffi::c_int,
+        std::ffi::c_int,
+        *mut std::ffi::c_int,
+        *mut std::ffi::c_int,
+        *mut std::ffi::c_ulong,
+    ) -> std::ffi::c_int,
+    window: gtk4::Window,
 }
 
 #[cfg(target_os = "linux")]
@@ -797,8 +824,67 @@ impl XKeyboard {
                 set_focus: symbol(x11, c"XSetInputFocus")?,
                 flush: symbol(x11, c"XFlush")?,
                 fake,
-                _window: window.clone(),
+                button: symbol(xtst, c"XTestFakeButtonEvent")?,
+                motion: symbol(xtst, c"XTestFakeMotionEvent")?,
+                root: symbol(x11, c"XDefaultRootWindow")?,
+                translate: symbol(x11, c"XTranslateCoordinates")?,
+                window: window.clone(),
             })
+        }
+    }
+
+    /// Moves the pointer to a point of `widget`.
+    pub fn point(&self, widget: &impl gtk4::prelude::IsA<gtk4::Widget>, x: f64, y: f64) {
+        use gtk4::prelude::*;
+        let at = widget
+            .compute_point(
+                &self.window,
+                &gtk4::graphene::Point::new(x as f32, y as f32),
+            )
+            .expect("a widget of the window");
+        let (left, top) = self.window.surface_transform();
+        let (x, y) = (f64::from(at.x()) + left, f64::from(at.y()) + top);
+        let (mut root_x, mut root_y, mut child) = (0, 0, 0);
+        unsafe {
+            (self.translate)(
+                self.xdisplay,
+                self.xid,
+                (self.root)(self.xdisplay),
+                x.round() as i32,
+                y.round() as i32,
+                &mut root_x,
+                &mut root_y,
+                &mut child,
+            );
+            (self.motion)(self.xdisplay, -1, root_x, root_y, 0);
+            (self.flush)(self.xdisplay);
+        }
+    }
+
+    /// Gives the window the keyboard focus.
+    pub fn focus(&self) {
+        unsafe {
+            (self.set_focus)(self.xdisplay, self.xid, 2, 0);
+            (self.flush)(self.xdisplay);
+        }
+    }
+
+    /// Presses or releases a pointer button.
+    pub fn button(&self, number: u32, down: bool) {
+        unsafe {
+            (self.button)(self.xdisplay, number, i32::from(down), 0);
+            (self.flush)(self.xdisplay);
+        }
+    }
+
+    /// Presses or releases the key that makes `keysym`.
+    pub fn key(&self, keysym: u64, down: bool) {
+        unsafe {
+            (self.set_focus)(self.xdisplay, self.xid, 2, 0);
+            let code = (self.keycode)(self.xdisplay, keysym as std::ffi::c_ulong);
+            assert!(code != 0, "no key makes keysym {keysym:#x}");
+            (self.fake)(self.xdisplay, code.into(), i32::from(down), 0);
+            (self.flush)(self.xdisplay);
         }
     }
 

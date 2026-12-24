@@ -29,7 +29,7 @@ Architectural mandates, standards, and workflows for this codebase.
   that followed the window re-wrapped every row in the panel on each resize. Each is pinned
   (`keep_shown_through_collapse`): hidden when it collapses, and shown again on uncollapse only
   if it was shown beside the page, so a panel the user hid stays hidden through a resize. A new pane needs a role, a label and an entry there. Display tests press
-  real keys through `testutil::XKeyboard` (XTest, libXtst loaded with `dlopen`; a test without
+  real keys and move a real pointer through `testutil::XKeyboard` (XTest, libXtst loaded with `dlopen`; a test without
   it says so and skips on a developer machine, and fails on CI, where `libxtst6` is installed). The text scale (`font_scale`) is the whole app's: one provider,
   `style::set_text_scale` (`window { font-size: N% }`), so app CSS font sizes are relative, never
   `pt`/`px`; it is held to `style::TEXT_SCALE_RANGE` wherever it comes in (the setting, a zoom,
@@ -571,6 +571,27 @@ Architectural mandates, standards, and workflows for this codebase.
     four runs too; an older card compares against the agent's own edit.
   - Anything that needs `config.rs`, GTK or the command cache stays in the
     app; a crate never depends on the app.
+  - Text is selected across the transcript's rows by `chat/view/selection.rs` (`Selection`), over
+    the pure half in `agent_core::text_selection` (reading order, ranges in characters, joining,
+    word and line bounds). Inside one selectable label or text view the widget's own selection
+    stays (keyboard caret, double click, a diff's Comment button); once a drag leaves it, or
+    starts anywhere else, `Selection` takes over: it resets the pressed widgets' gestures, since
+    a label claims its press and denies every gesture above it, and reads the pointer from a
+    capture-phase event controller. An end is a row's key, a text in it and a character, so it
+    outlives a row that is evicted and built again; rows come through the `Rows` trait
+    (`TranscriptView` by item id, a sub-agent's page through `BoxRows`), and an unbuilt row's
+    text is read from a copy that is never shown. Texts are found by walking a row's visible
+    labels and read-only text views, so a new row widget needs nothing to be selectable; a label
+    of a plain button is left out. The highlight is one overlay (`Marks`) drawn only for the rows
+    on screen after each layout. A table is never left to its text view, whose copy would hold the
+    drawn rules. Every way a drag ends without a release (Escape, the window left, a broken grab,
+    the view unmapped) goes through `Selection::cancel`, which also lets the rows go
+    (`Rows::hold`). A press elsewhere in the window clears the highlight but keeps the ends
+    (`parked`) for a saved prompt until the next user message. A pointer move costs no walk of the
+    history: a row's place comes from `Transcript::position`, or `BoxRows`' cached list. A row
+    whose selected text changed drops the selection:
+    `TranscriptView` reports each change through `recheck_selection`. `selected_text` is what a
+    saved prompt's `{selection}` reads first.
   - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session
     and one for each docked sub-agent, below the one that started it (`SubagentSummary::parent`;
     an unknown starter is the session). A worker's own provider's sub-agents come from that

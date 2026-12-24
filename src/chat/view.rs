@@ -26,6 +26,7 @@ mod panels;
 mod payload;
 pub(crate) mod permission;
 mod quick_replies;
+mod selection;
 mod shelf;
 mod subagents;
 mod thinking;
@@ -41,6 +42,8 @@ pub(crate) use cards::guard_links;
 mod gap_tests;
 #[cfg(test)]
 mod resize_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod selection_tests;
 #[cfg(test)]
 mod ux_tests;
 
@@ -129,6 +132,7 @@ type ActionHandler = Rc<dyn Fn(&ViewAction)>;
 type ScheduleActionHandler = Rc<dyn Fn(&str)>;
 
 const STYLE: &str = include_str!("view/style.css");
+const PROMPT_SELECTION_BYTES: usize = 256 * 1024;
 
 fn mode_change_asks_first(status: &SessionStatus, mode: Mode) -> bool {
     status.running_turn
@@ -344,7 +348,7 @@ impl Inner {
     }
 }
 
-/// The text selected in the transcript under `root`.
+/// Returns the text one label or code block under `root` has selected itself.
 fn transcript_selection(root: &gtk4::Widget) -> Option<String> {
     if let Some(label) = root.downcast_ref::<gtk4::Label>() {
         if label.is_selectable() {
@@ -2286,7 +2290,10 @@ impl ComposerHost for Inner {
             values = values.with_file(&file);
         }
         if saved_prompts::uses(&prompt.body, saved_prompts::Placeholder::Selection) {
-            let picked = transcript_selection(self.transcript.widget().upcast_ref())
+            let picked = self
+                .transcript
+                .selected_text(PROMPT_SELECTION_BYTES)
+                .or_else(|| transcript_selection(self.transcript.widget().upcast_ref()))
                 .or_else(|| selection.map(str::to_owned));
             if let Some(picked) = picked {
                 values = values.with_selection(&picked);

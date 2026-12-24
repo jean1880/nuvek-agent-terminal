@@ -8,6 +8,7 @@ use gtk4::prelude::*;
 
 use super::cards::{Row, RowSink};
 use super::model::{ApprovalState, Body, FormState, ItemId, QuestionState, Transcript};
+use super::selection::{Marks, Rows, Selection};
 
 const ENTRANCE_MS: u64 = 600;
 
@@ -79,6 +80,46 @@ pub struct TranscriptView {
     #[cfg(test)]
     clock_offset: Cell<i64>,
     reveal_after_jump: Cell<bool>,
+    selection: Rc<Selection>,
+    holding: Cell<bool>,
+}
+
+impl Rows for TranscriptView {
+    fn count(&self) -> usize {
+        self.with_model(|model| model.order().len()).unwrap_or(0)
+    }
+
+    fn key(&self, at: usize) -> Option<String> {
+        self.with_model(|model| model.order().get(at).cloned())?
+    }
+
+    fn index(&self, key: &str) -> Option<usize> {
+        self.with_model(|model| model.position(key))?
+    }
+
+    fn widget(&self, at: usize) -> Option<gtk4::Widget> {
+        self.with_model(|model| {
+            let id = model.order().get(at)?;
+            self.rows.borrow().get(id).map(Row::widget)
+        })?
+    }
+
+    fn built(&self) -> std::ops::Range<usize> {
+        self.first.get()..self.count().saturating_sub(self.tail.get())
+    }
+
+    fn above(&self) -> Option<usize> {
+        let id = self.pinned.borrow().clone()?;
+        self.index(&id).filter(|at| *at < self.first.get())
+    }
+
+    fn detached(&self, at: usize) -> Option<gtk4::Widget> {
+        self.with_model(|model| Self::build_copy(model, model.order().get(at)?))?
+    }
+
+    fn hold(&self, holding: bool) {
+        self.holding.set(holding);
+    }
 }
 
 impl Drop for TranscriptView {
@@ -151,10 +192,14 @@ impl TranscriptView {
             .build();
         root.update_property(&[gtk4::accessible::Property::Label("Transcript")]);
         root.set_child(Some(&scroller));
+        let marks = Marks::new();
+        root.add_overlay(&marks);
         root.add_overlay(&empty);
         root.add_overlay(&jump);
 
-        let view = Rc::new_cyclic(|this| Self {
+        let view = Rc::new_cyclic(|this: &Weak<Self>| Self {
+            selection: Selection::new(&scroller, &marks, this.clone()),
+            holding: Cell::new(false),
             root,
             scroller,
             list,
@@ -348,6 +393,61 @@ impl TranscriptView {
         &self.root
     }
 
+    /// Runs `f` on the model while nothing is changing it.
+    fn with_model<R>(&self, f: impl FnOnce(&Transcript) -> R) -> Option<R> {
+        let model = self.model.borrow().upgrade()?;
+        let model = model.try_borrow().ok()?;
+        Some(f(&model))
+    }
+
+    /// Returns the text selected across rows, or its beginning once longer than `enough` bytes.
+    pub fn selected_text(&self, enough: usize) -> Option<String> {
+        self.selection
+            .text(enough)
+            .or_else(|| self.selection.parked_text(enough))
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// Returns the selection across rows, for tests.
+    #[cfg(test)]
+    pub fn selection(&self) -> &Rc<Selection> {
+        &self.selection
+    }
+
+    /// Returns whether the view stays put for the pointer, for tests.
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.holding.get()
+    }
+
+    /// Checks the selection after the item `id` changed.
+    fn recheck_selection(&self, model: &Transcript, id: &str) {
+        if !self.selection.is_kept() {
+            return;
+        }
+        let mut top = id;
+        while let Some(parent) = model.get(top).and_then(|item| item.parent.as_deref()) {
+            top = parent;
+        }
+        self.selection.row_changed(top);
+    }
+
+    /// Builds a row and its shown children without keeping them.
+    fn build_copy(model: &Transcript, id: &str) -> Option<gtk4::Widget> {
+        let item = model.get(id)?;
+        let sink: RowSink = Rc::new(|_| {});
+        let row = Row::build(item, &sink);
+        if let Some(children) = row.children_box() {
+            let from = item.children.len().saturating_sub(CHILD_CAP);
+            for child in &item.children[from..] {
+                if let Some(widget) = Self::build_copy(model, child) {
+                    children.append(&widget);
+                }
+            }
+        }
+        Some(row.widget())
+    }
+
     /// Moves the view itself.
     fn move_to(&self, value: f64) {
         #[cfg(test)]
@@ -405,6 +505,9 @@ impl TranscriptView {
             }
         }
         let end = adj.upper() - adj.page_size();
+        if self.stick.get() && self.holding.get() {
+            return;
+        }
         if self.stick.get() {
             self.restore_to.set(None);
             self.evict_due.set(false);
@@ -1661,6 +1764,9 @@ impl TranscriptView {
             return;
         };
         self.empty.set_visible(false);
+        if matches!(item.body, Body::User { .. }) {
+            self.selection.forget();
+        }
         match &item.parent {
             Some(parent) => {
                 let parent_box = self
@@ -1792,12 +1898,14 @@ impl TranscriptView {
         if let Some(Row::Tool(card)) = self.rows.borrow().get(id) {
             card.show_diff(reply);
         }
+        self.with_model(|model| self.recheck_selection(model, id));
     }
 
     pub fn updated(&self, model: &Transcript, id: &str) {
         if let (Some(item), Some(row)) = (model.get(id), self.rows.borrow().get(id)) {
             row.update(item);
         }
+        self.recheck_selection(model, id);
         if !self.stick.get() && model.order().last().map(String::as_str) == Some(id) {
             self.jump.set_visible(true);
         }
@@ -1816,6 +1924,7 @@ impl TranscriptView {
             Some(row) => row.widget().unparent(),
             None => self.resync_bounds(model),
         }
+        self.recheck_selection(model, id);
     }
 
     /// Builds older top-level rows above the current window.

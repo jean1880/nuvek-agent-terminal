@@ -6,10 +6,30 @@ use gtk4::prelude::*;
 
 const SLOP: f64 = 4.0;
 
-struct Follow {
+/// Whether a scroller follows its end.
+pub struct Follow {
     stick: Cell<bool>,
     own_move: Cell<bool>,
     queued: Cell<bool>,
+    held: Cell<bool>,
+}
+
+impl Follow {
+    /// Keeps `adj` where it is, or lets it follow its end again.
+    pub fn hold(&self, adj: &gtk4::Adjustment, held: bool) {
+        if self.held.replace(held) && !held {
+            self.reach_end(adj);
+        }
+    }
+
+    /// Moves `adj` to its end while it is followed.
+    fn reach_end(&self, adj: &gtk4::Adjustment) {
+        if self.stick.get() && !self.held.get() && !at_end(adj) {
+            self.own_move.set(true);
+            adj.set_value(adj.upper() - adj.page_size());
+            self.own_move.set(false);
+        }
+    }
 }
 
 fn at_end(adj: &gtk4::Adjustment) -> bool {
@@ -17,11 +37,12 @@ fn at_end(adj: &gtk4::Adjustment) -> bool {
 }
 
 /// Makes a scroller follow its end.
-pub fn follow_end(scroller: &gtk4::ScrolledWindow) {
+pub fn follow_end(scroller: &gtk4::ScrolledWindow) -> Rc<Follow> {
     let state = Rc::new(Follow {
         stick: Cell::new(true),
         own_move: Cell::new(false),
         queued: Cell::new(false),
+        held: Cell::new(false),
     });
     let adj = scroller.vadjustment();
     let watch = Rc::clone(&state);
@@ -31,6 +52,7 @@ pub fn follow_end(scroller: &gtk4::ScrolledWindow) {
         }
         watch.stick.set(at_end(adj));
     });
+    let follow = Rc::clone(&state);
     let on_size = move |adj: &gtk4::Adjustment| {
         if !state.stick.get() || state.queued.replace(true) {
             return;
@@ -40,15 +62,12 @@ pub fn follow_end(scroller: &gtk4::ScrolledWindow) {
         glib::idle_add_local_once(move || {
             state.queued.set(false);
             let Some(adj) = adj.upgrade() else { return };
-            if state.stick.get() && !at_end(&adj) {
-                state.own_move.set(true);
-                adj.set_value(adj.upper() - adj.page_size());
-                state.own_move.set(false);
-            }
+            state.reach_end(&adj);
         });
     };
     adj.connect_upper_notify(on_size.clone());
     adj.connect_page_size_notify(on_size);
+    follow
 }
 
 #[cfg(test)]

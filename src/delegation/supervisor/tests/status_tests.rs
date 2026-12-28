@@ -243,6 +243,49 @@ fn a_task_that_never_starts_is_a_stall_with_a_reason() {
     });
 }
 
+/// A Claude start slower than ten seconds still takes its task.
+#[test]
+fn a_slow_claude_start_still_takes_its_task() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let hold = dir.path().join("hold-bootstrap");
+        std::fs::write(&hold, "").unwrap();
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("slow-start"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        glib::timeout_future(Duration::from_secs(12)).await;
+        assert_eq!(sup.state.borrow().workers[&worker].row.state, "starting");
+        std::fs::remove_file(&hold).unwrap();
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        assert_eq!(sup.state.borrow().workers[&worker].row.state, "completed");
+        stop(&sup).await;
+    });
+}
+
+/// A Claude start that never becomes ready fails at the deadline with a reason.
+#[test]
+fn a_start_that_never_becomes_ready_fails_at_the_deadline() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        sup.state.borrow_mut().startup_deadline = Some(Duration::from_millis(500));
+        std::fs::write(dir.path().join("hold-bootstrap"), "").unwrap();
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("never-ready"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].row.state == "failed").await;
+        assert!(sup.state.borrow().workers[&worker]
+            .row
+            .delegation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("in time")));
+        stop(&sup).await;
+    });
+}
+
 /// A task whose turn opens in time is left alone by that deadline.
 #[test]
 fn a_task_that_starts_in_time_is_not_a_stall() {

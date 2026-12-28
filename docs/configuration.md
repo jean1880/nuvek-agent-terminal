@@ -197,6 +197,11 @@ Agents → Claude Code (`"share_mcp_with_workers": false`) to give delegated Cla
 An inherited server, Claude's or Codex's, never starts in the worker's own worktree: one that
 names no working folder (or a relative one) starts in the conversation's folder.
 
+A delegated Claude worker waits at most five seconds for each MCP server to connect, then starts
+without it; a notice in the worker's thread names the servers it started without. Set
+`MCP_TIMEOUT` (milliseconds) in the profile's environment file to change that wait. A worker that
+is not ready after 60 seconds is stopped.
+
 Delegated Codex workers load no project `.codex/` configuration (no project model, effort, MCP
 servers, hooks, exec rules or sandbox settings), even in a repository you trust. They are still
 told the repository's `AGENTS.md` files (and your `project_doc_fallback_filenames`) as they are

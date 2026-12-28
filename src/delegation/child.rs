@@ -38,6 +38,16 @@ pub(super) struct ChildSpec {
     pub sandbox_since: u64,
 }
 
+const STARTUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+const CONNECTED_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
+const STARTUP_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+
+const CLAUDE_MCP_TIMEOUT_VAR: &str = "MCP_TIMEOUT";
+
+const CLAUDE_MCP_TIMEOUT_MS: &str = "5000";
+
 pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
     "Claude's command sandbox cannot run on this system, so Claude sub-agents' commands ask \
      again, and Claude plan sub-agents' commands are refused.";
@@ -73,6 +83,17 @@ pub(super) fn managed_rules_out(driver: Driver, mode: TaskMode) -> bool {
 /// The app's own value of `name`.
 fn inherited_var(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// Limits how long a Claude worker waits for each MCP server, unless the user set a limit.
+fn bound_mcp_wait(env: &mut crate::agent_proc::AgentEnv) {
+    if env
+        .lookup(CLAUDE_MCP_TIMEOUT_VAR)
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        env.env
+            .push((CLAUDE_MCP_TIMEOUT_VAR.into(), CLAUDE_MCP_TIMEOUT_MS.into()));
+    }
 }
 
 /// Whether the environment a worker's process gets.
@@ -254,6 +275,7 @@ impl Supervisor {
             let _ = session.deliver_delegated(bootstrap);
         }
         self.arm_startup(worker, generation);
+        let give_up = self.startup_deadline() + STARTUP_TICK * 4;
         let start = std::time::Instant::now();
         loop {
             input.epoch = self
@@ -267,7 +289,7 @@ impl Supervisor {
             if ready {
                 return Ok(());
             }
-            if failed || start.elapsed() > std::time::Duration::from_secs(11) {
+            if failed || start.elapsed() > give_up {
                 return Err(error(
                     ErrorCode::ProviderUnavailable,
                     "child startup read-back failed",
@@ -883,6 +905,9 @@ impl Supervisor {
                 env.unset.push(name.into());
             }
         }
+        if spec.driver == Driver::Claude {
+            bound_mcp_wait(&mut env);
+        }
         let open = OpenSession {
             program: resolved.program.clone(),
             extra_args: resolved.extra_args,
@@ -975,27 +1000,57 @@ impl Supervisor {
         }
     }
     pub(super) fn arm_startup(self: &Rc<Self>, worker: &WorkerId, generation: ProcessGeneration) {
+        let deadline = self.startup_deadline();
+        let startup = {
+            let mut state = self.state.borrow_mut();
+            let Some(w) = state.workers.get_mut(worker) else {
+                return;
+            };
+            w.startups += 1;
+            w.startups
+        };
         let sup = self.weak.clone();
         let worker = worker.clone();
+        let started = std::time::Instant::now();
         gtk4::glib::spawn_future_local(async move {
-            gtk4::glib::timeout_future(std::time::Duration::from_secs(10)).await;
-            if let Some(s) = sup.upgrade() {
+            loop {
+                gtk4::glib::timeout_future(STARTUP_TICK).await;
+                let Some(s) = sup.upgrade() else {
+                    return;
+                };
                 let step = {
                     let mut state = s.state.borrow_mut();
                     let Some(w) = state
                         .workers
                         .get_mut(&worker)
-                        .filter(|w| w.generation <= generation)
+                        .filter(|w| w.generation <= generation && w.startups == startup)
+                        .filter(|w| !w.readback.settled())
                     else {
                         return;
                     };
-                    w.readback
-                        .hello_timeout(w.token.as_ref().is_some_and(|t| t.live_conn.is_some()))
+                    let hello = w.token.as_ref().is_some_and(|t| t.live_conn.is_some());
+                    let elapsed = started.elapsed();
+                    if elapsed >= deadline {
+                        w.readback.hello_timeout(hello)
+                    } else if elapsed >= CONNECTED_RELEASE {
+                        w.readback.release_connected(hello)
+                    } else {
+                        super::readback::Step::Wait
+                    }
                 };
                 s.readback_step(&worker, step);
             }
         });
     }
+
+    /// How long a child has to become ready.
+    fn startup_deadline(&self) -> std::time::Duration {
+        self.state
+            .borrow()
+            .startup_deadline
+            .unwrap_or(STARTUP_DEADLINE)
+    }
+
     /// Claims the one report `run`'s end gets, or returns false if it was claimed.
     pub(super) fn claim_run_end(
         &self,
@@ -1524,6 +1579,30 @@ mod tests {
         env.env.push(("HOME".into(), "/first".into()));
         env.env.push(("HOME".into(), "/last".into()));
         assert_eq!(raw_home(&env, Some("/app".into())), Some("/last".into()));
+    }
+
+    #[test]
+    fn a_claude_childs_wait_for_a_server_is_short_unless_the_user_set_one() {
+        let bounded = |env: &[(&str, &str)]| {
+            let mut env = crate::agent_proc::AgentEnv {
+                env: env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                unset: vec![CLAUDE_MCP_TIMEOUT_VAR.into()],
+            };
+            bound_mcp_wait(&mut env);
+            env.lookup(CLAUDE_MCP_TIMEOUT_VAR)
+        };
+        assert_eq!(bounded(&[]).as_deref(), Some(CLAUDE_MCP_TIMEOUT_MS));
+        assert_eq!(
+            bounded(&[(CLAUDE_MCP_TIMEOUT_VAR, "")]).as_deref(),
+            Some(CLAUDE_MCP_TIMEOUT_MS)
+        );
+        assert_eq!(
+            bounded(&[(CLAUDE_MCP_TIMEOUT_VAR, "20000")]).as_deref(),
+            Some("20000")
+        );
     }
 
     #[test]

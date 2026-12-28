@@ -870,6 +870,33 @@ fn a_targets_own_exit_during_preparation_fails_the_delivery() {
     });
 }
 
+/// A stopped worker started again has the same deadline as a first start.
+#[test]
+fn a_worker_started_again_fails_at_the_startup_deadline() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let worker = spawn_idle(&sup, &root, "restart-deadline").await;
+        sup.child_session(&worker).unwrap().shutdown(true);
+        pump_until(|| sup.state.borrow().workers[&worker].generations.is_empty()).await;
+        settled(&sup, &root).await;
+        sup.state.borrow_mut().startup_deadline = Some(Duration::from_millis(500));
+        std::fs::write(dir.path().join("hold-bootstrap"), "").unwrap();
+        let receipt = sup
+            .send_worker(&root, instruction(&worker, "start again", "restart-send"))
+            .await
+            .unwrap();
+        let op = receipt["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "failed").await;
+        pump_until(|| sup.state.borrow().workers[&worker].row.state == "failed").await;
+        assert!(sup.state.borrow().workers[&worker]
+            .row
+            .delegation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("in time")));
+        stop(&sup).await;
+    });
+}
+
 /// Checks that a follow-up whose delivery fails ends its reserved run in memory.
 #[test]
 fn an_undelivered_follow_up_ends_its_run_failed_and_records_it() {

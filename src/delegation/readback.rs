@@ -24,7 +24,7 @@ pub(super) struct Readback {
     child_mcp: ChildMcpGrants,
     shared_mcp: bool,
     mcp_read: bool,
-    note: Option<&'static str>,
+    note: Option<String>,
     sandboxed: bool,
     sandbox_network: bool,
     plan_turns: PlanTurns,
@@ -87,8 +87,8 @@ impl Readback {
         std::mem::take(&mut self.mcp_read).then(|| self.child_mcp.clone())
     }
 
-    /// Takes the note a refusal has to say in the worker's thread.
-    pub(super) fn take_note(&mut self) -> Option<&'static str> {
+    /// Takes the note the start has to say in the worker's thread.
+    pub(super) fn take_note(&mut self) -> Option<String> {
         self.note.take()
     }
 
@@ -215,6 +215,20 @@ impl Readback {
                             "Claude did not report its command sandbox on",
                         );
                     }
+                    let missing = missing_servers(v);
+                    if missing.contains(&"agent_terminal") {
+                        self.init = false;
+                        return self.stop(
+                            ErrorCode::ProviderUnavailable,
+                            "Claude started without its connection to Agent Terminal",
+                        );
+                    }
+                    self.note = (!missing.is_empty()).then(|| {
+                        format!(
+                            "Started without these MCP servers, which did not connect: {}",
+                            missing.join(", ")
+                        )
+                    });
                 }
                 if v.pointer("/message/model")
                     .and_then(Value::as_str)
@@ -232,7 +246,7 @@ impl Readback {
             }
             Some(Driver::Codex) => {
                 if v.get("result").and_then(codex_bridge_layers_ok) == Some(false) {
-                    self.note = Some(CODEX_BRIDGE_CONFIGURED);
+                    self.note = Some(CODEX_BRIDGE_CONFIGURED.to_owned());
                     return self.stop(ErrorCode::RouteUnverified, CODEX_BRIDGE_CONFIGURED);
                 }
                 if let Some(result) = v
@@ -426,13 +440,35 @@ impl Readback {
             )
         }
     }
-    pub(super) fn hello_timeout(&mut self, hello: bool) -> Step {
-        if self.failed || self.ready {
+    /// Whether the start is over, ready or failed.
+    pub(super) fn settled(&self) -> bool {
+        self.failed || self.ready
+    }
+
+    /// Releases a Codex child whose policy was read back and whose bridge is connected.
+    pub(super) fn release_connected(&mut self, hello: bool) -> Step {
+        if self.settled() || self.driver != Some(Driver::Codex) || !self.policy || !hello {
             return Step::Wait;
         }
-        if self.driver == Some(Driver::Codex) && self.policy && hello {
-            self.ready = true;
+        self.ready = true;
+        Step::Task
+    }
+
+    /// Ends a start that is not ready at its deadline.
+    pub(super) fn hello_timeout(&mut self, hello: bool) -> Step {
+        if self.settled() {
+            return Step::Wait;
+        }
+        if let Step::Task = self.release_connected(hello) {
             Step::Task
+        } else if self.driver == Some(Driver::Claude) {
+            let text = if self.init {
+                "Claude started but did not answer its startup check in time"
+            } else {
+                "Claude did not finish starting in time; an MCP server that does not answer can \
+                 cause this"
+            };
+            self.stop(ErrorCode::RouteUnverified, text)
         } else if self.driver == Some(Driver::Agy) {
             self.stop(
                 ErrorCode::ProviderUnavailable,
@@ -451,6 +487,21 @@ impl Readback {
         Step::Stop(ToolError::new(code, text))
     }
 }
+/// Names the MCP servers a Claude `init` reports as not connected.
+fn missing_servers(init: &Value) -> Vec<&str> {
+    init.get("mcp_servers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status != "connected")
+        })
+        .filter_map(|s| s.get("name").and_then(Value::as_str))
+        .collect()
+}
+
 fn strings(v: Option<&Value>) -> Option<Vec<String>> {
     v?.as_array()?
         .iter()
@@ -968,6 +1019,73 @@ mod tests {
     }
 
     #[test]
+    fn only_a_connected_codex_child_is_released_before_the_deadline() {
+        let policy = json!({"result":{"thread":{"id":"t"},"approvalPolicy":"untrusted","sandbox":{"type":"readOnly"}}});
+        let mut codex = Readback::child(Driver::Codex, TaskMode::Plan);
+        assert!(matches!(codex.release_connected(true), Step::Wait));
+        codex.line(&policy);
+        assert!(matches!(codex.release_connected(false), Step::Wait));
+        assert!(!codex.settled());
+        assert!(matches!(codex.release_connected(true), Step::Task));
+        assert!(codex.settled());
+        for driver in [Driver::Claude, Driver::Agy, Driver::Local] {
+            let mut other = Readback::child(driver, TaskMode::Plan);
+            assert!(matches!(other.release_connected(true), Step::Wait));
+            assert!(!other.settled(), "{driver:?}");
+        }
+    }
+
+    #[test]
+    fn a_claude_start_names_the_servers_that_did_not_connect() {
+        let init = |servers: Value| json!({"type":"system","subtype":"init","mcp_servers":servers});
+        let some = init(json!([
+            {"name": "agent_terminal", "status": "connected"},
+            {"name": "slow", "status": "pending"},
+            {"name": "broken", "status": "failed"},
+        ]));
+        assert_eq!(missing_servers(&some), ["slow", "broken"]);
+        for quiet in [
+            json!([{"name": "agent_terminal", "status": "connected"}]),
+            json!([{"name": "agent_terminal"}]),
+            json!([]),
+        ] {
+            assert!(missing_servers(&init(quiet)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_claude_start_without_its_bridge_is_stopped() {
+        for (status, runs) in [("connected", true), ("pending", false), ("failed", false)] {
+            let mut guard = Readback::child(Driver::Claude, TaskMode::Plan);
+            let step = guard.line(&json!({"type":"system","subtype":"init",
+                "tools":agent_core::delegation::launch::CLAUDE_CHILD_TOOLS_PLAN,
+                "mcp_servers":[{"name":"agent_terminal","status":status}]}));
+            assert_eq!(matches!(step, Step::Wait), runs, "{status}");
+            assert_eq!(guard.settled(), !runs, "{status}");
+            if let Step::Stop(e) = step {
+                assert!(e.message.contains("Agent Terminal"), "{}", e.message);
+            }
+        }
+    }
+
+    #[test]
+    fn a_claude_start_that_runs_out_of_time_says_how_far_it_got() {
+        let mut silent = Readback::child(Driver::Claude, TaskMode::Plan);
+        let Step::Stop(e) = silent.hello_timeout(true) else {
+            panic!("a silent start is stopped");
+        };
+        assert!(e.message.contains("MCP server"), "{}", e.message);
+        let mut started = Readback::child(Driver::Claude, TaskMode::Plan);
+        started.line(&json!({"type":"system","subtype":"init",
+            "tools":agent_core::delegation::launch::CLAUDE_CHILD_TOOLS_PLAN,
+            "mcp_servers":[{"name":"agent_terminal"}]}));
+        let Step::Stop(e) = started.hello_timeout(true) else {
+            panic!("a start with no answer is stopped");
+        };
+        assert!(e.message.contains("startup check"), "{}", e.message);
+    }
+
+    #[test]
     fn codex_startup_deadline_requires_policy_and_hello() {
         for policy in [false, true] {
             for hello in [false, true] {
@@ -1214,7 +1332,7 @@ mod tests {
             let mut guard =
                 Readback::child(Driver::Codex, TaskMode::AcceptEdits).with_shared_mcp(shared);
             assert!(matches!(guard.line(&planted), Step::Stop(_)));
-            assert_eq!(guard.take_note(), Some(CODEX_BRIDGE_CONFIGURED));
+            assert_eq!(guard.take_note().as_deref(), Some(CODEX_BRIDGE_CONFIGURED));
             assert_eq!(guard.take_note(), None);
         }
         let mut guard = Readback::child(Driver::Codex, TaskMode::AcceptEdits);

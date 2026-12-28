@@ -2977,6 +2977,7 @@ pub(super) struct WorkerRt {
     pub child_mcp: Rc<RefCell<agent_core::delegation::launch::ChildMcpGrants>>,
     pub bridge_notices: HashMap<String, Instant>,
     pub pending_notices: Vec<String>,
+    pub startups: u64,
     pub project_instructions: Option<String>,
     pub parsed: RefCell<ParsedRow>,
 }
@@ -3045,6 +3046,7 @@ pub(super) struct Runtime {
     pub child_specs: HashMap<WorkerId, super::child::ChildSpec>,
     pub preparations: HashMap<String, u64>,
     pub task_start_deadline: Option<std::time::Duration>,
+    pub startup_deadline: Option<std::time::Duration>,
     pub root_generations: HashMap<String, ProcessGeneration>,
     pub registry_dirty: bool,
     pub reports_dirty: bool,
@@ -3683,6 +3685,7 @@ impl Supervisor {
             )),
             bridge_notices: HashMap::new(),
             pending_notices: Vec::new(),
+            startups: 0,
             project_instructions: None,
             parsed: Default::default(),
         }

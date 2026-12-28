@@ -1089,6 +1089,14 @@ Architectural mandates, standards, and workflows for this codebase.
   stay judged. Its launch check accepts that shape without requiring allow rules, but still
   refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
+- **A worker's start is bounded, and one MCP server never decides it**: a child has
+  `STARTUP_DEADLINE` (60 s) to become ready, a first start and a restart alike
+  (`Supervisor::arm_startup`); a Codex child whose policy is read back and whose bridge is
+  connected is released from 10 s on (`Readback::release_connected`). Claude sends no `init` until
+  every MCP server has connected or run out of time (30 s each by default), so a Claude child gets
+  `MCP_TIMEOUT` 5 s unless the user set one (`bound_mcp_wait`), and the servers its `init` reports
+  as not connected are named in its thread; one without `agent_terminal` is stopped. The deadline
+  must stay above Claude's own default.
 - **Only the user configures a Codex child's `agent_terminal`**: Codex merges configuration
   layers key by key, so a worktree's `.codex/config.toml` could add `env` (`LD_PRELOAD`),
   `env_vars`, `cwd` or tool filters to the process holding the worker's delegation capability,

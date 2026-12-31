@@ -1642,10 +1642,7 @@ impl Inner {
                     };
                     Some(DiffAsk {
                         item: history.native_items.get(&id)?.clone(),
-                        input: tool.input.clone().unwrap_or_else(|| {
-                            serde_json::from_str(&tool.input_text)
-                                .unwrap_or(serde_json::Value::Null)
-                        }),
+                        input: tool.own_input(),
                     })
                 })
         };

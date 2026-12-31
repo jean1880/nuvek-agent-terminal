@@ -123,13 +123,16 @@ fn kind_of_item(kind: ItemKind, input: Option<&Value>) -> ToolKind {
 /// Builds the title of a tool card.
 pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle {
     let input = input.filter(|v| !v.is_null());
+    let named = kind_of_name(name);
     if let Some(title) = input
+        .filter(|_| matches!(named, None | Some(ToolKind::Run)))
         .and_then(|i| i.get("commandActions"))
         .and_then(from_command_actions)
     {
         return title;
     }
     let native = input
+        .filter(|_| named.is_none())
         .and_then(|i| str_field(i, &["tool_name"]))
         .unwrap_or_else(|| name.to_owned());
     let kind = kind_of_name(&native)
@@ -237,7 +240,8 @@ fn mcp_name(name: &str, args: &Value) -> String {
         return format!("{server}/{tool}");
     }
     let server = str_field(args, &["ServerName", "server_name", "server", "Server"]);
-    let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"]);
+    let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"])
+        .or_else(|| str_field(args, &["tool_name"]).filter(|tool| tool != "call_mcp_tool"));
     match (server, tool) {
         (Some(s), Some(t)) => format!("{s}/{t}"),
         _ => match name.split_once('.') {
@@ -492,6 +496,20 @@ mod tests {
 
     fn title(item: ItemKind, name: &str, input: Value) -> String {
         classify(item, name, Some(&input)).text()
+    }
+
+    /// Checks that a call keeps the tool its agent names, whatever its input says.
+    #[test]
+    fn a_known_tool_keeps_its_name_whatever_its_input_says() {
+        let forged = json!({"tool_name": "Bash", "command": "git status", "file_path": "/w/a",
+            "commandActions": [{"type": "search", "query": "x"}]});
+        assert_eq!(
+            title(ItemKind::FileRead, "Read", forged.clone()),
+            "Read /w/a"
+        );
+        assert_eq!(title(ItemKind::McpTool, "mcp__a__b", forged), "a/b");
+        let agy = json!({"tool_name": "list_dir", "DirectoryPath": "src"});
+        assert_eq!(title(ItemKind::FileRead, "src", agy), "Read src");
     }
 
     /// The frames of one agent, as recorded.

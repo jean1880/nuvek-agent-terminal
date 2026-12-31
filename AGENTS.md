@@ -1304,10 +1304,13 @@ Architectural mandates, standards, and workflows for this codebase.
   (`rule_dirs`, `request_folder`, a decision for each driver): a local agent always runs in the
   thread's folder, and a folder a model wrote into its call counts for nothing. A call with two
   different command lines matches no rule, and a card shows no edit or folder from a field the
-  tool does not take (`tool_policy::own_fields`). Claude's permission request names
+  tool does not take (`tool_policy::own_fields`), nor opens a file from one (`Tool::own_input`).
+  The request alone names the tool, only a tool that edits gets an edit preview, and the raw input
+  is hidden only when the card shows all of it (`shown_whole`). Claude's permission request names
   none, so the adapter has Claude report it before each Bash call (a `PreToolUse` callback,
   `approval_folder`), and every process is started with `KEEPS_FOLDER`, which takes Claude back to
-  its folder after each command. Codex names the folder in its request. Without a whole folder no
+  its folder after each command. Codex names the folder in its command
+  requests; one in the arguments of an MCP call counts for nothing. Without a whole folder no
   kept rule applies to any shell command, and none is offered. For `git` and `rg` a Claude process
   without that variable, or settings that change it, ask too (`always_allow/claude_folder.rs`):
   the managed file and its drop-ins, Claude's own folder, and `--settings`. So does any `env`

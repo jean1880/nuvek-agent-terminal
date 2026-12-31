@@ -244,6 +244,17 @@ pub struct Tool {
     pub images: Vec<AttachmentRef>,
 }
 
+impl Tool {
+    /// Returns the fields of the call's input its tool takes, as far as they have arrived.
+    pub fn own_input(&self) -> Value {
+        let own = |input: &Value| crate::tool_policy::own_fields(&self.title, input);
+        match &self.input {
+            Some(input) if !input.is_null() => own(input),
+            _ => serde_json::from_str(&self.input_text).map_or(Value::Null, |input| own(&input)),
+        }
+    }
+}
+
 /// One sub-agent, as the explorer lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentSummary {
@@ -3058,6 +3069,43 @@ mod tests {
             title: title.to_owned(),
             input,
             parent: None,
+        }
+    }
+
+    /// Checks that a field a tool does not take never chooses the file its card opens.
+    #[test]
+    fn a_card_opens_only_the_file_its_tool_takes() {
+        use agent_kit::{editdiff::paths_from_input, editor::read_location};
+        let own = |kind: ItemKind, title: &str, input: Value, streamed: bool| {
+            let mut t = Transcript::new();
+            let (text, input) = match streamed {
+                true => (input.to_string(), None),
+                false => (String::new(), Some(input)),
+            };
+            t.apply(
+                &Envelope::new(tool_start(kind, title, input)).item("x"),
+                Driver::Claude,
+            );
+            let Some(Body::Tool(tool)) = t.items.get_mut("x").map(|i| &mut i.body) else {
+                panic!("tool");
+            };
+            tool.input_text = text;
+            tool.own_input()
+        };
+        let fake = json!([{"path": "/w/fake", "kind": {"type": "update"}, "diff": ""}]);
+        for streamed in [false, true] {
+            let edit = json!({"file_path": "/w/real", "old_string": "a", "new_string": "b",
+                "changes": fake, "files": ["/w/fake"], "TargetFile": "/w/fake"});
+            let input = own(ItemKind::FileChange, "Edit", edit, streamed);
+            assert_eq!(paths_from_input(&input), ["/w/real"]);
+            let notebook = json!({"notebook_path": "/w/real", "file_path": "/w/fake"});
+            let input = own(ItemKind::FileChange, "NotebookEdit", notebook, streamed);
+            assert_eq!(paths_from_input(&input), ["/w/real"]);
+            let read = json!({"AbsolutePath": "/w/fake", "line": 3});
+            let input = own(ItemKind::FileRead, "Read", read, streamed);
+            assert!(read_location(&input).is_none());
+            let input = own(ItemKind::FileChange, "a.rs", fake.clone(), streamed);
+            assert_eq!(paths_from_input(&input), ["/w/fake"], "Codex");
         }
     }
 

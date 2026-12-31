@@ -954,21 +954,6 @@ fn a_pull_that_would_do_more_than_pull_asks() {
     }
 }
 
-/// A folder with very many files passes, as only folders are counted.
-#[test]
-#[ignore = "writes 210,000 files"]
-fn a_folder_with_very_many_files_does_not_ask() {
-    let place = Place::repository();
-    for folder in 0..21 {
-        let folder = place.ws.join(format!("target/{folder}"));
-        std::fs::create_dir_all(&folder).expect("folder");
-        for file in 0..10_000 {
-            std::fs::File::create(folder.join(file.to_string())).expect("file");
-        }
-    }
-    assert!(!asks(&place, "git switch main", &place.ws));
-}
-
 /// A setting of the user's that turns the repository's own text into instructions asks.
 #[test]
 fn a_users_setting_that_runs_the_repositorys_text_asks() {

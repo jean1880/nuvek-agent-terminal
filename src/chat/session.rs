@@ -2893,11 +2893,19 @@ impl Inner {
     }
 
     /// Returns the folder the agent itself says a request is for, never one its model wrote.
-    fn request_folder(&self, request: &str, input: &serde_json::Value) -> Option<String> {
+    fn request_folder(
+        &self,
+        request: &str,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> Option<String> {
         let adapter = self.adapter.borrow();
         match adapter.driver() {
             Driver::Claude => adapter.approval_folder(request),
-            Driver::Codex => input.get("cwd")?.as_str().map(str::to_owned),
+            Driver::Codex => ["command_execution", agent_core::codex::PERMISSIONS_TOOL]
+                .contains(&tool)
+                .then(|| input.get("cwd")?.as_str().map(str::to_owned))
+                .flatten(),
             Driver::Local => Some(self.open.borrow().cwd.clone()),
             Driver::Agy => None,
         }
@@ -2976,10 +2984,11 @@ impl Inner {
                 Some(ActionKind::Mcp) | None => (workspace, Some(open_cwd), Said::InRequest),
             },
             Driver::Codex => match (kind, asked) {
-                (Some(ActionKind::Shell), None) => (workspace, None, Said::Nowhere),
-                (_, Some(folder)) if !whole(folder) => (workspace, None, Said::Nowhere),
-                (_, Some(folder)) => (workspace, Some(folder.to_owned()), Said::InRequest),
-                (_, None) => (workspace, Some(open_cwd), Said::InRequest),
+                (Some(ActionKind::Shell), Some(folder)) if whole(folder) => {
+                    (workspace, Some(folder.to_owned()), Said::InRequest)
+                }
+                (Some(ActionKind::Shell), _) => (workspace, None, Said::Nowhere),
+                _ => (workspace, Some(open_cwd), Said::InRequest),
             },
             Driver::Local => (workspace, Some(open_cwd), Said::InRequest),
             Driver::Agy => (workspace, None, Said::Nowhere),
@@ -6259,7 +6268,7 @@ impl Inner {
         let Some((tool, input)) = input else {
             return Decision::Deny;
         };
-        let cwd = self.request_folder(request, &input);
+        let cwd = self.request_folder(request, &tool, &input);
         match self.gate_verdict(&tool, &input, cwd.as_deref()) {
             Some(GateVerdict::Deny { .. }) => Decision::Deny,
             Some(GateVerdict::AskOnly { .. }) => {
@@ -6323,7 +6332,7 @@ impl Inner {
         let Some(request) = env.request.clone() else {
             return Some(env);
         };
-        let cwd = self.request_folder(&request, input);
+        let cwd = self.request_folder(&request, tool, input);
         match self.gate_verdict(tool, input, cwd.as_deref()) {
             Some(GateVerdict::Deny { reason }) => {
                 self.deny_by_gate(env, &request, &reason);
@@ -11263,6 +11272,29 @@ pub(crate) mod tests {
             assert!(pump_until(ctx, 10, || allowed_unseen(
                 &session, &seen, &kept
             )));
+        });
+    }
+
+    /// Checks that a folder in the arguments of a Codex MCP call counts for nothing.
+    #[test]
+    fn a_folder_in_a_codex_mcp_calls_arguments_counts_for_nothing() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let adapter = Box::new(agent_core::codex::CodexAdapter::new());
+            let (session, _seen) = recording(ctx, tmp.path(), adapter);
+            let input = serde_json::json!({"command": "ls", "cwd": "/elsewhere"});
+            let own = tmp.path().to_str();
+            for (tool, asked, judged) in [
+                ("command_execution", Some("/elsewhere"), Some("/elsewhere")),
+                ("mcp__a__b", None, own),
+                ("mcp_tool", None, own),
+            ] {
+                let folder = session.inner.request_folder("r", tool, &input);
+                assert_eq!(folder.as_deref(), asked, "{tool}");
+                let action = crate::always_allow::Action::of(tool, &input);
+                let (_, cwd, _) = session.inner.rule_dirs(None, &input, action.as_ref());
+                assert_eq!(cwd.as_deref(), judged, "{tool}");
+            }
         });
     }
 

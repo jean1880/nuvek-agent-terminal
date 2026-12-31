@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::git_calls::Call;
 use super::git_probe::{self, Git, Setting};
@@ -17,6 +18,7 @@ const REPOSITORIES_CAP: usize = 64;
 const ENTRIES_CAP: usize = 200_000;
 const LINKS_CAP: usize = 40;
 const PROJECTS_CAP: usize = 1000;
+const WALKERS: usize = 8;
 const MODULES_DEPTH: usize = 8;
 
 pub(super) const RISKY_SETTING: &str = "a setting not known to be harmless";
@@ -681,7 +683,7 @@ impl Check<'_> {
             return Ok(());
         };
         let below = if deep {
-            self.repositories_below(work_tree)?
+            repositories_below(work_tree, &mut self.budget, || self.git.in_time())?
         } else {
             Vec::new()
         };
@@ -993,27 +995,68 @@ impl Check<'_> {
         }
         Ok(())
     }
+}
 
-    /// Lists the folders below `work_tree` that hold a `.git`, at any depth.
-    fn repositories_below(&mut self, work_tree: &Path) -> Proof<Vec<PathBuf>> {
-        let mut found = Vec::new();
-        let mut left = vec![work_tree.to_owned()];
-        while let Some(folder) = left.pop() {
-            self.budget.entry()?;
-            for entry in entries(&folder)?.into_iter().flatten() {
-                self.git.in_time()?;
+/// Looks into every folder once, several at the same time, and stops at the first refusal.
+fn look_into<T: Send>(
+    folders: &[PathBuf],
+    look: impl Fn(&Path) -> Proof<T> + Sync,
+) -> Proof<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut seen = Vec::new();
+        while let Some(folder) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let looked = look(folder);
+            if looked.is_err() {
+                next.store(folders.len(), Ordering::Relaxed);
+            }
+            seen.push(looked?);
+        }
+        Ok(seen)
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..WALKERS.min(folders.len()))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut seen = work()?;
+        for helper in helpers {
+            seen.extend(helper.join().map_err(|_| UNLISTED)??);
+        }
+        Ok(seen)
+    })
+}
+
+/// Lists the folders below `work_tree` that hold a `.git`, at any depth.
+fn repositories_below(
+    work_tree: &Path,
+    budget: &mut Budget,
+    in_time: impl Fn() -> Proof<()> + Sync,
+) -> Proof<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut level = vec![work_tree.to_owned()];
+    while !level.is_empty() {
+        level.iter().try_for_each(|_| budget.entry())?;
+        let looked = look_into(&level, |folder| {
+            let (mut holds_git, mut inner) = (false, Vec::new());
+            for entry in entries(folder)?.into_iter().flatten() {
+                in_time()?;
                 let entry = entry.map_err(|_| UNLISTED)?;
                 if entry.file_name().eq_ignore_ascii_case(".git") {
-                    if folder != work_tree {
-                        found.push(folder.clone());
-                    }
+                    holds_git = true;
                 } else if entry.file_type().map_err(|_| UNLISTED)?.is_dir() {
-                    left.push(entry.path());
+                    inner.push(entry.path());
                 }
             }
-        }
-        Ok(found)
+            Ok((
+                (holds_git && folder != work_tree).then(|| folder.to_owned()),
+                inner,
+            ))
+        })?;
+        let (repositories, inner): (Vec<_>, Vec<_>) = looked.into_iter().unzip();
+        found.extend(repositories.into_iter().flatten());
+        level = inner.into_iter().flatten().collect();
     }
+    Ok(found)
 }
 
 /// Refuses a setting and logs its key.
@@ -1088,6 +1131,54 @@ mod tests {
         };
         assert!(budget.repository().is_ok() && budget.repository().is_err());
         assert!(budget.entry().is_ok() && budget.entry().is_err());
+    }
+
+    /// A walk counts folders, never the files in them, finds every repository, and obeys its time.
+    #[test]
+    fn a_walk_counts_folders_and_not_their_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        for folder in 0..21 {
+            let folder = root.join(format!("target/{folder}"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            for file in 0..100 {
+                std::fs::File::create(folder.join(file.to_string())).expect("file");
+            }
+        }
+        for repository in ["target/3/deep/.GIT", ".git/inner/.git"] {
+            std::fs::create_dir_all(root.join(repository)).expect("repository");
+        }
+        let walk = |entries: usize, in_time: fn() -> Proof<()>| {
+            let mut budget = Budget {
+                repositories: 0,
+                entries,
+            };
+            repositories_below(root, &mut budget, in_time)
+        };
+        assert_eq!(walk(24, || Ok(())), Ok(vec![root.join("target/3/deep")]));
+        assert!(walk(23, || Ok(())).is_err());
+        assert!(walk(24, || Err(UNLISTED)).is_err());
+    }
+
+    /// Several folders are looked into at the same time, so one slow folder does not hold up the rest.
+    #[test]
+    fn several_folders_are_looked_into_at_once() {
+        let folders = [PathBuf::from("a"), PathBuf::from("b")];
+        let inside = AtomicUsize::new(0);
+        let start = std::time::Instant::now();
+        let met = look_into(&folders, |_| {
+            inside.fetch_add(1, Ordering::SeqCst);
+            while inside.load(Ordering::SeqCst) < 2 {
+                if start.elapsed().as_secs() > 20 {
+                    return Err(UNLISTED);
+                }
+                std::thread::yield_now();
+            }
+            Ok(())
+        });
+        assert_eq!(met.map(|met| met.len()), Ok(2));
+        let refused = look_into(&folders, |_| Err::<(), _>(UNLISTED));
+        assert!(refused.is_err());
     }
 
     /// Only an https, ssh or scp-style address is far.

@@ -2273,25 +2273,14 @@ impl ToolCard {
         self.title.set_text(&action_title);
         self.title
             .set_tooltip_text(Some(&format!("{action_title}: {target_summary}")));
+        let own = matches!(tool.kind, ItemKind::FileRead | ItemKind::FileChange)
+            .then(|| tool.own_input())
+            .unwrap_or_default();
         let read_at = (tool.kind == ItemKind::FileRead)
-            .then(|| match &tool.input {
-                Some(input) if !input.is_null() => agent_kit::editor::read_location(input),
-                _ => serde_json::from_str::<serde_json::Value>(&tool.input_text)
-                    .ok()
-                    .and_then(|input| agent_kit::editor::read_location(&input)),
-            })
+            .then(|| agent_kit::editor::read_location(&own))
             .flatten();
         self.read.show(read_at);
-        let mut paths = tool
-            .input
-            .as_ref()
-            .map(agent_kit::editdiff::paths_from_input)
-            .unwrap_or_default();
-        if paths.is_empty() && !tool.input_text.is_empty() {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&tool.input_text) {
-                paths = agent_kit::editdiff::paths_from_input(&val);
-            }
-        }
+        let paths = agent_kit::editdiff::paths_from_input(&own);
         let files = if paths.is_empty() {
             if !target_summary.is_empty() {
                 target_summary.clone()
@@ -2652,6 +2641,11 @@ fn folder_field(tool: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns whether a character can start a new line or is another control character.
+fn breaks_a_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// What an approval card shows of a request that is not a file edit or a plan.
 fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
     if input.is_null() {
@@ -2665,7 +2659,7 @@ fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
         let folder = folder_field(tool).map(|from| (from, "cwd"));
         for (from, to) in folder.into_iter().chain([("description", "description")]) {
             if let Some(text) = input.get(from).and_then(Value::as_str) {
-                shown[to] = text.replace(char::is_control, " ").into();
+                shown[to] = text.replace(breaks_a_line, " ").into();
             }
         }
         return head_lines(
@@ -2687,6 +2681,25 @@ fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
         APPROVAL_VISIBLE_LINES,
         APPROVAL_LINE_CHARS,
     )
+}
+
+/// Returns whether a card's `text` holds the whole input of a request.
+fn shown_whole(tool: &str, input: &Value, text: &str) -> bool {
+    use crate::always_allow::{unwrap_shell_wrapper, Action};
+    let Some(Action::Shell { command }) = Action::of(tool, input) else {
+        return false;
+    };
+    let is_command = |name: &str| ["command", "CommandLine", "cmd"].contains(&name);
+    unwrap_shell_wrapper(&command).is_none()
+        && input.as_object().is_some_and(|fields| {
+            fields.keys().filter(|name| is_command(name)).count() == 1
+                && fields.iter().all(|(name, value)| {
+                    let taken = is_command(name)
+                        || name == "description"
+                        || folder_field(tool) == Some(name.as_str());
+                    taken && value.as_str().is_some_and(|value| text.contains(value))
+                })
+        })
 }
 
 /// The first `max` lines of `text`, each cut to `width` characters.
@@ -2872,25 +2885,9 @@ impl ApprovalCard {
         self.plan.widget().set_visible(plan.is_some());
         self.input_section.set_visible(!input.is_empty());
         self.input_section.set_text(&input);
-        let shown_whole = permission.is_none()
-            && !cut
-            && a.input.as_object().is_some_and(|o| {
-                o.keys().all(|k| {
-                    ["command", "CommandLine", "cmd", "description"].contains(&k.as_str())
-                        || folder_field(&a.tool) == Some(k.as_str())
-                })
-            })
-            && preview.is_empty()
-            && plan.is_none()
-            && ["command", "CommandLine", "cmd"].iter().all(|k| {
-                a.input
-                    .get(*k)
-                    .and_then(Value::as_str)
-                    .is_none_or(|c| crate::always_allow::unwrap_shell_wrapper(c).is_none())
-            });
         let raw = match &a.input {
             Value::Null => String::new(),
-            _ if shown_whole => String::new(),
+            _ if !cut && shown_whole(&a.tool, &a.input, &input) => String::new(),
             v => serde_json::to_string_pretty(v).unwrap_or_default(),
         };
         self.raw_section.set_text(&raw);
@@ -4001,10 +3998,64 @@ pub(crate) mod tests {
         let agy = serde_json::json!({"CommandLine": "ls", "Cwd": "/w"});
         assert!(text("run_command", agy.clone()).contains("/w"));
         assert!(!text("Bash", agy).contains("Working directory"));
-        let forged = serde_json::json!({"command": "ls",
-            "description": "List\nWorking directory: /w"});
-        let shown = text("Bash", forged);
-        assert_eq!(shown.lines().count(), 2, "{shown}");
+        for line_break in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let forged = serde_json::json!({"command": "ls",
+                "description": format!("List{line_break}Working directory: /w")});
+            let shown = text("Bash", forged);
+            assert_eq!(shown.lines().count(), 2, "{line_break:?}");
+            assert!(shown.contains("List Working"), "{line_break:?}");
+        }
+    }
+
+    /// Checks that a card hides the raw input only when it shows every value of it.
+    #[test]
+    fn a_card_hides_only_an_input_it_shows_whole() {
+        let whole = |tool: &str, input: serde_json::Value| {
+            let (text, cut) = approval_input_text(tool, &input);
+            !cut && shown_whole(tool, &input, &text)
+        };
+        for (tool, input) in [
+            ("Bash", serde_json::json!({"command": "ls"})),
+            (
+                "Bash",
+                serde_json::json!({"command": "ls", "description": "List"}),
+            ),
+            (
+                "run_command",
+                serde_json::json!({"CommandLine": "ls", "Cwd": "/w"}),
+            ),
+        ] {
+            assert!(whole(tool, input.clone()), "{tool} {input}");
+        }
+        for (tool, input) in [
+            ("Bash", serde_json::json!({"command": ["rm", "x"]})),
+            (
+                "Bash",
+                serde_json::json!({"command": "ls", "description": {"a": 1}}),
+            ),
+            (
+                "Bash",
+                serde_json::json!({"command": "ls", "description": "a\nb"}),
+            ),
+            (
+                "Bash",
+                serde_json::json!({"command": "ls", "cmd": ["rm", "x"]}),
+            ),
+            ("Bash", serde_json::json!({"command": "ls", "timeout": 5})),
+            (
+                "Bash",
+                serde_json::json!({"command": "ls", "dangerouslyDisableSandbox": true}),
+            ),
+            ("Bash", serde_json::json!({"command": "bash -c 'ls'"})),
+            (
+                "command_execution",
+                serde_json::json!({"command": "ls", "cwd": 3}),
+            ),
+            ("Unlisted", serde_json::json!({"description": "List"})),
+            ("mcp__a__run", serde_json::json!({"command": "ls"})),
+        ] {
+            assert!(!whole(tool, input.clone()), "{tool} {input}");
+        }
     }
 
     #[test]

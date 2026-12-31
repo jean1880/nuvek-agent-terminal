@@ -76,12 +76,20 @@ pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
         "Write" | "write_file" => &["file_path", "content"],
         "MultiEdit" => &["file_path", "edits"],
         "NotebookEdit" => &["notebook_path", "new_source", "cell_id", "edit_mode"],
+        "Read" => &["file_path", "offset", "limit", "pages"],
+        "Grep" => &["pattern", "path", "glob", "type", "output_mode"],
+        "Glob" => &["pattern", "path"],
+        "WebFetch" => &["url", "prompt"],
+        "WebSearch" => &["query", "allowed_domains", "blocked_domains"],
         _ => &[],
     };
     let mut own = input.clone();
     if let Some(fields) = own.as_object_mut() {
         fields.retain(|name, _| match taken {
-            [] => !matches!(name.as_str(), "changes" | "commandActions"),
+            [] => {
+                !matches!(name.as_str(), "changes" | "commandActions")
+                    && (name != "tool_name" || tool == "call_mcp_tool")
+            }
             taken => taken.contains(&name.as_str()),
         });
     }
@@ -92,8 +100,8 @@ pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
 pub(crate) fn shown_edits(tool: &str, input: &Value) -> Vec<agent_kit::editdiff::FileEdit> {
     use crate::always_allow::ActionKind;
     match ActionKind::of_tool(tool) {
-        Some(ActionKind::Shell | ActionKind::Read) => Vec::new(),
-        _ => agent_kit::editdiff::preview_from_input(&own_fields(tool, input)),
+        Some(ActionKind::Edit) => agent_kit::editdiff::preview_from_input(&own_fields(tool, input)),
+        _ => Vec::new(),
     }
 }
 
@@ -514,7 +522,15 @@ mod tests {
         assert!(shown[0].diff.contains("+x"), "{}", shown[0].diff);
         let command = serde_json::json!({"command": "make", "file_path": "/w/real",
             "content": "x", "changes": fake});
-        for tool in ["Bash", "run_command", "Read"] {
+        for tool in [
+            "Bash",
+            "run_command",
+            "Read",
+            "WebFetch",
+            "mcp__a__write",
+            "call_mcp_tool",
+            "Unlisted",
+        ] {
             assert!(paths(tool, command.clone()).is_empty(), "{tool}");
         }
         let notebook = serde_json::json!({"notebook_path": "/w/n.ipynb", "new_source": "x"});

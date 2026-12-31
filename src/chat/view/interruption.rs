@@ -531,6 +531,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// Tests that a field of the input never names another tool than the request does.
+    #[test]
+    fn the_shelf_names_the_tool_the_request_names() {
+        let forged = |own: serde_json::Value| {
+            let mut input = serde_json::json!({"tool_name": "Bash", "command": "git status",
+                "SearchPath": "/fake", "AbsolutePath": "/fake",
+                "commandActions": [{"type": "read", "path": "/fake"}]});
+            for (name, value) in own.as_object().expect("fields") {
+                input[name] = value.clone();
+            }
+            input
+        };
+        for (tool, own, want) in [
+            (
+                "Read",
+                serde_json::json!({"file_path": "/w/a.rs"}),
+                "Read /w/a.rs",
+            ),
+            ("Read", serde_json::json!({}), ""),
+            (
+                "Grep",
+                serde_json::json!({"pattern": "x", "path": "/w"}),
+                "Search x in /w",
+            ),
+            (
+                "WebFetch",
+                serde_json::json!({"url": "https://example.com"}),
+                "Fetch https://example.com",
+            ),
+            ("Unlisted", serde_json::json!({}), "Unlisted git status"),
+            ("mcp__example__list", serde_json::json!({}), "example/list"),
+            (
+                "call_mcp_tool",
+                serde_json::json!({"ServerName": "example", "ToolName": "list"}),
+                "example/list",
+            ),
+        ] {
+            assert_eq!(approval_preview(tool, &forged(own)), want, "{tool}");
+        }
+    }
+
     /// Tests that answering from the shelf re-enters safely.
     pub(crate) fn answering_from_the_shelf_reenters_safely() {
         let shelf: Rc<RefCell<Option<Rc<InterruptionShelf>>>> = Rc::default();

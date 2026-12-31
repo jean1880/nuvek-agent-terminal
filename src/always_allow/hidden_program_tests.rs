@@ -794,3 +794,32 @@ fn measure_the_check_on_this_repository() {
         );
     }
 }
+
+/// A kept `rg` asks unless the settings file it would read is known to be harmless.
+#[test]
+fn a_kept_rg_asks_unless_its_settings_file_is_harmless() {
+    let mut place = Place::new();
+    let ws = place.ws.clone();
+    let kept = place.keep("rg one a.txt", Some("rg *"));
+    let wrapped = place.keep("env rg one a.txt", Some("env *"));
+    let direct = "env RIPGREP_CONFIG_PATH=rc rg one a.txt";
+    assert!(!place.unasked(&kept, "rg one a.txt", &ws).is_empty());
+    assert!(!place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());
+    assert!(place.unasked(&wrapped, direct, &ws).is_empty());
+    place.write("rc", "# mine\n--smart-case\n--glob=!.git/*\n");
+    place.write("runs", "--smart-case\n--hostname-bin=x\n");
+    let absolute = ws.join("rc").to_string_lossy().into_owned();
+    for (value, covered) in [
+        ("rc", true),
+        (absolute.as_str(), true),
+        ("", true),
+        ("runs", false),
+        ("missing", false),
+        (".", false),
+    ] {
+        place.env = vec![("RIPGREP_CONFIG_PATH".into(), value.into())];
+        let unasked = place.unasked(&kept, "rg one a.txt", &ws);
+        assert_eq!(!unasked.is_empty(), covered, "{value:?}");
+        assert!(place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());
+    }
+}

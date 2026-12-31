@@ -1270,7 +1270,9 @@ Architectural mandates, standards, and workflows for this codebase.
   (`always_allow/git_settings.rs`): every setting in its own files is on an allowlist, no hook
   the command may run is there, and its populated submodules pass too; anything unknown or
   unreadable asks. Add a key only when it can start no program. The user's global and system
-  settings are trusted. The check runs before the command, so a change in between is not seen.
+  settings are trusted. `rg` is matched only when the file `RIPGREP_CONFIG_PATH` names in the
+  agent's launch environment holds known options alone (`rg_settings.rs`); a value a shell
+  profile sets is not seen. The check runs before the command, so a change in between is not seen.
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its
   view. How many workers run, how many runs are open, how many starts wait and how deep a tree

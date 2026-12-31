@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod git_settings;
+mod rg_settings;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
@@ -1078,11 +1079,17 @@ impl Probe<'_> {
         *self.settled.get_or_init(|| {
             let proof = self.argv.as_deref().map_or(Ok(()), |argv| {
                 let first = argv.first().map_or("", |w| basename(w));
+                let (cwd, env) = (self.ctx.cwd, self.ctx.env);
+                let wraps = |program: &str| {
+                    WRAPPERS.contains(&first) && argv.iter().skip(1).any(|w| basename(w) == program)
+                };
                 if first == "git" {
-                    git_settings::prove(argv, self.ctx.cwd, self.ctx.env)
-                } else if WRAPPERS.contains(&first)
-                    && argv.iter().skip(1).any(|w| basename(w) == "git")
-                {
+                    git_settings::prove(argv, cwd, env)
+                } else if first == "rg" {
+                    rg_settings::prove(cwd, env)
+                } else if wraps("rg") && rg_settings::named(argv, env) {
+                    Err(git_settings::Unproved("ripgrep behind a wrapper"))
+                } else if wraps("git") {
                     Err(git_settings::Unproved("git behind a wrapper"))
                 } else {
                     Ok(())

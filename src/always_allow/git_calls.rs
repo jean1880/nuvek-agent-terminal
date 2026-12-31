@@ -45,6 +45,16 @@ const TRANSFER: &str = "-v --verbose -q --quiet --progress --no-progress --all -
 
 const FETCH: &str = "-p -t --no-tags --depth= --deepen= --unshallow --shallow-since=";
 
+const DESTROYS: &[(&str, &[&str])] = &[
+    ("reflog", &["expire", "delete", "drop", "write"]),
+    (
+        "stash",
+        &[
+            "clear", "drop", "branch", "create", "store", "save", "export", "import",
+        ],
+    ),
+];
+
 const TABLE: &[(&str, &[&str])] = &[
     (
         "status",
@@ -259,17 +269,22 @@ impl<'a> Call<'a> {
         let args: Vec<&str> = words.collect();
         let listed = |name: &str| TABLE.iter().find(|(n, _)| *n == name).map(|(_, o)| *o);
         let action = args.first().and_then(|a| listed(&format!("{sub} {a}")));
+        let shown = sub == "stash" && matches!(args.first(), Some(&("list" | "show")));
         let (options, args) = match action {
             Some(options) => (options, &args[1..]),
             None => (listed(sub).ok_or(unknown)?, &args[..]),
         };
+        let destroys = DESTROYS.iter().find(|(name, _)| *name == sub);
+        if destroys.is_some_and(|(_, words)| args.iter().any(|a| words.contains(a))) {
+            return Err(unknown);
+        }
         let plain = plain_words(options, args).ok_or(unknown)?;
         if sub == "remote" && !plain.is_empty() {
             return Err(unknown);
         }
         Ok(Self {
             dir,
-            sub,
+            sub: if shown { "log" } else { sub },
             remote: plain.first().copied(),
         })
     }
@@ -289,6 +304,11 @@ fn dashed(word: &str) -> bool {
 fn plain_words<'a>(options: &[&str], args: &[&'a str]) -> Option<Vec<&'a str>> {
     let mut plain = Vec::new();
     let mut ended = false;
+    let formats = |word: &str| FORMATS.iter().any(|f| word.starts_with(f));
+    let signed = |pair: &[&str]| formats(pair[0]) && pair.iter().any(|word| verifies(word));
+    if args.windows(2).any(signed) || args.last().is_some_and(|last| signed(&[*last])) {
+        return None;
+    }
     let mut words = args.iter().copied();
     while let Some(word) = words.next() {
         if !dashed(word) {
@@ -298,13 +318,10 @@ fn plain_words<'a>(options: &[&str], args: &[&'a str]) -> Option<Vec<&'a str>> {
         } else if word == "--" {
             ended = true;
         } else {
-            let value = if takes_next(options, word)? {
-                words.next().filter(|v| !dashed(v))?
-            } else {
-                word
-            };
-            if FORMATS.iter().any(|f| word.starts_with(f)) && verifies(value) {
-                return None;
+            if takes_next(options, word)? {
+                words
+                    .next()
+                    .filter(|value| !dashed(value) || value.starts_with("- "))?;
             }
         }
     }

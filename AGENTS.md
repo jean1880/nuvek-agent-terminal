@@ -1267,27 +1267,37 @@ Architectural mandates, standards, and workflows for this codebase.
   proves each of these.
 - **A kept approval covers no program the command does not name**: a session, Always or typed
   rule matches a `git` command only when the repository it would use is proved harmless
-  (`always_allow/git_settings.rs`): every setting in its own files is on an allowlist, no hook
-  the command may run is there, and its populated submodules pass too; anything unknown or
-  unreadable asks. Add a key only when it can start no program. The user's global and system
-  settings are trusted. `rg` is matched only when the file `RIPGREP_CONFIG_PATH` names in the
-  agent's launch environment holds known options alone (`rg_settings.rs`); a value a shell
-  profile sets is not seen. The check runs before the command, so a change in between is not seen.
-  Other agents do not run it, so no export (`permissions.toml`, Claude, Antigravity, Codex) holds
-  a rule that can start `git` or `rg`, and no prefix rule for a launcher (`WRAPPERS`, `SHELLS`);
-  behind one, a word with a quote, `\`, `$` or a backtick counts as either program
-  (`always_allow/checked_exports.rs`), except in the app's own check of a program that takes a
-  script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the names count. A
-  launch cleans the app's own Codex file and asks before it removes earlier entries from files the
-  user also writes, until each has succeeded or the user keeps the entries. Only the subcommands
-  and options in one table match (`always_allow/git_calls.rs`, checked against the installed git;
-  `=` marks one that takes the next word, `?` one that takes only an attached value): a shortened
-  or unlisted option asks, so add one only when it can name no program, no file to write and no
-  other repository. A link among a repository's files asks, a half-done merge or rebase asks
-  before a transfer or a move of HEAD, and `fetch`, `pull` and `push` need every remote written as
-  an https, ssh or scp-style `[remote]`. One check has one budget of bytes, files and
-  repositories. A card the check refuses offers neither "Allow
-  for session" nor "Always allow", and its note says why (`always_allow::asks_each_time`).
+  (`always_allow/git_settings.rs`). Git itself is asked (`git_probe.rs`): which repository it
+  uses (`rev-parse`), its settings (`config --list --show-scope --show-origin`), and its
+  submodules (`ls-files -s`), with the program and variables the call would have, never one from
+  the workspace. A question starts nothing (`asking_git_starts_nothing_a_repository_names`
+  proves it for each, so add a new one there), and has one second for the whole check; no answer
+  asks. Do not read git's files in its place: an odd one is refused instead. Every setting in the
+  repository, or in a file inside it the user's settings take in, is on an allowlist; no hook the
+  command may run is there, and its populated submodules pass too. A call that checks out files
+  (`CHECKS_OUT`), or a fetch where submodules are set up, needs every nested repository in the
+  work tree to pass; too many files asks. A `.git` file must lead to a repository that leads
+  back. Anything unknown or unreadable asks. Add a key only when it can start no program. The
+  user's global and system settings are otherwise trusted. The check runs on the main thread, a
+  few milliseconds each, because the approval gate answers in place. `rg` is matched only when
+  the file `RIPGREP_CONFIG_PATH` names in the agent's launch environment holds known options
+  alone (`rg_settings.rs`); a value a shell profile sets is not seen. The check runs before the
+  command, so a change in between is not seen. Other agents do not run it, so an export
+  (`permissions.toml`, Claude, Antigravity, Codex) holds only rules on an allowlist: plain read
+  programs (`READS`) and named steps of a build tool (`BUILDERS`, `BUILD_STEPS`,
+  `always_allow/checked_exports.rs`). In the app's own check, behind a launcher (`WRAPPERS`,
+  `SHELLS`) a word with a quote, `\`, `$` or a backtick counts as git or ripgrep, except for a
+  program that takes a script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the
+  names count. A launch cleans the app's own Codex file and asks before it removes earlier
+  entries from files the user also writes, until each has succeeded or the user keeps the
+  entries. Only the subcommands and options in one table match (`always_allow/git_calls.rs`,
+  checked against the installed git; `=` marks one that takes the next word, `?` one that takes
+  only an attached value): a shortened or unlisted option asks, so add one only when it can name
+  no program, no file to write and no other repository. A symbolic or hard link among the files
+  git writes asks, a half-done merge or rebase asks before a transfer or a move of HEAD, and
+  `fetch`, `pull` and `push` need every remote written as an https, ssh or scp-style `[remote]`.
+  A card the check refuses offers neither "Allow for session" nor "Always allow", and its note
+  says why (`always_allow::asks_each_time`).
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its
   view. How many workers run, how many runs are open, how many starts wait and how deep a tree

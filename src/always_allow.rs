@@ -10,6 +10,7 @@ use serde_json::Value;
 
 mod checked_exports;
 mod git_calls;
+mod git_probe;
 mod git_settings;
 mod rg_settings;
 
@@ -264,6 +265,29 @@ const WRAPPERS: &[&str] = &[
     "lldb",
     "firejail",
     "flatpak-spawn",
+    "run0",
+    "mawk",
+    "nawk",
+    "original-awk",
+    "tmux",
+    "screen",
+    "zellij",
+    "luajit",
+    "direnv",
+    "expect",
+    "sshpass",
+    "tclsh",
+    "dbus-run-session",
+    "xvfb-run",
+    "catchsegv",
+    "uvx",
+    "pipx",
+    "mosh",
+    "at",
+    "batch",
+    "entr",
+    "watchexec",
+    "hyperfine",
 ];
 
 const RUNNERS: &[&str] = &[
@@ -340,7 +364,10 @@ const PREFIX_GIT: &[&str] = &[
 
 /// Whether the program `name` can start any other.
 fn launches(name: &str) -> bool {
-    name.starts_with("python") || SHELLS.contains(&name) || WRAPPERS.contains(&name)
+    name.starts_with("python")
+        || name.starts_with("pypy")
+        || SHELLS.contains(&name)
+        || WRAPPERS.contains(&name)
 }
 
 /// A program that runs its own arguments as code.
@@ -1146,7 +1173,7 @@ impl Probe<'_> {
         };
         let (cwd, env) = (self.ctx.cwd, self.ctx.env);
         match argv.first().map_or("", |w| basename(w)) {
-            "git" => git_settings::prove(argv, cwd, env),
+            "git" => git_settings::prove(argv, cwd, self.ctx.workspace, env),
             "rg" => rg_settings::prove(cwd, env),
             _ if checked_exports::may_launch(argv) => {
                 Err(git_settings::Unproved("a program behind a launcher"))
@@ -2909,7 +2936,7 @@ impl Exported {
         };
         if self.withheld > 0 {
             others.push_str(&format!(
-                "; kept {} rule{} that can start git or ripgrep here",
+                "; kept {} rule{} that may start another program here",
                 self.withheld,
                 plural(self.withheld)
             ));
@@ -3269,9 +3296,9 @@ fn with_store_lock<T>(
 
 pub const EXPORT_WARNING: &str = "Export writes your global rules into permissions.toml and into \
     Claude's and Antigravity's own settings files. There they are standing grants that \
-    agent-terminal does not manage: removing a rule here does not remove it there. Rules that can \
-    start git or ripgrep are never exported, because only agent-terminal checks what their \
-    settings would run.";
+    agent-terminal does not manage: removing a rule here does not remove it there. Only rules \
+    for plain read commands and named build steps are exported. The others stay here, because \
+    only agent-terminal checks what they would start.";
 
 /// Returns `s` as a TOML basic string.
 fn toml_string(s: &str) -> String {
@@ -3498,6 +3525,9 @@ mod checked_exports_tests;
 
 #[cfg(test)]
 mod hidden_program_tests;
+
+#[cfg(test)]
+mod repository_tests;
 
 #[cfg(test)]
 mod tests {

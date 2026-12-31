@@ -115,17 +115,11 @@ fn rules_that_can_start_git_or_ripgrep_need_the_check() {
     for pattern in HELD {
         assert!(needs(pattern), "{pattern}");
     }
-    for pattern in [
-        "ls *",
-        "cargo test",
-        "sed -n 1p a",
-        "env FOO=1 ls",
-        "gitk *",
-    ] {
+    for pattern in ["ls *", "cargo test"] {
         assert!(!needs(pattern), "{pattern}");
     }
-    assert!(argv_needs_check(&["bash".to_owned()], true));
-    assert!(!argv_needs_check(&[], true));
+    assert!(argv_needs_check(&["bash".to_owned()]));
+    assert!(argv_needs_check(&[]));
 }
 
 #[test]
@@ -174,11 +168,82 @@ fn an_export_says_what_it_kept_here_and_is_then_in_sync() {
     let exported = rules.export_agent_permissions(home, sources, None);
     let summary = exported.summary();
     assert!(
-        summary.contains("kept 2 rules that can start git or ripgrep here"),
+        summary.contains("kept 2 rules that may start another program here"),
         "{summary}"
     );
     let left = rules.collect_unexported_rules(home, sources);
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// Only rules known to start nothing else, and named build steps, reach another agent.
+#[test]
+fn only_rules_known_to_be_safe_are_exported() {
+    for pattern in [
+        "find *",
+        "find . -name x",
+        "run0 *",
+        "mawk *",
+        "nawk *",
+        "tmux *",
+        "screen *",
+        "luajit *",
+        "pypy *",
+        "pypy3 *",
+        "direnv *",
+        "expect *",
+        "sshpass *",
+        "made-up *",
+        "made-up run git",
+        "sort *",
+        "cargo *",
+        "cargo run *",
+        "docker run x",
+        "uv run *",
+        "npm exec *",
+        "make git",
+        "make test git *",
+        "make -f x test",
+        "./ls *",
+        "*",
+    ] {
+        let agents = Agents::new();
+        let Ok(rule) = Rule::new("*", "run_command", pattern) else {
+            continue;
+        };
+        let rules = AlwaysRules { rules: vec![rule] };
+        let sources = std::slice::from_ref(&agents.source);
+        rules.export_agent_permissions(Some(agents.dir.path()), sources, None);
+        assert_eq!(read(&agents.source), TOML, "{pattern}");
+        assert!(allowed(&agents.claude()).is_empty(), "{pattern}");
+        assert!(allowed(&agents.agy()).is_empty(), "{pattern}");
+        let plan = rules.codex_plan(&|p| Ok(vec![format!("/usr/bin/{p}")]));
+        assert!(plan.rules.is_empty(), "{pattern}");
+    }
+    for pattern in ["ls *", "cat a", "grep -n x *", "make test *", "cargo test"] {
+        let agents = Agents::new();
+        let added = kept(&[pattern]).sync_permissions_toml(&agents.source, true);
+        assert_eq!(added.expect("toml"), 1, "{pattern}");
+    }
+}
+
+/// A Codex file that cannot be looked at is not taken for one that is missing.
+#[test]
+fn a_codex_file_that_cannot_be_looked_at_is_an_error() {
+    let agents = Agents::new();
+    assert_eq!(clean_codex_export(&agents.codex), Ok(0), "a missing file");
+    let folder = agents.codex.rules_dir();
+    agents.write(&agents.codex.export_file(), "");
+    let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+    mode(0o000).expect("mode");
+    let closed = std::fs::symlink_metadata(agents.codex.export_file()).is_err();
+    let cleaned = clean_codex_export(&agents.codex);
+    let store = agents.store("ls *");
+    let asked = agents.launch(&store, Ok(()));
+    mode(0o700).expect("mode");
+    if closed {
+        assert!(cleaned.is_err(), "{cleaned:?}");
+        assert!(asked.is_none() && !exports_reviewed(&store));
+    }
 }
 
 /// Entries in the user's own files are never removed without an answer.

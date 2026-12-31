@@ -20,7 +20,7 @@ fn shell(command: &str) -> Action {
 }
 
 /// Whether `program` can be started here.
-fn installed(program: &str) -> bool {
+pub(super) fn installed(program: &str) -> bool {
     Command::new(program)
         .arg("--version")
         .stdout(Stdio::null())
@@ -30,16 +30,16 @@ fn installed(program: &str) -> bool {
 }
 
 /// The approvals kept for one harmless command.
-struct Kept {
+pub(super) struct Kept {
     session: AlwaysRules,
     saved: RefCell<Option<StoreCache>>,
 }
 
 /// A workspace with its own home and a program that leaves a marker when it runs.
-struct Place {
+pub(super) struct Place {
     _tmp: tempfile::TempDir,
-    root: PathBuf,
-    ws: PathBuf,
+    pub root: PathBuf,
+    pub ws: PathBuf,
     env: Vec<(String, String)>,
 }
 
@@ -51,12 +51,13 @@ impl Place {
         for dir in [&ws, &root.join("home")] {
             std::fs::create_dir_all(dir).expect("dir");
         }
-        let place = Self {
+        let mut place = Self {
             _tmp: tmp,
             root,
             ws,
             env: Vec::new(),
         };
+        place.env = place.own_env();
         let script = format!(
             "#!/bin/sh\n: > '{}'\necho hidden\n",
             place.marker().display()
@@ -69,7 +70,7 @@ impl Place {
     }
 
     /// A [`Place`] whose workspace is a repository with two commits.
-    fn repository() -> Self {
+    pub fn repository() -> Self {
         let place = Self::new();
         place.git(&["init", "-q", "-b", "main"]);
         place.git(&["config", "user.name", "t"]);
@@ -82,19 +83,39 @@ impl Place {
         place
     }
 
-    fn marker(&self) -> PathBuf {
+    /// The variables that keep the settings of the account running the tests out.
+    fn own_env(&self) -> Vec<(String, String)> {
+        let home = self.root.join("home").to_string_lossy().into_owned();
+        vec![
+            ("XDG_CONFIG_HOME".into(), format!("{home}/.config")),
+            ("HOME".into(), home),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+    }
+
+    pub fn variables(&self) -> &[(String, String)] {
+        &self.env
+    }
+
+    /// Sets one variable of the agent, in place of any set before.
+    pub fn set(&mut self, name: &str, value: &str) {
+        self.env = self.own_env();
+        self.env.push((name.to_owned(), value.to_owned()));
+    }
+
+    pub fn marker(&self) -> PathBuf {
         self.root.join("marker")
     }
 
-    fn program(&self) -> PathBuf {
+    pub fn program(&self) -> PathBuf {
         self.root.join("hidden")
     }
 
-    fn program_text(&self) -> String {
+    pub fn program_text(&self) -> String {
         self.program().to_string_lossy().into_owned()
     }
 
-    fn write(&self, name: &str, text: &str) {
+    pub fn write(&self, name: &str, text: &str) {
         std::fs::write(self.ws.join(name), text).expect(name);
     }
 
@@ -105,7 +126,6 @@ impl Place {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.root.join("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("LC_ALL", "C")
@@ -115,7 +135,7 @@ impl Place {
     }
 
     /// Runs a setup `git` call and returns what it printed.
-    fn git(&self, args: &[&str]) -> String {
+    pub fn git(&self, args: &[&str]) -> String {
         let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
         let out = self.command(&argv, &self.ws).output().expect("git");
         assert!(
@@ -126,12 +146,12 @@ impl Place {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    fn config(&self, key: &str, value: &str) {
+    pub fn config(&self, key: &str, value: &str) {
         self.git(&["config", key, value]);
     }
 
     /// Runs `command` for real in `cwd` and returns whether the marker appeared.
-    fn marks(&self, command: &str, cwd: &Path) -> bool {
+    pub fn marks(&self, command: &str, cwd: &Path) -> bool {
         let _ = std::fs::remove_file(self.marker());
         let argv = command_tokens(command).expect(command);
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -140,7 +160,7 @@ impl Place {
     }
 
     /// Keeps `first` for the session and always, or the typed `pattern` in its place.
-    fn keep(&self, first: &str, pattern: Option<&str>) -> Kept {
+    pub fn keep(&self, first: &str, pattern: Option<&str>) -> Kept {
         let cwd = self.ws.to_string_lossy().into_owned();
         let ctx = self.ctx(&cwd);
         let rule = |scope| {
@@ -204,7 +224,7 @@ impl Place {
     }
 
     /// The kinds of kept approval that let `command` run in `cwd` with no card.
-    fn unasked(&self, kept: &Kept, command: &str, cwd: &Path) -> Vec<&'static str> {
+    pub fn unasked(&self, kept: &Kept, command: &str, cwd: &Path) -> Vec<&'static str> {
         let cwd = cwd.to_string_lossy().into_owned();
         let ctx = self.ctx(&cwd);
         let action = shell(command);
@@ -551,7 +571,7 @@ fn a_kept_git_read_never_trusts_a_plain_folder_laid_out_as_a_repository() {
 }
 
 /// Asserts whether a kept `git status` covers one made in `folder`.
-fn assert_status(place: &Place, folder: &Path, covered: bool, why: &str) {
+pub(super) fn assert_status(place: &Place, folder: &Path, covered: bool, why: &str) {
     let kept = place.keep("git status", Some("git *"));
     let unasked = place.unasked(&kept, "git status", folder);
     assert_eq!(!unasked.is_empty(), covered, "{why}: {unasked:?}");
@@ -598,7 +618,7 @@ fn ordinary_repositories_keep_their_approvals() {
     place.git(&add);
     assert_status(&place, &below("holder"), true, "a plain submodule");
     assert_status(&place, &below("holder/lib"), true, "inside the submodule");
-    for (version, covered) in [("3", true), ("4", false)] {
+    for (version, covered) in [("3", true), ("4", true)] {
         place.git(&["-C", "holder", "update-index", "--index-version", version]);
         assert_status(&place, &below("holder"), covered, "another index version");
     }
@@ -768,7 +788,7 @@ fn a_git_call_that_cannot_be_resolved_asks() {
         ("GIT_AUTHOR_NAME", "x", true),
         ("PAGER", "x", true),
     ] {
-        place.env = vec![(name.into(), value.into())];
+        place.set(name, value);
         let unasked = place.unasked(&kept, "git status", &ws);
         assert_eq!(!unasked.is_empty(), covered, "{name}={value}");
     }
@@ -890,7 +910,13 @@ fn a_kept_transfer_reaches_only_far_remotes() {
             ("remote.origin.pushurl", "./evil"),
             ("core.alternateRefsCommand", "./pwn"),
         ] {
-            assert!(!covered(&[far[0], (key, value)], call), "{call} {key}");
+            let unread = call.ends_with("origin main")
+                && matches!(
+                    key,
+                    "branch.main.remote" | "branch.main.pushRemote" | "remote.pushDefault"
+                );
+            let matched = covered(&[far[0], (key, value)], call);
+            assert_eq!(matched, unread, "{call} {key}");
         }
         assert!(
             covered(&[far[0], ("branch.main.remote", "origin")], call),
@@ -1010,11 +1036,11 @@ fn a_launcher_never_hides_git_or_ripgrep() {
     }
     for program in WRAPPERS.iter().chain(SHELLS) {
         let argv = [(*program).to_owned()];
-        assert!(checked_exports::argv_needs_check(&argv, true), "{program}");
+        assert!(checked_exports::argv_needs_check(&argv), "{program}");
     }
     for word in ["g''it status", r"g\it status", "$X status", "`x` status"] {
         let escaped = ["sh", "-c", word].map(str::to_owned);
-        assert!(checked_exports::argv_needs_check(&escaped, false), "{word}");
+        assert!(checked_exports::argv_needs_check(&escaped), "{word}");
     }
 }
 
@@ -1056,24 +1082,38 @@ fn daily_commands_keep_their_approvals() {
     }
     let script = ["awk", "{print $1}", "a.txt"].map(str::to_owned);
     assert!(!checked_exports::may_launch(&script));
-    assert!(checked_exports::argv_needs_check(&script, false));
+    assert!(checked_exports::argv_needs_check(&script));
 }
 
 /// Prints what one check costs on this project's own repository.
 #[test]
 #[ignore = "a measurement"]
 fn measure_the_check_on_this_repository() {
-    let here = env!("CARGO_MANIFEST_DIR");
-    for command in ["git status", "git log"] {
+    let here = std::env::var("MEASURED_REPOSITORY");
+    let here = here.as_deref().unwrap_or(env!("CARGO_MANIFEST_DIR"));
+    for command in [
+        "git log",
+        "git status",
+        "git commit -m x",
+        "git push",
+        "git fetch",
+        "git pull",
+        "git switch main",
+    ] {
         let argv = command_tokens(command).expect("argv");
         let start = std::time::Instant::now();
-        for _ in 0..200 {
-            let _ = std::hint::black_box(git_settings::prove(&argv, Some(here), &[]));
+        for _ in 0..20 {
+            let _ = std::hint::black_box(git_settings::prove(
+                &argv,
+                Some(here),
+                Path::new("/nowhere"),
+                &[],
+            ));
         }
         println!(
             "{command}: {:?} a check, {:?}",
-            start.elapsed() / 200,
-            git_settings::prove(&argv, Some(here), &[])
+            start.elapsed() / 20,
+            git_settings::prove(&argv, Some(here), Path::new("/nowhere"), &[])
         );
     }
 }
@@ -1098,7 +1138,7 @@ fn a_kept_rg_asks_unless_its_settings_file_is_harmless() {
         ("missing", false),
         (".", false),
     ] {
-        place.env = vec![("RIPGREP_CONFIG_PATH".into(), value.into())];
+        place.set("RIPGREP_CONFIG_PATH", value);
         let unasked = place.unasked(&kept, "rg one a.txt", &ws);
         assert_eq!(!unasked.is_empty(), covered, "{value:?}");
         assert!(place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());

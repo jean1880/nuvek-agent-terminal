@@ -13,7 +13,55 @@ const QUOTING: &[char] = &['\'', '"', '\\', '$', '`'];
 
 const OWN_LANGUAGE: &[&str] = &[
     "awk", "gawk", "sed", "node", "nodejs", "ruby", "perl", "php", "lua", "deno", "bun", "tsx",
-    "ts-node", "python", "python3",
+    "ts-node", "python", "python3", "mawk", "nawk", "luajit", "pypy", "pypy3", "expect",
+];
+
+const READS: &[&str] = &[
+    "basename",
+    "cat",
+    "cksum",
+    "cmp",
+    "comm",
+    "cut",
+    "date",
+    "df",
+    "dirname",
+    "du",
+    "echo",
+    "false",
+    "grep",
+    "head",
+    "hostname",
+    "id",
+    "jq",
+    "ls",
+    "md5sum",
+    "nl",
+    "nproc",
+    "od",
+    "paste",
+    "printf",
+    "pwd",
+    "readlink",
+    "realpath",
+    "seq",
+    "sha256sum",
+    "stat",
+    "tac",
+    "tail",
+    "test",
+    "tr",
+    "true",
+    "uname",
+    "wc",
+    "which",
+    "whoami",
+];
+
+const BUILDERS: &[&str] = &["make", "cargo", "npm", "pnpm", "yarn", "go", "just", "task"];
+
+const BUILD_STEPS: &[&str] = &[
+    "test", "check", "build", "clippy", "lint", "fmt", "format", "doc", "bench", "vet", "clean",
 ];
 
 /// Whether `word` holds git or ripgrep as a word.
@@ -36,23 +84,22 @@ pub(super) fn may_launch(argv: &[String]) -> bool {
     })
 }
 
-/// Whether a rule for `argv` holds only while the app checks each command's settings.
-pub(super) fn argv_needs_check(argv: &[String], prefix: bool) -> bool {
+/// Whether a rule for `argv` is not known to be safe in an agent that checks nothing more.
+pub(super) fn argv_needs_check(argv: &[String]) -> bool {
     let Some((first, rest)) = argv.split_first() else {
-        return false;
+        return true;
     };
-    let first = basename(first);
-    CHECKED.contains(&first)
-        || (launches(first)
-            && (prefix
-                || rest
-                    .iter()
-                    .any(|word| names(word) || word.contains(QUOTING))))
+    let step = rest
+        .first()
+        .is_some_and(|step| BUILD_STEPS.contains(&step.as_str()));
+    let plain = |word: &String| !names(word) && !word.contains(QUOTING);
+    let builds = BUILDERS.contains(&first.as_str()) && step && rest.iter().all(plain);
+    !(READS.contains(&first.as_str()) || builds)
 }
 
-/// Whether `rule` holds only while the app checks each command's settings.
+/// Whether `rule` is not known to be safe in an agent that checks nothing more.
 pub(super) fn needs_check(rule: &Rule) -> bool {
-    matches!(&rule.target, Target::Argv { argv, prefix } if argv_needs_check(argv, *prefix))
+    matches!(&rule.target, Target::Argv { argv, .. } if argv_needs_check(argv))
 }
 
 /// The `permissions.toml` array and entry of `rule`.
@@ -199,10 +246,11 @@ fn remember(store: &Path, name: &str) {
 
 /// Asks whether to remove `found`, file by file.
 pub(super) fn earlier_exports_question(found: &[EarlierExport]) -> String {
-    let mut out = "These entries let other agents start git or ripgrep without asking. An earlier \
-                   version of agent-terminal may have exported them, or you may have written them \
-                   yourself."
-        .to_owned();
+    let mut out =
+        "These entries let other agents run commands without asking that may start another \
+                   program, such as git or ripgrep. An earlier version of agent-terminal may have \
+                   exported them, or you may have written them yourself."
+            .to_owned();
     for export in found {
         out.push_str(&format!("\n\n{}", tilde(&export.file)));
         for entry in export.entries.iter().take(SHOWN_ENTRIES) {
@@ -278,8 +326,10 @@ fn without_lines(text: &str, entries: &[String]) -> String {
 /// Rewrites the app's own Codex file without the rules that need the app's check.
 pub(super) fn clean_codex_export(target: &CodexTarget) -> Result<usize, String> {
     let file = target.export_file();
-    if std::fs::symlink_metadata(&file).is_err() {
-        return Ok(0);
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{} cannot be read: {e}", tilde(&file))),
     }
     let parsed = codex_rules::parse(&read_bounded(&file, CODEX_FILE_CAP, false)?);
     let foreign = parsed
@@ -293,7 +343,7 @@ pub(super) fn clean_codex_export(target: &CodexTarget) -> Result<usize, String> 
         .rules
         .into_iter()
         .flat_map(|r| r.patterns)
-        .partition(|pattern| argv_needs_check(pattern, true));
+        .partition(|pattern| argv_needs_check(pattern));
     if removed.is_empty() {
         return Ok(0);
     }
@@ -310,7 +360,7 @@ pub(super) fn clean_codex_export(target: &CodexTarget) -> Result<usize, String> 
 }
 
 impl AlwaysRules {
-    /// The global rules an export leaves out because only the app checks their commands.
+    /// The global rules an export leaves out because they may start another program.
     pub(super) fn withheld(&self) -> impl Iterator<Item = &Rule> {
         self.rules
             .iter()

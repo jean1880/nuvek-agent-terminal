@@ -3370,6 +3370,9 @@ pub fn path() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod hidden_program_tests;
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

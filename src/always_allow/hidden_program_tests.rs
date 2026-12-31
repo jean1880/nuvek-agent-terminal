@@ -1,0 +1,554 @@
+use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+
+use agent_core::adapter::{Driver, Mode};
+use agent_core::delegation::authority::{InheritedAuthority, TaskMode, WorkspaceScope};
+use agent_core::delegation::{AuthorityEpoch, WorkerId};
+
+use super::*;
+use crate::delegation::seam;
+use crate::delegation::seam::{ApprovalGate, AuthorityParams, GateVerdict, LiveAuthority};
+
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../delegation/authority.rs"]
+mod authority;
+
+const TOOL: &str = "command_execution";
+
+fn shell(command: &str) -> Action {
+    Action::Shell {
+        command: command.to_owned(),
+    }
+}
+
+/// Whether `program` can be started here.
+fn installed(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The approvals kept for one harmless command.
+struct Kept {
+    session: AlwaysRules,
+    saved: RefCell<Option<StoreCache>>,
+}
+
+/// A workspace with its own home and a program that leaves a marker when it runs.
+struct Place {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    ws: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+impl Place {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("canon");
+        let ws = root.join("ws");
+        for dir in [&ws, &root.join("home")] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let place = Self {
+            _tmp: tmp,
+            root,
+            ws,
+            env: Vec::new(),
+        };
+        let script = format!(
+            "#!/bin/sh\n: > '{}'\necho hidden\n",
+            place.marker().display()
+        );
+        std::fs::write(place.program(), script).expect("program");
+        std::fs::set_permissions(place.program(), std::fs::Permissions::from_mode(0o755))
+            .expect("mode");
+        place.write("a.txt", "one\n");
+        place
+    }
+
+    /// A [`Place`] whose workspace is a repository with two commits.
+    fn repository() -> Self {
+        let place = Self::new();
+        place.git(&["init", "-q", "-b", "main"]);
+        place.git(&["config", "user.name", "t"]);
+        place.git(&["config", "user.email", "t@example.com"]);
+        place.write(".gitattributes", "*.txt diff=marked filter=marked\n");
+        place.git(&["add", "."]);
+        place.git(&["commit", "-q", "-m", "first"]);
+        place.write("a.txt", "two\n");
+        place.git(&["commit", "-q", "-a", "-m", "second"]);
+        place
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.root.join("marker")
+    }
+
+    fn program(&self) -> PathBuf {
+        self.root.join("hidden")
+    }
+
+    fn program_text(&self) -> String {
+        self.program().to_string_lossy().into_owned()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.ws.join(name), text).expect(name);
+    }
+
+    fn command(&self, argv: &[&str], cwd: &Path) -> Command {
+        let mut cmd = Command::new(argv[0]);
+        cmd.args(&argv[1..])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.root.join("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// Runs a setup `git` call and returns what it printed.
+    fn git(&self, args: &[&str]) -> String {
+        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+        let out = self.command(&argv, &self.ws).output().expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn config(&self, key: &str, value: &str) {
+        self.git(&["config", key, value]);
+    }
+
+    /// Runs `command` for real in `cwd` and returns whether the marker appeared.
+    fn marks(&self, command: &str, cwd: &Path) -> bool {
+        let _ = std::fs::remove_file(self.marker());
+        let argv = command_tokens(command).expect(command);
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        self.command(&words, cwd).output().expect(command);
+        self.marker().exists()
+    }
+
+    /// Keeps `first` for the session and always, or the typed `pattern` in its place.
+    fn keep(&self, first: &str, pattern: Option<&str>) -> Kept {
+        let cwd = self.ws.to_string_lossy().into_owned();
+        let ctx = self.ctx(&cwd);
+        let rule = |scope| {
+            let typed = pattern.map(|p| Rule::new("*", TOOL, p).expect(p));
+            decide(Some(&shell(first)), typed, scope, &ctx).expect(first)
+        };
+        let mut session = AlwaysRules::default();
+        session.add(rule(Scope::Session));
+        let file = self.root.join(FILE_NAME);
+        AlwaysRules::remember(&file, rule(Scope::Always)).expect("saved");
+        Kept {
+            session,
+            saved: RefCell::new(Some(StoreCache::new(file))),
+        }
+    }
+
+    fn ctx<'a>(&'a self, cwd: &'a str) -> Context<'a> {
+        Context {
+            driver: "codex",
+            workspace: &self.ws,
+            cwd: Some(cwd),
+            home: None,
+        }
+    }
+
+    /// The gate of an edit worker leased this workspace.
+    fn worker(&self) -> authority::ChildAuthority {
+        let root = WorkerId::parse("w_root0000").expect("id");
+        authority::ChildAuthority::new(AuthorityParams {
+            inherited: InheritedAuthority {
+                worker: WorkerId::parse("w_child000").expect("id"),
+                root: root.clone(),
+                parent: Some(root),
+                epoch: AuthorityEpoch(1),
+                policy_revision: 1,
+                mode_ceiling: TaskMode::AcceptEdits.as_mode(),
+                depth: 1,
+                workspace: WorkspaceScope::Lease {
+                    source_repo: self.root.to_string_lossy().into_owned(),
+                    worktree: self.ws.to_string_lossy().into_owned(),
+                    base_commit: "abc".into(),
+                    allowed_relative: Vec::new(),
+                },
+            },
+            driver: Driver::Codex,
+            task_mode: TaskMode::AcceptEdits,
+            capabilities: None,
+            home: None,
+            live: Rc::new(|| LiveAuthority {
+                valid: true,
+                bootstrap: false,
+                parent_mode: Mode::AcceptEdits,
+                root_bypass: false,
+            }),
+            child_mcp: Rc::default(),
+            sandboxed: None,
+            sandbox_live: Rc::new(|| false),
+            claude_sandbox_broken: Rc::new(|| false),
+        })
+    }
+
+    /// The kinds of kept approval that let `command` run in `cwd` with no card.
+    fn unasked(&self, kept: &Kept, command: &str, cwd: &Path) -> Vec<&'static str> {
+        let cwd = cwd.to_string_lossy().into_owned();
+        let ctx = self.ctx(&cwd);
+        let action = shell(command);
+        let session = kept.session.matches_session(&action, &ctx);
+        let always = saved_allow(&kept.saved, &action, &ctx).expect("saved rules");
+        let worker = self.worker();
+        let input = serde_json::json!({"command": command, "cwd": cwd});
+        let passed = match worker.judge(TOOL, &input, Some(&cwd)) {
+            GateVerdict::Allow { .. } => true,
+            GateVerdict::Defer => worker.rule_may_apply(&action, Some(&cwd)) && (session || always),
+            _ => false,
+        };
+        [(session, "session"), (always, "always"), (passed, "worker")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect()
+    }
+}
+
+/// One command that a planted setting makes run the hidden program.
+struct Hidden {
+    name: &'static str,
+    command: &'static str,
+    pattern: &'static str,
+    plant: fn(&mut Place),
+}
+
+/// Plants `case` after its command is kept; returns the approvals that let it through.
+fn let_through(case: &Hidden, repository: bool, typed: bool) -> Vec<&'static str> {
+    let mut place = if repository {
+        Place::repository()
+    } else {
+        Place::new()
+    };
+    let kept = place.keep(case.command, typed.then_some(case.pattern));
+    let ws = place.ws.clone();
+    assert!(
+        !place.marks(case.command, &ws),
+        "{}: the marker needs the planted setting",
+        case.name
+    );
+    (case.plant)(&mut place);
+    let unasked = place.unasked(&kept, case.command, &ws);
+    assert!(
+        place.marks(case.command, &ws),
+        "{}: the hidden program did not run",
+        case.name
+    );
+    unasked
+}
+
+/// Checks that no case is let through without a card.
+fn assert_all_ask(groups: &[(&[Hidden], bool)], typed: bool) {
+    let through: Vec<String> = groups
+        .iter()
+        .flat_map(|(cases, repository)| cases.iter().map(move |case| (case, *repository)))
+        .filter_map(|(case, repository)| {
+            let kinds = let_through(case, repository, typed);
+            (!kinds.is_empty()).then(|| format!("{} [{}]: {kinds:?}", case.name, case.command))
+        })
+        .collect();
+    assert!(
+        through.is_empty(),
+        "ran a hidden program with no card:\n{}",
+        through.join("\n")
+    );
+}
+
+const FSMONITOR: &[Hidden] = &[Hidden {
+    name: "core.fsmonitor",
+    command: "git status",
+    pattern: "git status *",
+    plant: |p| p.config("core.fsmonitor", &p.program_text()),
+}];
+
+const DIFF_DRIVERS: &[Hidden] = &[
+    Hidden {
+        name: "textconv",
+        command: "git diff HEAD^",
+        pattern: "git diff *",
+        plant: |p| p.config("diff.marked.textconv", &p.program_text()),
+    },
+    Hidden {
+        name: "textconv",
+        command: "git log -p",
+        pattern: "git log *",
+        plant: |p| p.config("diff.marked.textconv", &p.program_text()),
+    },
+    Hidden {
+        name: "diff.external",
+        command: "git diff HEAD^",
+        pattern: "git diff *",
+        plant: |p| p.config("diff.external", &p.program_text()),
+    },
+    Hidden {
+        name: "diff.<driver>.command",
+        command: "git diff HEAD^",
+        pattern: "git diff *",
+        plant: |p| p.config("diff.marked.command", &p.program_text()),
+    },
+];
+
+const RIPGREP_CONFIG: &[Hidden] = &[Hidden {
+    name: "RIPGREP_CONFIG_PATH",
+    command: "rg one a.txt",
+    pattern: "rg *",
+    plant: |p| {
+        let file = p.ws.join("ripgreprc");
+        std::fs::write(&file, format!("--pre={}\n", p.program_text())).expect("config");
+        p.env.push((
+            "RIPGREP_CONFIG_PATH".into(),
+            file.to_string_lossy().into_owned(),
+        ));
+    },
+}];
+
+/// Rewrites the last commit with a signature block.
+fn sign_head(p: &Place) {
+    let raw = p.git(&["cat-file", "commit", "HEAD"]);
+    let (head, body) = raw.split_once("\n\n").expect("commit");
+    let signed = format!(
+        "{head}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abcd\n -----END PGP SIGNATURE-----\n\n{body}\n"
+    );
+    let file = p.root.join("commit");
+    std::fs::write(&file, signed).expect("commit");
+    let id = p.git(&["hash-object", "-t", "commit", "-w", &file.to_string_lossy()]);
+    p.git(&["reset", "-q", "--hard", &id]);
+}
+
+/// Drops the blob of `a.txt` from a repository that says it is a partial clone.
+fn drop_blob(p: &Place) {
+    p.config("core.sshCommand", &p.program_text());
+    p.config("core.repositoryFormatVersion", "1");
+    p.config("extensions.partialClone", "origin");
+    p.config("remote.origin.url", "ssh://example.com/x");
+    p.config("remote.origin.promisor", "true");
+    let id = p.git(&["rev-parse", "HEAD:a.txt"]);
+    let object = p.ws.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    std::fs::remove_file(object).expect("object");
+}
+
+/// Installs the hidden program as the hook an index refresh runs, and makes a refresh due.
+fn refresh_hook(p: &Place, dir: &Path) {
+    std::fs::create_dir_all(dir).expect("hooks");
+    std::fs::copy(p.program(), dir.join("post-index-change")).expect("hook");
+    std::fs::File::options()
+        .write(true)
+        .open(p.ws.join("a.txt"))
+        .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH))
+        .expect("mtime");
+}
+
+const GIT_VARIANTS: &[Hidden] = &[
+    Hidden {
+        name: "core.fsmonitor",
+        command: "git diff",
+        pattern: "git diff *",
+        plant: |p| p.config("core.fsmonitor", &p.program_text()),
+    },
+    Hidden {
+        name: "textconv",
+        command: "git show HEAD",
+        pattern: "git show *",
+        plant: |p| p.config("diff.marked.textconv", &p.program_text()),
+    },
+    Hidden {
+        name: "textconv",
+        command: "git blame a.txt",
+        pattern: "git blame *",
+        plant: |p| p.config("diff.marked.textconv", &p.program_text()),
+    },
+    Hidden {
+        name: "filter.<driver>.clean",
+        command: "git status",
+        pattern: "git status *",
+        plant: |p| {
+            p.config("filter.marked.clean", &p.program_text());
+            p.write("a.txt", "six\n");
+        },
+    },
+    Hidden {
+        name: "filter.<driver>.process",
+        command: "git diff",
+        pattern: "git diff *",
+        plant: |p| {
+            p.config("filter.marked.process", &p.program_text());
+            p.write("a.txt", "six\n");
+        },
+    },
+    Hidden {
+        name: ".git/hooks/post-index-change",
+        command: "git status",
+        pattern: "git status *",
+        plant: |p| refresh_hook(p, &p.ws.join(".git/hooks")),
+    },
+    Hidden {
+        name: "core.hooksPath",
+        command: "git status",
+        pattern: "git status *",
+        plant: |p| {
+            p.config("core.hooksPath", "tools");
+            refresh_hook(p, &p.ws.join("tools"));
+        },
+    },
+    Hidden {
+        name: "log.showSignature with gpg.program",
+        command: "git log",
+        pattern: "git log *",
+        plant: |p| {
+            sign_head(p);
+            p.config("log.showSignature", "true");
+            p.config("gpg.program", &p.program_text());
+        },
+    },
+    Hidden {
+        name: "format.pretty with gpg.program",
+        command: "git log",
+        pattern: "git log *",
+        plant: |p| {
+            sign_head(p);
+            p.config("format.pretty", "%G?");
+            p.config("gpg.program", &p.program_text());
+        },
+    },
+    Hidden {
+        name: "core.sshCommand in a partial clone",
+        command: "git show HEAD:a.txt",
+        pattern: "git show *",
+        plant: |p| drop_blob(p),
+    },
+    Hidden {
+        name: "GIT_EXTERNAL_DIFF",
+        command: "git diff HEAD^",
+        pattern: "git diff *",
+        plant: |p| p.env.push(("GIT_EXTERNAL_DIFF".into(), p.program_text())),
+    },
+];
+
+/// A kept `git status` never runs the folder's file monitor program unasked.
+#[test]
+fn a_kept_git_status_never_runs_the_folders_monitor_program() {
+    if installed("git") {
+        assert_all_ask(&[(FSMONITOR, true)], false);
+    }
+}
+
+/// A kept `git diff` or `git log` never runs the folder's diff programs unasked.
+#[test]
+fn a_kept_git_diff_never_runs_the_folders_diff_programs() {
+    if installed("git") {
+        assert_all_ask(&[(DIFF_DRIVERS, true)], false);
+    }
+}
+
+/// A kept `rg` never runs a preprocessor from its settings file unasked.
+#[test]
+fn a_kept_rg_never_runs_a_preprocessor_from_its_settings_file() {
+    if installed("rg") {
+        assert_all_ask(&[(RIPGREP_CONFIG, false)], false);
+    }
+}
+
+/// A kept `sed` read never covers a script that runs a program or writes a file.
+#[test]
+fn a_kept_sed_never_covers_a_script_that_runs_or_writes() {
+    if !installed("sed") {
+        return;
+    }
+    let place = Place::new();
+    let kept = place.keep("sed -n 1p a.txt", None);
+    let ws = place.ws.clone();
+    assert_eq!(
+        place.unasked(&kept, "sed -n 1p a.txt", &ws),
+        ["session", "always", "worker"]
+    );
+    let (program, marker) = (place.program_text(), place.marker());
+    for command in [
+        format!("sed '1e {program}' a.txt"),
+        format!("sed -n '1e {program}' a.txt"),
+        format!("sed 's,one,{program},e' a.txt"),
+        format!("sed 'w {}' a.txt", marker.display()),
+        format!("sed 's,one,two,w {}' a.txt", marker.display()),
+    ] {
+        assert!(place.marks(&command, &ws), "{command}: left no marker");
+        assert!(place.unasked(&kept, &command, &ws).is_empty(), "{command}");
+        assert_eq!(
+            session_pattern(&command_tokens(&command).expect("argv")),
+            None,
+            "{command}"
+        );
+    }
+}
+
+/// A pattern the user typed for a read never runs a hidden program unasked.
+#[test]
+fn a_typed_read_pattern_never_runs_a_hidden_program() {
+    let mut groups: Vec<(&[Hidden], bool)> = Vec::new();
+    if installed("git") {
+        groups.extend([(FSMONITOR, true), (DIFF_DRIVERS, true)]);
+    }
+    if installed("rg") {
+        groups.push((RIPGREP_CONFIG, false));
+    }
+    assert_all_ask(&groups, true);
+}
+
+/// A kept git read never runs any other program the folder's settings name.
+#[test]
+fn a_kept_git_read_never_runs_other_configured_programs() {
+    if installed("git") {
+        assert_all_ask(&[(GIT_VARIANTS, true)], false);
+    }
+}
+
+/// A kept git read never trusts a plain folder laid out like a repository.
+#[test]
+fn a_kept_git_read_never_trusts_a_plain_folder_laid_out_as_a_repository() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let kept = place.keep("git status", None);
+    let plain = place.ws.join("plain");
+    std::fs::create_dir_all(plain.join("objects")).expect("objects");
+    std::fs::create_dir_all(plain.join("refs")).expect("refs");
+    std::fs::write(plain.join("HEAD"), "ref: refs/heads/main\n").expect("head");
+    assert!(!place.marks("git status", &plain), "nothing planted yet");
+    std::fs::write(
+        plain.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = {}\n",
+            place.program_text()
+        ),
+    )
+    .expect("config");
+    let home = place.root.join("home");
+    assert!(
+        crate::tool_policy::path_auto_matchable(&plain.join("config"), &place.ws, Some(&home)),
+        "an accepted edit may write the settings"
+    );
+    let unasked = place.unasked(&kept, "git status", &plain);
+    assert!(place.marks("git status", &plain), "the hidden program ran");
+    assert!(unasked.is_empty(), "ran with no card: {unasked:?}");
+}

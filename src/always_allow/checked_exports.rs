@@ -8,15 +8,32 @@ const ASKED_FILE: &str = "approval-exports-checked";
 
 const SHOWN_ENTRIES: usize = 12;
 
-/// Whether `word` may start git or ripgrep when a launcher is given it.
-fn may_name(word: &str) -> bool {
-    word.contains(['\'', '"', '\\', '$', '`'])
-        || word
-            .split(|c: char| c.is_whitespace() || c == '=' || SHELL_SYNTAX.contains(&c))
-            .any(|part| {
-                CHECKED.contains(&basename(part))
-                    || (part.starts_with('-') && CHECKED.iter().any(|p| part.ends_with(p)))
-            })
+const QUOTING: &[char] = &['\'', '"', '\\', '$', '`'];
+
+const OWN_LANGUAGE: &[&str] = &[
+    "awk", "gawk", "sed", "node", "nodejs", "ruby", "perl", "php", "lua", "deno", "bun", "tsx",
+    "ts-node",
+];
+
+/// Whether `word` holds git or ripgrep as a word.
+fn names(word: &str) -> bool {
+    word.split(|c: char| {
+        c.is_whitespace() || "=,".contains(c) || QUOTING.contains(&c) || SHELL_SYNTAX.contains(&c)
+    })
+    .any(|part| {
+        CHECKED.contains(&basename(part))
+            || (part.starts_with('-') && CHECKED.iter().any(|p| part.ends_with(p)))
+    })
+}
+
+/// Whether the launcher that starts `argv` may start git or ripgrep.
+pub(super) fn may_launch(argv: &[String]) -> bool {
+    argv.split_first().is_some_and(|(first, rest)| {
+        let first = basename(first);
+        let launches = WRAPPERS.contains(&first) || SHELLS.contains(&first);
+        let quoted = |word: &String| !OWN_LANGUAGE.contains(&first) && word.contains(QUOTING);
+        launches && rest.iter().any(|word| names(word) || quoted(word))
+    })
 }
 
 /// Whether a rule for `argv` holds only while the app checks each command's settings.
@@ -27,7 +44,10 @@ pub(super) fn argv_needs_check(argv: &[String], prefix: bool) -> bool {
     let first = basename(first);
     CHECKED.contains(&first)
         || ((WRAPPERS.contains(&first) || SHELLS.contains(&first))
-            && (prefix || rest.iter().any(|word| may_name(word))))
+            && (prefix
+                || rest
+                    .iter()
+                    .any(|word| names(word) || word.contains(QUOTING))))
 }
 
 /// Whether `rule` holds only while the app checks each command's settings.

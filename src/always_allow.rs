@@ -1138,7 +1138,7 @@ impl Probe<'_> {
         match argv.first().map_or("", |w| basename(w)) {
             "git" => git_settings::prove(argv, cwd, env),
             "rg" => rg_settings::prove(cwd, env),
-            _ if checked_exports::argv_needs_check(argv, false) => {
+            _ if checked_exports::may_launch(argv) => {
                 Err(git_settings::Unproved("a program behind a launcher"))
             }
             _ => Ok(()),

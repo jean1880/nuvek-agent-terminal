@@ -1029,6 +1029,39 @@ fn a_launcher_never_hides_git_or_ripgrep() {
     }
 }
 
+/// Daily commands keep a kept approval, and `$` in a command asks as it always has.
+#[test]
+fn daily_commands_keep_their_approvals() {
+    let place = Place::new();
+    for call in [
+        "sed 's/\"//' a.txt",
+        "awk '/\"x\"/' a.txt",
+        "find . -name '*.rs'",
+        "xargs -0 wc -l",
+        "timeout 60 cargo test",
+        "env FOO=1 cargo build",
+    ] {
+        let unasked = place.unasked(&place.keep(call, None), call, &place.ws);
+        assert_eq!(unasked, ["session", "always", "worker"], "{call}");
+    }
+    for call in [
+        "sed '1e git status' a.txt",
+        "sed 's,x,git status,e' a.txt",
+        "xargs sh -c 'g\"\"it status'",
+    ] {
+        let unasked = place.unasked(&place.keep(call, None), call, &place.ws);
+        assert!(unasked.is_empty(), "{call}: {unasked:?}");
+    }
+    let cwd = place.ws.to_string_lossy().into_owned();
+    for call in ["awk '{print $1}' a.txt", "sed '$d' a.txt"] {
+        let kept = decide(Some(&shell(call)), None, Scope::Always, &place.ctx(&cwd));
+        assert!(kept.is_err(), "{call}: never rememberable");
+    }
+    let script = ["awk", "{print $1}", "a.txt"].map(str::to_owned);
+    assert!(!checked_exports::may_launch(&script));
+    assert!(checked_exports::argv_needs_check(&script, false));
+}
+
 /// Prints what one check costs on this project's own repository.
 #[test]
 #[ignore = "a measurement"]

@@ -1276,7 +1276,9 @@ Architectural mandates, standards, and workflows for this codebase.
   Other agents do not run it, so no export (`permissions.toml`, Claude, Antigravity, Codex) holds
   a rule that can start `git` or `rg`, and no prefix rule for a launcher (`WRAPPERS`, `SHELLS`);
   behind one, a word with a quote, `\`, `$` or a backtick counts as either program
-  (`always_allow/checked_exports.rs`). The first launch cleans the app's own Codex file and asks
+  (`always_allow/checked_exports.rs`), except in the app's own check of a program that takes a
+  script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the names count. The
+  first launch cleans the app's own Codex file and asks
   once before it removes earlier entries from files the user also writes. Only listed git
   options and subcommands match, a link among a repository's files asks, and `fetch`, `pull` and
   `push` need every remote written as an https, ssh or scp-style `[remote]`. One check has one

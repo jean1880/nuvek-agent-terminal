@@ -1,6 +1,8 @@
 use std::os::unix::fs::PermissionsExt;
 
-use super::checked_exports::{argv_needs_check, EarlierExport};
+use super::checked_exports::{
+    argv_needs_check, clean_codex_export, earlier_exports_question, EarlierExport, EarlierExports,
+};
 use super::*;
 
 const TOML: &str = "[allow]\nshell = [\n]\nshell_exact = [\n]\n";
@@ -15,6 +17,9 @@ const HELD: &[&str] = &[
     "env *",
     "timeout 5 git status",
     "watch 'git status'",
+    "python3 *",
+    "python3.12 *",
+    "perf stat git status",
 ];
 
 fn global(pattern: &str) -> Rule {
@@ -84,7 +89,23 @@ impl Agents {
     }
 
     fn found(&self, rules: &AlwaysRules) -> Vec<EarlierExport> {
-        rules.earlier_exports(Some(self.dir.path()), std::slice::from_ref(&self.source))
+        rules
+            .earlier_exports(Some(self.dir.path()), std::slice::from_ref(&self.source))
+            .files
+    }
+
+    /// Saves `pattern` as a global rule and returns the rules file.
+    fn store(&self, pattern: &str) -> PathBuf {
+        let store = self.dir.path().join(FILE_NAME);
+        AlwaysRules::remember(&store, global(pattern)).expect("saved");
+        store
+    }
+
+    /// Runs one launch's review.
+    fn launch(&self, store: &Path, codex: Result<(), &str>) -> Option<EarlierExports> {
+        let codex = codex.map(|()| self.codex.clone()).map_err(str::to_owned);
+        let sources = std::slice::from_ref(&self.source);
+        review_earlier_exports(store, codex, Some(self.dir.path()), sources)
     }
 }
 
@@ -172,11 +193,102 @@ fn a_launch_never_removes_the_users_entries_by_itself() {
     let question = earlier_exports_question(&found);
     let file = tilde(&agents.claude());
     assert!(question.contains(&format!("\n{file}\nBash(git status:*)")));
+}
 
-    let store = agents.dir.path().join(FILE_NAME);
-    assert!(!exports_asked(&store));
-    set_exports_asked(&store).expect("asked");
-    assert!(exports_asked(&store), "either answer is kept");
+/// The question comes back at every launch until the user keeps the entries or they are gone.
+#[test]
+fn only_an_answer_that_took_effect_is_remembered() {
+    let agents = Agents::new();
+    let store = agents.store("git status *");
+    let inline = "[allow]\nshell = [\"git status\", \"ls\"]\n";
+    agents.write(&agents.source, inline);
+    for _ in 0..2 {
+        let found = agents.launch(&store, Ok(())).expect("asked");
+        let left = found.remove(&store);
+        assert_eq!(left.len(), 1, "{left:?}");
+        let file = tilde(&agents.source);
+        assert!(left[0].starts_with(&file), "{left:?}");
+        assert!(left[0].ends_with("\nshell = \"git status\""), "{left:?}");
+        assert_eq!(read(&agents.source), inline);
+        assert!(!exports_reviewed(&store));
+    }
+    agents.write(
+        &agents.source,
+        "[allow]\nshell = [\n    \"git status\",\n]\n",
+    );
+    let found = agents.launch(&store, Ok(())).expect("asked again");
+    assert!(found.remove(&store).is_empty());
+    assert!(exports_reviewed(&store));
+
+    let agents = Agents::new();
+    let store = agents.store("git status *");
+    agents.write(&agents.source, inline);
+    assert!(agents.launch(&store, Ok(())).is_some());
+    keep_earlier_exports(&store);
+    assert!(agents.launch(&store, Ok(())).is_none());
+    assert!(exports_reviewed(&store));
+}
+
+/// A Codex clean-up that failed is tried again, whatever the user answered.
+#[test]
+fn a_failed_codex_clean_up_is_tried_again() {
+    let agents = Agents::new();
+    let store = agents.store("git status *");
+    let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let host = codex_rules::HostExecutable {
+        name: "git".to_owned(),
+        paths: vec!["/usr/bin/git".to_owned()],
+    };
+    let old = codex_rules::render(&[words(&["git", "status"])], &[host]).expect("old");
+    agents.write(&agents.codex.export_file(), &old);
+    assert!(agents.launch(&store, Err("no home")).is_none());
+    assert!(!exports_reviewed(&store));
+    assert_eq!(read(&agents.codex.export_file()), old);
+    assert!(agents.launch(&store, Ok(())).is_none());
+    assert!(exports_reviewed(&store));
+    assert!(!read(&agents.codex.export_file()).contains("git"));
+}
+
+/// A file that cannot be read whole is looked at again at the next launch.
+#[test]
+fn an_unreadable_agent_file_is_looked_at_again() {
+    let agents = Agents::new();
+    let store = agents.store("git status *");
+    agents.write(&agents.source, "[allow\nshell = [\"git status\"]\n");
+    assert!(agents.launch(&store, Ok(())).is_none());
+    assert!(!exports_reviewed(&store));
+    agents.write(&agents.source, TOML);
+    assert!(agents.launch(&store, Ok(())).is_none());
+    assert!(exports_reviewed(&store));
+}
+
+/// Every valid layout of `permissions.toml` is found, and removed only when nothing else changes.
+#[test]
+fn an_earlier_export_is_found_in_any_layout() {
+    let rules = kept(&["git status *"]);
+    for (text, after) in [
+        ("[allow]\nshell = [\"git status\"]\n", None),
+        ("allow.shell = ['git status']\n", None),
+        ("allow = { shell = [\"git status\"] }\n", None),
+        ("[ allow ] # mine\n\"shell\" = [\"git\\u0020status\"]\n", None),
+        ("[allow]\nshell = [\n  \"git status\", # mine\n]\n", None),
+        (
+            "[allow]\nnote = \"\"\"\nshell = [\n\"git status\"\n\"\"\"\nshell = [\n\"git status\",\n]\n",
+            None,
+        ),
+        (
+            "[allow]\nshell = [\n  \"git status\"\n]\n",
+            Some("[allow]\nshell = [\n]\n"),
+        ),
+    ] {
+        let agents = Agents::new();
+        agents.write(&agents.source, text);
+        let found = agents.found(&rules);
+        assert_eq!(found.len(), 1, "{text}");
+        assert_eq!(found[0].entries, ["shell = \"git status\""], "{text}");
+        assert_eq!(found[0].remove().is_ok(), after.is_some(), "{text}");
+        assert_eq!(read(&agents.source), after.unwrap_or(text));
+    }
 }
 
 /// The question names every file and counts what it does not list.

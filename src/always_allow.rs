@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod checked_exports;
+mod git_calls;
 mod git_settings;
 mod rg_settings;
 
-pub use checked_exports::{
-    clean_codex_export, earlier_exports_question, exports_asked, set_exports_asked,
-};
+pub use checked_exports::{exports_reviewed, keep_earlier_exports, review_earlier_exports};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
@@ -255,6 +254,16 @@ const WRAPPERS: &[&str] = &[
     "nsenter",
     "chroot",
     "setpriv",
+    "python",
+    "python3",
+    "eatmydata",
+    "prlimit",
+    "numactl",
+    "fakeroot",
+    "perf",
+    "lldb",
+    "firejail",
+    "flatpak-spawn",
 ];
 
 const RUNNERS: &[&str] = &[
@@ -329,13 +338,14 @@ const PREFIX_GIT: &[&str] = &[
     "rev-parse",
 ];
 
+/// Whether the program `name` can start any other.
+fn launches(name: &str) -> bool {
+    name.starts_with("python") || SHELLS.contains(&name) || WRAPPERS.contains(&name)
+}
+
 /// A program that runs its own arguments as code.
 fn runs_its_arguments(word: &str) -> bool {
-    let name = basename(word);
-    word.contains('/')
-        || name.starts_with("python")
-        || SHELLS.contains(&name)
-        || WRAPPERS.contains(&name)
+    word.contains('/') || launches(basename(word))
 }
 
 /// A runner, wrapper, interpreter or path-named program.
@@ -1172,6 +1182,9 @@ pub fn asks_each_time(action: &Action, ctx: &Context) -> Option<&'static str> {
         }
         ("git", git_settings::UNKNOWN_CALL) => {
             "This git call uses a form that may run a program, so it asks each time."
+        }
+        ("git", git_settings::UNDER_WAY) => {
+            "A merge, rebase or similar is half done here, so git asks until it is finished."
         }
         ("git", _) => "This repository's settings could not be checked, so git asks each time.",
         _ => "This command may start git or ripgrep through another program, so it asks each time.",
@@ -3729,6 +3742,8 @@ mod tests {
             "git -c alias.st=!sh st",
             "git -p log",
             "git --paginate log",
+            "git grep -O./evil x",
+            "git grep --open-files-in-pager=./evil x",
         ];
         for payload in [
             "git -c core.pager=./evil diff",
@@ -3874,7 +3889,7 @@ mod tests {
         }
         let git = Rule::new("*", "Bash", "git *").complete(&c).expect("git");
         assert!(git.matches(&shell("git branch -D main"), &c));
-        assert!(git.matches(&shell("git remote set-url origin x"), &c));
+        assert!(!git.matches(&shell("git remote set-url origin x"), &c));
         for ok in [
             "git log -p",
             "git diff -p",
@@ -3890,7 +3905,7 @@ mod tests {
             "git -C /tmp log",
             "git log --output=x",
         ] {
-            let plain = !["git -p log", "git -c x=y log"].contains(&runs);
+            let plain = runs == "git -C /tmp log";
             assert_eq!(git.matches(&shell(runs), &c), plain, "{runs}");
             assert!(!app_reads(runs), "{runs}");
         }
@@ -3958,7 +3973,7 @@ mod tests {
             assert!(!app_reads(runs), "{runs}");
             assert_eq!(
                 rules.iter().any(|r| r.matches(&shell(runs), &c)),
-                command_tokens(runs).is_some(),
+                command_tokens(runs).is_some() && !runs.starts_with("git "),
                 "{runs}"
             );
         }

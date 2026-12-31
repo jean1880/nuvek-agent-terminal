@@ -1277,12 +1277,16 @@ Architectural mandates, standards, and workflows for this codebase.
   a rule that can start `git` or `rg`, and no prefix rule for a launcher (`WRAPPERS`, `SHELLS`);
   behind one, a word with a quote, `\`, `$` or a backtick counts as either program
   (`always_allow/checked_exports.rs`), except in the app's own check of a program that takes a
-  script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the names count. The
-  first launch cleans the app's own Codex file and asks
-  once before it removes earlier entries from files the user also writes. Only listed git
-  options and subcommands match, a link among a repository's files asks, and `fetch`, `pull` and
-  `push` need every remote written as an https, ssh or scp-style `[remote]`. One check has one
-  budget of bytes, files and repositories. A card the check refuses offers neither "Allow
+  script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the names count. A
+  launch cleans the app's own Codex file and asks before it removes earlier entries from files the
+  user also writes, until each has succeeded or the user keeps the entries. Only the subcommands
+  and options in one table match (`always_allow/git_calls.rs`, checked against the installed git;
+  `=` marks one that takes the next word, `?` one that takes only an attached value): a shortened
+  or unlisted option asks, so add one only when it can name no program, no file to write and no
+  other repository. A link among a repository's files asks, a half-done merge or rebase asks
+  before a transfer or a move of HEAD, and `fetch`, `pull` and `push` need every remote written as
+  an https, ssh or scp-style `[remote]`. One check has one budget of bytes, files and
+  repositories. A card the check refuses offers neither "Allow
   for session" nor "Always allow", and its note says why (`always_allow::asks_each_time`).
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its

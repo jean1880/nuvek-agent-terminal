@@ -62,6 +62,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = { version = "0.3", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = "=1.2.3"
 # Only the headless --cross-agent-mcp process runs Tokio; the GUI retains GIO.
 rmcp = { workspace = true, features = ["server", "transport-io"] }
 tokio = { workspace = true, features = ["rt", "time", "io-std", "io-util", "net", "sync"] }

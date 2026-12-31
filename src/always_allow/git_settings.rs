@@ -6,90 +6,28 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use super::git_calls::Call;
+
+const SETTINGS_CAP: u64 = 1 << 20;
 const BYTES_CAP: u64 = 32 << 20;
 const POINTER_CAP: u64 = 4 << 10;
 const REPOSITORIES_CAP: usize = 64;
 const ENTRIES_CAP: usize = 4_000;
 const LINKS_CAP: usize = 40;
+const MODULES_DEPTH: usize = 8;
 
 pub(super) const RISKY_SETTING: &str = "a setting not known to be harmless";
 pub(super) const RISKY_HOOK: &str = "a hook the command may run";
 pub(super) const RISKY_REMOTE: &str = "a remote not known to be far";
 pub(super) const UNKNOWN_CALL: &str = "an option or subcommand not known to be plain";
+pub(super) const UNDER_WAY: &str = "an operation under way";
 const MISSING: &str = "a missing folder";
 
 /// Why a repository is not proved harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unproved(pub &'static str);
 
-type Proof<T> = Result<T, Unproved>;
-
-const FLAGS: &[&str] = &[
-    "-P",
-    "--no-pager",
-    "--no-optional-locks",
-    "--no-lazy-fetch",
-    "--no-advice",
-    "--literal-pathspecs",
-    "--glob-pathspecs",
-    "--noglob-pathspecs",
-    "--icase-pathspecs",
-];
-
-const SUBCOMMANDS: &[&str] = &[
-    "add",
-    "apply",
-    "blame",
-    "branch",
-    "cat-file",
-    "check-ignore",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "config",
-    "count-objects",
-    "describe",
-    "diff",
-    "diff-files",
-    "diff-index",
-    "diff-tree",
-    "fetch",
-    "for-each-ref",
-    "fsck",
-    "gc",
-    "grep",
-    "init",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "ls-tree",
-    "merge",
-    "merge-base",
-    "mv",
-    "name-rev",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "remote",
-    "reset",
-    "restore",
-    "rev-list",
-    "rev-parse",
-    "revert",
-    "rm",
-    "shortlog",
-    "show",
-    "show-ref",
-    "stash",
-    "status",
-    "submodule",
-    "switch",
-    "tag",
-    "worktree",
-];
+pub(super) type Proof<T> = Result<T, Unproved>;
 
 const VARIABLES: &[(&str, &[&str])] = &[
     ("GIT_CONFIG_GLOBAL", &["/dev/null"]),
@@ -199,47 +137,46 @@ const SETTINGS: &[&str] = &[
 
 const FALSE: &[&str] = &["false", "no", "off", "0"];
 
-const QUIET: &[&str] = &[
-    "status",
+const HISTORY: &[&str] = &[
     "log",
-    "diff",
     "show",
     "blame",
-    "ls-files",
-    "rev-parse",
     "branch",
+    "cat-file",
+    "ls-tree",
+    "merge-base",
+    "reflog",
     "remote",
-    "describe",
-    "grep",
-    "add",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show-ref",
     "tag",
-    "fetch",
+    "worktree",
 ];
+
+const QUIET: &[&str] = &["status", "diff", "ls-files", "describe", "add", "fetch"];
 
 const QUIET_HOOKS: &[&str] = &["post-index-change", "reference-transaction", "pre-auto-gc"];
 
-const NO_WORKTREE: &[&str] = &["log", "show", "blame", "rev-parse", "branch"];
-
-const REACHES_OTHER_REPOSITORIES: &[&str] = &[
-    "--submodule",
-    "--recurse-submodules",
-    "--show-superproject-working-tree",
+const MOVES: &[&str] = &[
+    "fetch", "pull", "push", "commit", "checkout", "switch", "reset", "stash",
 ];
 
-const TRANSFER_PROGRAMS: &[&str] = &["--repo", "--exec", "--upload-pack", "--receive-pack"];
-
-/// A `git` call with its global options resolved.
-struct Call<'a> {
-    dir: PathBuf,
-    sub: &'a str,
-    args: &'a [String],
-    remote: Option<&'a str>,
-}
+const HALF_DONE: &[&str] = &[
+    "sequencer",
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+];
 
 /// One setting of a repository's own files.
 #[derive(Debug, PartialEq, Eq)]
 struct Setting<'a> {
-    section: String,
+    section: &'a str,
     subsection: Option<&'a str>,
     name: String,
     value: Option<&'a str>,
@@ -275,8 +212,8 @@ impl Budget {
         Ok(())
     }
 
-    fn read(&mut self, path: &Path) -> Proof<Option<Vec<u8>>> {
-        let data = read(path, self.bytes)?;
+    fn read(&mut self, path: &Path, cap: u64) -> Proof<Option<Vec<u8>>> {
+        let data = read(path, cap.min(self.bytes))?;
         self.bytes -= data.as_ref().map_or(0, |d| d.len() as u64);
         Ok(data)
     }
@@ -295,10 +232,7 @@ pub(super) fn prove(
         return Ok(());
     }
     let cwd = cwd.map(Path::new).filter(|c| c.is_absolute());
-    let call = call(argv, cwd.ok_or(Unproved("no working folder"))?)?;
-    if has_option(call.args, REACHES_OTHER_REPOSITORIES) {
-        return Err(Unproved("an option that reaches other repositories"));
-    }
+    let call = Call::read(argv, cwd.ok_or(Unproved("no working folder"))?)?;
     let mut budget = Budget {
         repositories: REPOSITORIES_CAP,
         entries: ENTRIES_CAP,
@@ -327,68 +261,6 @@ fn variable_ok(name: &str, value: &str) -> bool {
         || VARIABLES
             .iter()
             .any(|(n, values)| *n == name && values.contains(&value))
-}
-
-/// Whether `args` hold one of `options`, shortened or not.
-fn has_option(args: &[String], options: &[&str]) -> bool {
-    args.iter().any(|arg| {
-        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-        name.len() > 3 && options.iter().any(|o| o.starts_with(name))
-    })
-}
-
-/// Reads a plain `git` call made in `cwd`.
-fn call<'a>(argv: &'a [String], cwd: &Path) -> Proof<Call<'a>> {
-    let unknown = Unproved(UNKNOWN_CALL);
-    let mut dir = cwd.to_owned();
-    let mut words = argv.iter().skip(1);
-    let mut at = 1;
-    let sub = loop {
-        let word = words.next().ok_or(unknown)?.as_str();
-        at += 1;
-        if word == "-C" {
-            dir.push(words.next().ok_or(unknown)?);
-            at += 1;
-        } else if !FLAGS.contains(&word) {
-            break word;
-        }
-    };
-    if !SUBCOMMANDS.contains(&sub) {
-        return Err(unknown);
-    }
-    let args = argv.get(at..).unwrap_or_default();
-    Ok(Call {
-        dir,
-        sub,
-        args,
-        remote: reached(sub, args)?,
-    })
-}
-
-/// Returns the remote a call reaches by name, or `None` when it reaches none.
-fn reached<'a>(sub: &str, args: &'a [String]) -> Proof<Option<&'a str>> {
-    let unknown = Unproved(UNKNOWN_CALL);
-    let options = args.iter().any(|a| a.starts_with('-'));
-    let first = args.first().map(String::as_str);
-    let named = |args: &'a [String]| {
-        let word = args.iter().find(|a| !a.starts_with('-'));
-        Ok(Some(word.map_or("origin", String::as_str)))
-    };
-    match (sub, first) {
-        ("fetch" | "pull" | "push", _) if !has_option(args, TRANSFER_PROGRAMS) => named(args),
-        ("ls-remote", Some(address)) if !options && is_far(address) => Ok(None),
-        ("ls-remote", _) if !options => named(args),
-        ("clone", Some(address)) if !options && is_far(address) => Ok(None),
-        ("remote", Some("show" | "update" | "prune" | "set-head")) => named(&args[1..]),
-        ("remote", Some("add")) if !options => Ok(None),
-        ("remote", Some("get-url" | "set-url" | "rename" | "remove" | "rm") | None) => Ok(None),
-        ("remote", Some("-v" | "--verbose")) if args.len() == 1 => Ok(None),
-        ("submodule", Some("status") | None) => Ok(None),
-        ("fetch" | "pull" | "push" | "ls-remote" | "clone" | "remote" | "submodule", _) => {
-            Err(unknown)
-        }
-        _ => Ok(None),
-    }
 }
 
 /// Follows `path` as any process would; without `links`, a link or a missing part is refused.
@@ -524,78 +396,33 @@ fn laid_out(folder: &Path) -> Proof<bool> {
     Ok(has("HEAD")? && (has("commondir")? || (has("objects")? && has("refs")?)))
 }
 
-/// Checks one repository's settings, hooks and submodules for a call that reaches `remote`.
+/// Checks one repository for a call that names `remote`, or leaves the choice to git.
 fn check(repo: &Repository, call: &Call, remote: Option<&str>, budget: &mut Budget) -> Proof<()> {
     budget.repository()?;
-    let common = common_dir(&repo.git_dir)?;
-    let linked = common != repo.git_dir;
-    let mut files = vec![common.join("config"), repo.git_dir.join("config.worktree")];
-    if linked {
-        files.push(repo.git_dir.join("config"));
-    }
-    let mut hash = 20;
-    let mut remotes: HashMap<String, bool> = HashMap::new();
-    let mut wanted: Vec<String> = remote.iter().map(|r| (*r).to_owned()).collect();
-    for (at, file) in files.iter().enumerate() {
-        let Some(data) = budget.read(file)? else {
-            if at == 0 {
-                return Err(Unproved("no settings file"));
-            }
-            continue;
-        };
-        let text = std::str::from_utf8(&data).map_err(|_| Unproved("unreadable settings"))?;
-        for setting in settings(text).ok_or(Unproved("settings that cannot be parsed"))? {
-            if !setting_ok(&setting, repo, linked) {
-                return Err(Unproved(RISKY_SETTING));
-            }
-            let value = setting.value.unwrap_or_default();
-            match (
-                setting.section.as_str(),
-                setting.subsection,
-                setting.name.as_str(),
-            ) {
-                ("extensions", None, "objectformat") if value != "sha1" => hash = 32,
-                ("remote", Some(name), key) => {
-                    let written = remotes.entry(name.to_owned()).or_default();
-                    if matches!(key, "url" | "pushurl") {
-                        if remote.is_some() && !is_far(value) {
-                            return Err(Unproved(RISKY_REMOTE));
-                        }
-                        *written |= key == "url";
-                    }
-                }
-                ("remote", None, "pushdefault") | ("branch", Some(_), "remote" | "pushremote") => {
-                    wanted.push(value.to_owned());
-                }
-                _ => {}
-            }
+    let moves = MOVES.contains(&call.sub);
+    for name in HALF_DONE.iter().filter(|_| moves) {
+        if there(&repo.git_dir.join(name))?.is_some() {
+            return Err(Unproved(UNDER_WAY));
         }
     }
-    if remote.is_some()
-        && !(remotes.values().all(|written| *written)
-            && wanted.iter().all(|name| remotes.contains_key(name)))
-    {
-        return Err(Unproved(RISKY_REMOTE));
-    }
+    let common = common_dir(&repo.git_dir)?;
+    let hash = check_settings(repo, &common, call, remote, budget)?;
     for legacy in ["remotes", "branches"] {
         if entries(&common.join(legacy))?.is_some_and(|mut found| found.next().is_some()) {
             return Err(Unproved("a remote kept outside the settings"));
         }
     }
     check_hooks(&common.join("hooks"), call.sub, budget)?;
-    if call.sub == "rebase" && there(&repo.git_dir.join("rebase-merge"))?.is_some() {
-        return Err(Unproved("a rebase under way"));
-    }
-    if remote.is_some() {
-        check_modules(&common.join("modules"), call, budget)?;
+    if moves || call.sub == "restore" {
+        check_modules(&common.join("modules"), call, MODULES_DEPTH, budget)?;
     }
     let Some(work_tree) = &repo.work_tree else {
         return Ok(());
     };
-    if NO_WORKTREE.contains(&call.sub) {
+    if HISTORY.contains(&call.sub) {
         return Ok(());
     }
-    let Some(index) = budget.read(&repo.git_dir.join("index"))? else {
+    let Some(index) = budget.read(&repo.git_dir.join("index"), BYTES_CAP)? else {
         return Ok(());
     };
     for path in submodules(&index, hash).ok_or(Unproved("an index that cannot be read"))? {
@@ -605,26 +432,96 @@ fn check(repo: &Repository, call: &Call, remote: Option<&str>, budget: &mut Budg
             Err(e) => return Err(e),
         };
         match inner {
-            Some(inner) => check(&inner, call, remote.map(|_| "origin"), budget)?,
+            Some(inner) => check(&inner, call, None, budget)?,
             None => budget.repository()?,
         }
     }
     Ok(())
 }
 
-/// Checks the repositories kept under `folder` for submodules, in use or not.
-fn check_modules(folder: &Path, call: &Call, budget: &mut Budget) -> Proof<()> {
+/// Checks the settings and the remotes a transfer may reach; returns the length of an object id.
+fn check_settings(
+    repo: &Repository,
+    common: &Path,
+    call: &Call,
+    remote: Option<&str>,
+    budget: &mut Budget,
+) -> Proof<usize> {
+    let linked = common != repo.git_dir;
+    let mut files = vec![common.join("config"), repo.git_dir.join("config.worktree")];
+    if linked {
+        files.push(repo.git_dir.join("config"));
+    }
+    let head = read(&repo.git_dir.join("HEAD"), POINTER_CAP)?.unwrap_or_default();
+    let head = std::str::from_utf8(&head).unwrap_or_default();
+    let branch = head.trim_end().strip_prefix("ref: refs/heads/");
+    let mut hash = 20;
+    let mut tracked = false;
+    let mut remotes: HashMap<String, bool> = HashMap::new();
+    let mut wanted: Vec<String> = remote.iter().map(|r| (*r).to_owned()).collect();
+    for (at, file) in files.iter().enumerate() {
+        let Some(data) = budget.read(file, SETTINGS_CAP)? else {
+            if at == 0 {
+                return Err(Unproved("no settings file"));
+            }
+            continue;
+        };
+        let text = std::str::from_utf8(&data).map_err(|_| Unproved("unreadable settings"))?;
+        settings(text, &mut |setting| {
+            if !setting_ok(&setting, repo, linked) {
+                return Err(Unproved(RISKY_SETTING));
+            }
+            let value = setting.value.unwrap_or_default();
+            match (setting.section, setting.subsection, setting.name.as_str()) {
+                ("extensions", None, "objectformat") if value != "sha1" => hash = 32,
+                ("remote", Some(name), key) => {
+                    let written = remotes.entry(name.to_owned()).or_default();
+                    if matches!(key, "url" | "pushurl") {
+                        if call.transfers() && !is_far(value) {
+                            return Err(Unproved(RISKY_REMOTE));
+                        }
+                        *written |= key == "url";
+                    }
+                }
+                ("remote", None, "pushdefault") => wanted.push(value.to_owned()),
+                ("branch", Some(name), key @ ("remote" | "pushremote")) => {
+                    tracked |= key == "remote" && branch == Some(name);
+                    wanted.push(value.to_owned());
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+    }
+    let picked =
+        remote.is_some() || tracked || remotes.len() == 1 || remotes.contains_key("origin");
+    let known = remotes.values().all(|written| *written)
+        && wanted.iter().all(|name| remotes.contains_key(name));
+    if call.transfers() && !(picked && known) {
+        return Err(Unproved(RISKY_REMOTE));
+    }
+    Ok(hash)
+}
+
+/// Checks the repositories kept for submodules at most `depth` folders below `folder`.
+fn check_modules(folder: &Path, call: &Call, depth: usize, budget: &mut Budget) -> Proof<()> {
+    let mut found = Vec::new();
     for entry in entries(folder)?.into_iter().flatten() {
         budget.entry()?;
-        let path = entry.map_err(|_| Unproved("an unreadable folder"))?.path();
+        found.push(entry.map_err(|_| Unproved("an unreadable folder"))?.path());
+    }
+    for path in found {
+        let depth = depth
+            .checked_sub(1)
+            .ok_or(Unproved("modules nested too deep"))?;
         if there(&path.join("HEAD"))?.is_some() {
             let kept = Repository {
                 git_dir: resolve(&path, false)?,
                 work_tree: None,
             };
-            check(&kept, call, Some("origin"), budget)?;
+            check(&kept, call, None, budget)?;
         } else {
-            check_modules(&path, call, budget)?;
+            check_modules(&path, call, depth, budget)?;
         }
     }
     Ok(())
@@ -643,7 +540,7 @@ fn entries(folder: &Path) -> Proof<Option<std::fs::ReadDir>> {
 
 /// Checks that `sub` can fire no hook in `folder`.
 fn check_hooks(folder: &Path, sub: &str, budget: &mut Budget) -> Proof<()> {
-    let quiet = QUIET.contains(&sub);
+    let quiet = QUIET.contains(&sub) || HISTORY.contains(&sub);
     for entry in entries(folder)?.into_iter().flatten() {
         budget.entry()?;
         let entry = entry.map_err(|_| Unproved("an unreadable folder"))?;
@@ -662,44 +559,43 @@ fn check_hooks(folder: &Path, sub: &str, budget: &mut Budget) -> Proof<()> {
     Ok(())
 }
 
-/// Parses the plain form of git's settings syntax; anything else is `None`.
-fn settings(text: &str) -> Option<Vec<Setting<'_>>> {
+/// Hands `each` the settings in turn, up to one it refuses or a line that is not plain syntax.
+fn settings(text: &str, each: &mut dyn FnMut(Setting) -> Proof<()>) -> Proof<()> {
+    let odd = Unproved("settings that cannot be parsed");
     let blank = |c: char| matches!(c, ' ' | '\t');
     let word = |s: &str| {
         s.starts_with(|c: char| c.is_ascii_alphabetic())
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
-    let mut out = Vec::new();
     let mut section: Option<(String, Option<&str>)> = None;
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.chars().any(|c| c.is_ascii_control() && c != '\t') {
-            return None;
+            return Err(odd);
         }
         let line = line.trim_matches(blank);
         if line.is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
         if line.ends_with('\\') {
-            return None;
+            return Err(odd);
         }
         if let Some(header) = line.strip_prefix('[') {
-            let header = header.strip_suffix(']')?;
+            let header = header.strip_suffix(']').ok_or(odd)?;
             let (name, sub) = match header.split_once(blank) {
                 None => (header, None),
                 Some((name, rest)) => {
                     let sub = rest
                         .trim_start_matches(blank)
-                        .strip_prefix('"')?
-                        .strip_suffix('"')?;
-                    if sub.contains(['"', '\\']) {
-                        return None;
-                    }
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .filter(|s| !s.contains(['"', '\\']))
+                        .ok_or(odd)?;
                     (name, Some(sub))
                 }
             };
             if !word(name) {
-                return None;
+                return Err(odd);
             }
             section = Some((name.to_ascii_lowercase(), sub));
             continue;
@@ -711,18 +607,15 @@ fn settings(text: &str) -> Option<Vec<Setting<'_>>> {
             ),
             None => (line, None),
         };
-        if !word(name) {
-            return None;
-        }
-        let (section, subsection) = section.clone()?;
-        out.push(Setting {
+        let (section, subsection) = section.as_ref().filter(|_| word(name)).ok_or(odd)?;
+        each(Setting {
             section,
-            subsection,
+            subsection: *subsection,
             name: name.to_ascii_lowercase(),
             value,
-        });
+        })?;
     }
-    Some(out)
+    Ok(())
 }
 
 /// Whether a setting is one that can start no program.
@@ -827,11 +720,24 @@ mod tests {
     use super::*;
 
     fn keys(text: &str) -> Option<Vec<String>> {
-        settings(text).map(|all| {
-            all.iter()
-                .map(|s| format!("{}.{}", s.section, s.name))
-                .collect()
-        })
+        let mut keys = Vec::new();
+        let read = settings(text, &mut |s| {
+            keys.push(format!("{}.{}", s.section, s.name));
+            Ok(())
+        });
+        read.is_ok().then_some(keys)
+    }
+
+    /// Nothing after a refused setting is read.
+    #[test]
+    fn reading_stops_at_the_first_refused_setting() {
+        let mut seen = 0;
+        let text = format!("[x]\n{}", "a\n".repeat(1_000));
+        let read = settings(&text, &mut |_| {
+            seen += 1;
+            Err(Unproved(RISKY_SETTING))
+        });
+        assert_eq!((read, seen), (Err(Unproved(RISKY_SETTING)), 1));
     }
 
     /// Every spelling the parser does not read exactly as git does is refused.
@@ -925,8 +831,9 @@ mod tests {
             entries: 1,
             bytes: 1_000,
         };
-        assert!(budget.read(&file).is_ok_and(|d| d.is_some()));
-        assert!(budget.read(&file).is_err());
+        assert!(budget.read(&file, 599).is_err(), "over its own cap");
+        assert!(budget.read(&file, 600).is_ok_and(|d| d.is_some()));
+        assert!(budget.read(&file, 600).is_err());
         assert!(budget.repository().is_ok() && budget.repository().is_err());
         assert!(budget.entry().is_ok() && budget.entry().is_err());
     }

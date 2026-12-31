@@ -706,7 +706,7 @@ fn a_setting_not_known_to_be_harmless_asks() {
     }
 }
 
-/// A hook asks only for a command that may run it, and so does a half-done rebase.
+/// A hook asks only for a command that may run it.
 #[test]
 fn a_hook_asks_only_for_commands_that_may_run_it() {
     if !installed("git") {
@@ -730,8 +730,6 @@ fn a_hook_asks_only_for_commands_that_may_run_it() {
     )
     .expect("mode");
     assert!(!asks("git commit -m x"), "git skips one that cannot run");
-    std::fs::create_dir(place.ws.join(".git/rebase-merge")).expect("rebase");
-    assert!(asks("git rebase --continue"));
     place.config("remote.o.url", "../other");
     assert!(asks("git push o main"), "a push to a folder runs its hooks");
     assert!(!asks("git status"));
@@ -794,22 +792,13 @@ fn only_plain_git_calls_match() {
         "git --git-dir .git status",
         "git --work-tree=. status",
         "git -p log",
-        "git pwn",
-        "git clone ./evil",
-        "git ls-remote ./evil",
-        "git submodule update",
+        "git",
     ] {
         assert!(asks(call), "{call}");
     }
     for call in [
-        "git status",
         "git -C . --no-pager log -1",
         "git --no-optional-locks status",
-        "git diff",
-        "git show HEAD",
-        "git add a.txt",
-        "git commit -m x",
-        "git clone https://example.com/a.git",
         "git --version",
     ] {
         assert!(!asks(call), "{call}");
@@ -955,7 +944,6 @@ fn a_fetch_checks_the_modules_a_repository_keeps() {
     let kept = place.keep("git status", Some("git *"));
     let asks = |call: &str| place.unasked(&kept, call, &holder).is_empty();
     assert!(!asks("git fetch"));
-    assert!(!asks("git submodule status"));
     std::fs::remove_dir_all(holder.join("lib/one")).expect("remove");
     assert!(!asks("git fetch"), "a module left behind");
     let config = holder.join(".git/modules/lib/one/config");
@@ -968,6 +956,7 @@ fn a_fetch_checks_the_modules_a_repository_keeps() {
         &place.program_text(),
     ]);
     assert!(asks("git fetch"));
+    assert!(asks("git checkout main"));
     assert!(!asks("git log"));
 }
 
@@ -1047,6 +1036,14 @@ fn daily_commands_keep_their_approvals() {
     for call in [
         "sed '1e git status' a.txt",
         "sed 's,x,git status,e' a.txt",
+        "eatmydata git status",
+        "prlimit --nofile=9 git status",
+        "numactl -l git status",
+        "fakeroot git status",
+        "perf stat git status",
+        "lldb -- git status",
+        "firejail git status",
+        "flatpak-spawn --host git status",
         "xargs sh -c 'g\"\"it status'",
     ] {
         let unasked = place.unasked(&place.keep(call, None), call, &place.ws);
@@ -1106,4 +1103,275 @@ fn a_kept_rg_asks_unless_its_settings_file_is_harmless() {
         assert_eq!(!unasked.is_empty(), covered, "{value:?}");
         assert!(place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());
     }
+}
+
+/// Every form that names another program, file or repository asks, however it is written.
+#[test]
+fn an_option_or_subcommand_outside_the_table_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    place.config("remote.origin.url", "https://example.com/a.git");
+    let kept = place.keep("git status", Some("git *"));
+    let matched: Vec<_> = [
+        "git push -o origin ./evil HEAD",
+        "git push --push-option origin ./evil",
+        "git push --e=./evil origin HEAD",
+        "git push --exec=./evil origin HEAD",
+        "git push origin main --receive-pack ./evil",
+        "git push --repo=./evil",
+        "git push --signed origin",
+        "git push -- ./evil",
+        "git push -- --quiet ./evil",
+        "git fetch --multiple origin ./evil",
+        "git fetch -m origin ./evil",
+        "git fetch --depth 1 ./evil",
+        "git fetch --server-option origin ./evil",
+        "git fetch --upload-pack ./evil origin",
+        "git fetch --recurse-submodules",
+        "git pull -X origin ./evil",
+        "git pull -s ./evil",
+        "git pull --strategy=./evil origin",
+        "git pull --rebase=interactive",
+        "git remote show origin ./evil",
+        "git remote update",
+        "git remote add x ./evil",
+        "git worktree add ../x",
+        "git worktree",
+        "git diff --output=x",
+        "git diff --outp x",
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git diff --submodule=log",
+        "git diff --no-index a b",
+        "git log -p --output x",
+        "git log --show-signature",
+        "git log --format=%G?",
+        "git log --pretty=format:%+GK",
+        "git branch --sort=signature",
+        "git branch --format %(signature:grade)",
+        "git tag --sort signature:key",
+        "git shortlog HEAD --group=format:%GS",
+        "git tag -v v1",
+        "git tag -s v1 -m x",
+        "git commit -S -m x",
+        "git commit -mS -p",
+        "git stash list -- --output=x",
+        "git stash show --ext-diff",
+        "git ls-files --recurse-submodules",
+        "git checkout --recurse-submodules main",
+        "git log --max-count --output=x",
+        "git log -n",
+        "git log -pz",
+        "git log --oneline=x",
+        "git cat-file --textconv HEAD:a.txt",
+        "git cat-file --filters HEAD:a.txt",
+        "git rev-parse --resolve-git-dir ./evil",
+        "git rev-parse --parseopt",
+    ]
+    .into_iter()
+    .chain(ALWAYS_ASK.iter().copied())
+    .filter(|call| !place.unasked(&kept, call, &place.ws).is_empty())
+    .collect();
+    assert!(matched.is_empty(), "{matched:#?}");
+}
+
+const ALWAYS_ASK: &[&str] = &[
+    "git rebase main",
+    "git rebase -x ./evil HEAD~1",
+    "git rebase --continue",
+    "git cherry-pick --continue",
+    "git cherry-pick HEAD",
+    "git revert HEAD",
+    "git merge main",
+    "git submodule status",
+    "git submodule update",
+    "git clone https://example.com/a.git",
+    "git ls-remote origin",
+    "git init",
+    "git config --list",
+    "git grep pattern",
+    "git grep -O./evil pattern",
+    "git apply x.patch",
+    "git am x.patch",
+    "git gc",
+    "git bisect run ./evil",
+    "git difftool",
+    "git mergetool",
+    "git clean -fd",
+    "git fsck",
+    "git for-each-ref",
+    "git filter-branch",
+    "git maintenance run",
+    "git archive HEAD",
+    "git update-index",
+    "git notes",
+    "git help",
+    "git pwn",
+];
+
+/// A half-done operation asks before anything that could go on with it or end it.
+#[test]
+fn a_half_done_operation_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    place.config("remote.origin.url", "https://example.com/a.git");
+    let kept = place.keep("git status", Some("git *"));
+    let asks = |call: &str| place.unasked(&kept, call, &place.ws).is_empty();
+    let moving = [
+        "git fetch",
+        "git pull",
+        "git push",
+        "git commit -m x",
+        "git checkout main",
+        "git switch main",
+        "git reset --hard",
+        "git stash",
+    ];
+    for call in moving {
+        assert!(!asks(call), "{call}: asks when nothing is under way");
+    }
+    for (name, folder) in [
+        ("sequencer", true),
+        ("rebase-merge", true),
+        ("rebase-apply", true),
+        ("MERGE_HEAD", false),
+        ("CHERRY_PICK_HEAD", false),
+        ("REVERT_HEAD", false),
+        ("BISECT_LOG", false),
+    ] {
+        let path = place.ws.join(".git").join(name);
+        if folder {
+            std::fs::create_dir(&path).expect(name);
+        } else {
+            std::fs::write(&path, "").expect(name);
+        }
+        for call in moving {
+            assert!(asks(call), "{call} with {name}");
+        }
+        for call in ["git status", "git diff", "git log"] {
+            assert!(!asks(call), "{call} with {name}");
+        }
+        let _ = std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path));
+    }
+}
+
+/// A call that names no remote matches only when each one git may pick is far.
+#[test]
+fn a_transfer_without_a_remote_needs_one_git_would_pick() {
+    if !installed("git") {
+        return;
+    }
+    let up = ("remote.upstream.url", "https://example.com/a.git");
+    let fork = ("remote.fork.url", "git@example.com:a/b.git");
+    let track = ("branch.main.remote", "upstream");
+    for (settings, covered) in [
+        (vec![up], true),
+        (vec![up, fork], false),
+        (vec![up, fork, track], true),
+        (vec![up, fork, ("branch.other.remote", "upstream")], false),
+        (
+            vec![up, ("remote.origin.url", "https://example.com/b")],
+            true,
+        ),
+        (vec![up, ("remote.origin.url", "./evil")], false),
+        (vec![("remote.upstream.url", "./evil"), track], false),
+        (vec![up, ("remote.pushDefault", "evil")], false),
+    ] {
+        let place = Place::repository();
+        for (key, value) in &settings {
+            place.config(key, value);
+        }
+        let kept = place.keep("git status", Some("git *"));
+        for call in ["git fetch", "git pull", "git push"] {
+            let unasked = place.unasked(&kept, call, &place.ws);
+            assert_eq!(!unasked.is_empty(), covered, "{call} {settings:?}");
+        }
+    }
+}
+
+/// Settings too large to read quickly, and modules nested too deep, ask.
+#[test]
+fn oversized_settings_and_deep_modules_ask() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    place.config("remote.origin.url", "https://example.com/a.git");
+    let config = place.ws.join(".git/config");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let padded = |size: usize| format!("{text}#{}\n", "x".repeat(size));
+    std::fs::write(&config, padded(1 << 19)).expect("config");
+    assert_status(&place, &place.ws, true, "half a MiB");
+    std::fs::write(&config, padded(1 << 20)).expect("config");
+    assert_status(&place, &place.ws, false, "over a MiB");
+    std::fs::write(&config, &text).expect("config");
+
+    let kept = place.keep("git status", Some("git *"));
+    let asks = |call: &str| place.unasked(&kept, call, &place.ws).is_empty();
+    let modules = place.ws.join(".git/modules");
+    std::fs::create_dir_all(modules.join("a/b/c")).expect("shallow");
+    assert!(!asks("git fetch"));
+    std::fs::create_dir_all(modules.join("d/".repeat(12))).expect("deep");
+    assert!(asks("git fetch"));
+}
+
+/// The commands of a working day keep their approval wherever git is used in the plain way.
+#[test]
+fn daily_git_commands_match_in_every_ordinary_repository() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let origin = place.ws.to_string_lossy().into_owned();
+    let far = "https://example.com/a.git";
+    place.git(&["clone", "-q", &origin, "clone"]);
+    place.git(&["-C", "clone", "worktree", "add", "-q", "../linked"]);
+    place.git(&["clone", "-q", &origin, "holder"]);
+    let allow = "protocol.file.allow=always";
+    place.git(&[
+        "-C",
+        "holder",
+        "-c",
+        allow,
+        "submodule",
+        "--quiet",
+        "add",
+        &origin,
+        "lib",
+    ]);
+    for folder in ["clone", "holder", "holder/lib"] {
+        place.git(&["-C", folder, "remote", "set-url", "origin", far]);
+    }
+    let kept = place.keep("git status", Some("git *"));
+    let transfers = [
+        "fetch",
+        "fetch --all --prune",
+        "fetch origin main",
+        "fetch --depth 1 origin",
+        "pull",
+        "pull --rebase",
+        "pull --ff-only origin main",
+        "push",
+        "push -u origin HEAD",
+        "push --force-with-lease origin main",
+        "push origin --tags",
+        "push --dry-run",
+    ];
+    let mut asked = Vec::new();
+    for folder in ["clone", "linked", "holder"] {
+        for call in git_calls::tests::DAILY.iter().chain(&transfers) {
+            let call = format!("git {call}");
+            if place
+                .unasked(&kept, &call, &place.ws.join(folder))
+                .is_empty()
+            {
+                asked.push(format!("{call} in {folder}"));
+            }
+        }
+    }
+    assert!(asked.is_empty(), "{asked:#?}");
 }

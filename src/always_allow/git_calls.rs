@@ -230,7 +230,7 @@ const TABLE: &[(&str, &[&str])] = &[
     (
         "pull",
         &[
-            "-r --rebase --no-rebase --ff --no-ff --ff-only --autostash --no-autostash --stat",
+            "-r --rebase --rebase=true --rebase=false --rebase=merges --no-rebase --ff --no-ff --ff-only --autostash --no-autostash --stat",
             "--no-stat --squash --no-squash --commit --no-commit --no-edit",
             FETCH,
             TRANSFER,

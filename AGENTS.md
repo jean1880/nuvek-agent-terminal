@@ -1269,22 +1269,26 @@ Architectural mandates, standards, and workflows for this codebase.
   rule matches a `git` command only when the repository it would use is proved harmless
   (`always_allow/git_settings.rs`). Git itself is asked (`git_probe.rs`): which repository it
   uses (`rev-parse`), its settings (`config --list --show-scope --show-origin`), and its
-  submodules (`ls-files -s`), with the program and variables the call would have, never one from
-  the workspace. A question starts nothing (`asking_git_starts_nothing_a_repository_names`
+  submodules (`ls-files -s`). Only a git the system owns, in folders only root can change, is
+  started (`trusted_file`), with an environment of its own (`PASSED_ON`); any other git asks and
+  is never run. Each variable that changes what git loads or starts must be the app's own
+  (`git_programs.rs`, `COMPARED`). A question starts nothing (`asking_git_starts_nothing_a_repository_names`
   proves it for each, so add a new one there), and has one second for the whole check; no answer
   asks. Do not read git's files in its place: an odd one is refused instead. Every setting in the
   repository, or in a file inside it the user's settings take in, is on an allowlist; no hook the
   command may run is there, and its populated submodules pass too. A call that checks out files
   (`CHECKS_OUT`), or a fetch where submodules are set up, needs every nested repository in the
   work tree to pass; too many files asks. A `.git` file must lead to a repository that leads
-  back. Anything unknown or unreadable asks. Add a key only when it can start no program. The
-  user's global and system settings are otherwise trusted. The check runs on the main thread, a
+  back, and a kept submodule may lead nowhere else. Anything unknown, unlistable or unreadable
+  asks. Add a key only when it can start no program. The user's global and system settings are
+  judged by value (`Reach::setting_ok`): a program, file or include in the project, or a command
+  line that cannot be read plainly, asks. The check runs on the main thread, a
   few milliseconds each, because the approval gate answers in place. `rg` is matched only when
   the file `RIPGREP_CONFIG_PATH` names in the agent's launch environment holds known options
   alone (`rg_settings.rs`); a value a shell profile sets is not seen. The check runs before the
   command, so a change in between is not seen. Other agents do not run it, so an export
   (`permissions.toml`, Claude, Antigravity, Codex) holds only rules on an allowlist: plain read
-  programs (`READS`) and named steps of a build tool (`BUILDERS`, `BUILD_STEPS`,
+  programs (`READS`), and a named step of a build tool as an exact command alone (`BUILDERS`, `BUILD_STEPS`,
   `always_allow/checked_exports.rs`). In the app's own check, behind a launcher (`WRAPPERS`,
   `SHELLS`) a word with a quote, `\`, `$` or a backtick counts as git or ripgrep, except for a
   program that takes a script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the

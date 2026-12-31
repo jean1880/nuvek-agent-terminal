@@ -11,6 +11,7 @@ use serde_json::Value;
 mod checked_exports;
 mod git_calls;
 mod git_probe;
+mod git_programs;
 mod git_settings;
 mod rg_settings;
 
@@ -1047,6 +1048,7 @@ pub struct Context<'a> {
     pub cwd: Option<&'a str>,
     pub home: Option<&'a Path>,
     pub env: &'a [(String, String)],
+    pub own_env: &'a [(String, String)],
 }
 
 /// One request, prepared once for matching against many rules.
@@ -1173,7 +1175,7 @@ impl Probe<'_> {
         };
         let (cwd, env) = (self.ctx.cwd, self.ctx.env);
         match argv.first().map_or("", |w| basename(w)) {
-            "git" => git_settings::prove(argv, cwd, self.ctx.workspace, env),
+            "git" => git_settings::prove(argv, cwd, self.ctx.workspace, env, self.ctx.own_env),
             "rg" => rg_settings::prove(cwd, env),
             _ if checked_exports::may_launch(argv) => {
                 Err(git_settings::Unproved("a program behind a launcher"))
@@ -1209,6 +1211,9 @@ pub fn asks_each_time(action: &Action, ctx: &Context) -> Option<&'static str> {
         }
         ("git", git_settings::UNKNOWN_CALL) => {
             "This git call uses a form that may run a program, so it asks each time."
+        }
+        ("git", why) if why == git_settings::UNTRUSTED_GIT.0 => {
+            "This git is not the one the system installed for everyone, so it asks each time."
         }
         ("git", git_settings::UNDER_WAY) => {
             "A merge, rebase or similar is half done here, so git asks until it is finished."
@@ -2967,8 +2972,9 @@ pub fn export_warning(codex: Option<(&CodexTarget, &CodexPlan)>) -> String {
          Codex's PATH. Codex runs a matching command without asking and outside its sandbox \
          (cat * lets it read files anywhere). Codex follows these rules outside agent-terminal \
          too, in the Codex CLI. Removing a rule here removes it from that file on the next \
-         export; a running Codex session picks up a change only when it restarts. Exact rules \
-         and rules for programs that can run other programs are never written to Codex",
+         export; a running Codex session picks up a change only when it restarts. Only rules \
+         for plain read commands are written to Codex: never an exact rule, a build or test \
+         command, or any other program that may start another",
         plural(n),
         tilde(&target.export_file())
     );
@@ -3296,9 +3302,10 @@ fn with_store_lock<T>(
 
 pub const EXPORT_WARNING: &str = "Export writes your global rules into permissions.toml and into \
     Claude's and Antigravity's own settings files. There they are standing grants that \
-    agent-terminal does not manage: removing a rule here does not remove it there. Only rules \
-    for plain read commands and named build steps are exported. The others stay here, because \
-    only agent-terminal checks what they would start.";
+    agent-terminal does not manage: removing a rule here does not remove it there. Rules for \
+    plain read commands are exported. A build or test command is exported only as that exact \
+    command, with no other arguments, and not to Antigravity, which cannot hold one. The others \
+    stay here, because only agent-terminal checks what they would start.";
 
 /// Returns `s` as a TOML basic string.
 fn toml_string(s: &str) -> String {
@@ -3559,13 +3566,20 @@ mod tests {
         );
     }
 
+    /// The variables of an app and of an agent it started unchanged.
+    fn plain_env() -> &'static [(String, String)] {
+        static ENV: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        ENV.get_or_init(|| vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())])
+    }
+
     fn ctx<'a>(driver: &'a str, workspace: &'a Path, cwd: Option<&'a str>) -> Context<'a> {
         Context {
             driver,
             workspace,
             cwd,
             home: None,
-            env: &[],
+            env: plain_env(),
+            own_env: plain_env(),
         }
     }
 
@@ -4124,6 +4138,7 @@ mod tests {
                         cwd: Some("/w"),
                         home: None,
                         env: &[],
+                        own_env: &[],
                     };
                     let rule = Rule::from_action(&shell(&format!("echo {i}")), &ctx).expect("rule");
                     AlwaysRules::remember(&path, rule)
@@ -4436,6 +4451,7 @@ mod tests {
             cwd: Some(&ws_s),
             home: Some(&home),
             env: &[],
+            own_env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4477,6 +4493,7 @@ mod tests {
             cwd: Some(&ws_s),
             home: Some(&home),
             env: &[],
+            own_env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4605,6 +4622,7 @@ mod tests {
             cwd: Some(&ws_s),
             home: Some(&home),
             env: &[],
+            own_env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4812,6 +4830,7 @@ mod tests {
             cwd: Some(&ws_s),
             home: Some(&home),
             env: &[],
+            own_env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -5510,9 +5529,9 @@ mcp = [
 
         let c = ctx("agy", Path::new("/ws"), Some("/ws"));
         rules.add(
-            Rule::new("*", "run_command", "make test*")
+            Rule::new("*", "run_command", "tail -n1*")
                 .complete(&c)
-                .expect("make"),
+                .expect("tail"),
         );
         rules.add(
             Rule::new("*", "call_mcp_tool", "test-mcp/tool")
@@ -5522,7 +5541,7 @@ mcp = [
 
         assert!(rules.sync_permissions_toml(&toml_path, true).expect("toml") > 0);
         let toml = read(&toml_path);
-        assert!(toml.contains("\"make test\""), "{toml}");
+        assert!(toml.contains("\"tail -n1\""), "{toml}");
         assert!(toml.contains("\"test-mcp/tool\""), "{toml}");
         assert!(
             rules
@@ -5531,16 +5550,16 @@ mcp = [
                 > 0
         );
         let claude = read(&claude_path);
-        assert!(claude.contains("Bash(make test:*)"), "{claude}");
+        assert!(claude.contains("Bash(tail -n1:*)"), "{claude}");
         assert!(claude.contains("mcp__test-mcp__tool"), "{claude}");
         assert!(rules.sync_agy_settings(&agy_path, true).expect("agy") > 0);
         let agy = read(&agy_path);
-        assert!(agy.contains("command(make test)"), "{agy}");
+        assert!(agy.contains("command(tail -n1)"), "{agy}");
         assert!(agy.contains("mcp(test-mcp/tool)"), "{agy}");
         assert_eq!(rules.rules.len(), 6, "export never changes the rules");
         let mut back = AlwaysRules::default();
         let imported = back.import_agy_settings(&agy);
-        assert_eq!(imported.skipped, 0, "make test * comes back as written");
+        assert_eq!(imported.skipped, 0, "tail -n1 * comes back as written");
         assert!(back.rules.iter().any(|r| r.kind == ActionKind::Mcp));
     }
 

@@ -41,6 +41,7 @@ pub(super) struct Place {
     pub root: PathBuf,
     pub ws: PathBuf,
     env: Vec<(String, String)>,
+    own: Vec<(String, String)>,
 }
 
 impl Place {
@@ -56,8 +57,10 @@ impl Place {
             root,
             ws,
             env: Vec::new(),
+            own: Vec::new(),
         };
         place.env = place.own_env();
+        place.own = place.own_env();
         let script = format!(
             "#!/bin/sh\n: > '{}'\necho hidden\n",
             place.marker().display()
@@ -89,6 +92,7 @@ impl Place {
         vec![
             ("XDG_CONFIG_HOME".into(), format!("{home}/.config")),
             ("HOME".into(), home),
+            ("PATH".into(), std::env::var("PATH").expect("path")),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ]
     }
@@ -101,6 +105,12 @@ impl Place {
     pub fn set(&mut self, name: &str, value: &str) {
         self.env = self.own_env();
         self.env.push((name.to_owned(), value.to_owned()));
+    }
+
+    /// Sets one variable of the agent and of the app that starts it.
+    pub fn set_for_all(&mut self, name: &str, value: &str) {
+        self.set(name, value);
+        self.own = self.env.clone();
     }
 
     pub fn marker(&self) -> PathBuf {
@@ -184,6 +194,7 @@ impl Place {
             cwd: Some(cwd),
             home: None,
             env: &self.env,
+            own_env: &self.own,
         }
     }
 
@@ -786,7 +797,7 @@ fn a_git_call_that_cannot_be_resolved_asks() {
         ("GIT_PAGER", "x", false),
         ("GIT_PAGER", "cat", true),
         ("GIT_AUTHOR_NAME", "x", true),
-        ("PAGER", "x", true),
+        ("PAGER", "x", false),
     ] {
         place.set(name, value);
         let unasked = place.unasked(&kept, "git status", &ws);
@@ -1036,11 +1047,11 @@ fn a_launcher_never_hides_git_or_ripgrep() {
     }
     for program in WRAPPERS.iter().chain(SHELLS) {
         let argv = [(*program).to_owned()];
-        assert!(checked_exports::argv_needs_check(&argv), "{program}");
+        assert!(checked_exports::argv_needs_check(&argv, false), "{program}");
     }
     for word in ["g''it status", r"g\it status", "$X status", "`x` status"] {
         let escaped = ["sh", "-c", word].map(str::to_owned);
-        assert!(checked_exports::argv_needs_check(&escaped), "{word}");
+        assert!(checked_exports::argv_needs_check(&escaped, false), "{word}");
     }
 }
 
@@ -1082,7 +1093,7 @@ fn daily_commands_keep_their_approvals() {
     }
     let script = ["awk", "{print $1}", "a.txt"].map(str::to_owned);
     assert!(!checked_exports::may_launch(&script));
-    assert!(checked_exports::argv_needs_check(&script));
+    assert!(checked_exports::argv_needs_check(&script, false));
 }
 
 /// Prints what one check costs on this project's own repository.
@@ -1091,6 +1102,7 @@ fn daily_commands_keep_their_approvals() {
 fn measure_the_check_on_this_repository() {
     let here = std::env::var("MEASURED_REPOSITORY");
     let here = here.as_deref().unwrap_or(env!("CARGO_MANIFEST_DIR"));
+    let env = crate::codex_home::process_env();
     for command in [
         "git log",
         "git status",
@@ -1107,13 +1119,14 @@ fn measure_the_check_on_this_repository() {
                 &argv,
                 Some(here),
                 Path::new("/nowhere"),
-                &[],
+                &env,
+                &env,
             ));
         }
         println!(
             "{command}: {:?} a check, {:?}",
             start.elapsed() / 20,
-            git_settings::prove(&argv, Some(here), Path::new("/nowhere"), &[])
+            git_settings::prove(&argv, Some(here), Path::new("/nowhere"), &env, &env)
         );
     }
 }

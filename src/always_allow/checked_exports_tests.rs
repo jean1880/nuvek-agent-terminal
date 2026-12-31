@@ -29,6 +29,7 @@ fn global(pattern: &str) -> Rule {
         cwd: Some("/ws"),
         home: None,
         env: &[],
+        own_env: &[],
     };
     Rule::new("*", "run_command", pattern)
         .and_then(|rule| rule.complete(&ctx))
@@ -118,8 +119,8 @@ fn rules_that_can_start_git_or_ripgrep_need_the_check() {
     for pattern in ["ls *", "cargo test"] {
         assert!(!needs(pattern), "{pattern}");
     }
-    assert!(argv_needs_check(&["bash".to_owned()]));
-    assert!(argv_needs_check(&[]));
+    assert!(argv_needs_check(&["bash".to_owned()], false));
+    assert!(argv_needs_check(&[], false));
 }
 
 #[test]
@@ -219,11 +220,56 @@ fn only_rules_known_to_be_safe_are_exported() {
         let plan = rules.codex_plan(&|p| Ok(vec![format!("/usr/bin/{p}")]));
         assert!(plan.rules.is_empty(), "{pattern}");
     }
-    for pattern in ["ls *", "cat a", "grep -n x *", "make test *", "cargo test"] {
+    for pattern in [
+        "ls *",
+        "cat a",
+        "grep -n x *",
+        "cargo test",
+        "cargo test --workspace",
+    ] {
         let agents = Agents::new();
         let added = kept(&[pattern]).sync_permissions_toml(&agents.source, true);
         assert_eq!(added.expect("toml"), 1, "{pattern}");
     }
+}
+
+/// A build or test command reaches another agent only as that exact command.
+#[test]
+fn a_build_step_is_exported_only_as_an_exact_command() {
+    for pattern in [
+        "make test *",
+        "cargo test *",
+        "go test *",
+        "npm test *",
+        "just check *",
+        "make test -f x.mk",
+        "make test SHELL=./x",
+        "go test -exec x",
+        "cargo test --config x",
+        "cargo test --config=x",
+    ] {
+        let agents = Agents::new();
+        let rules = kept(&[pattern]);
+        let sources = std::slice::from_ref(&agents.source);
+        rules.export_agent_permissions(Some(agents.dir.path()), sources, None);
+        assert_eq!(read(&agents.source), TOML, "{pattern}");
+        assert!(allowed(&agents.claude()).is_empty(), "{pattern}");
+        assert!(allowed(&agents.agy()).is_empty(), "{pattern}");
+        let plan = rules.codex_plan(&|p| Ok(vec![format!("/usr/bin/{p}")]));
+        assert!(plan.rules.is_empty(), "{pattern}");
+    }
+    let agents = Agents::new();
+    let rules = kept(&["make test"]);
+    let sources = std::slice::from_ref(&agents.source);
+    rules.export_agent_permissions(Some(agents.dir.path()), sources, None);
+    assert!(read(&agents.source).contains("shell_exact = [\n    \"make test\",\n]"));
+    assert_eq!(allowed(&agents.claude()), ["Bash(make test)"]);
+    assert!(allowed(&agents.agy()).is_empty());
+    let plan = rules.codex_plan(&|p| Ok(vec![format!("/usr/bin/{p}")]));
+    assert!(plan.rules.is_empty() && plan.exact == 1);
+    assert!(EXPORT_WARNING.contains("only as that exact command"));
+    let warning = export_warning(Some((&agents.codex, &plan)));
+    assert!(warning.contains("Only rules for plain read commands are written to Codex"));
 }
 
 /// A Codex file that cannot be looked at is not taken for one that is missing.

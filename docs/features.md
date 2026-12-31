@@ -283,7 +283,8 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   can only be denied or stopped from the keyboard.
 - **Import and export.** Settings → Agents imports the rules your agents already have
   (Claude, Antigravity, Codex's `~/.codex/rules` and any permission files you list) and
-  exports Agent Terminal's global rules for plain read commands and named build steps back;
+  exports Agent Terminal's global rules for plain read commands back, and a build or test
+  command only as that exact command, where the agent's file can hold one;
   the others stay here. **View Differences…** shows what is not yet in step. **Manage Rules…** lists the saved rules, and removes any you no longer want.
 - **Codex requests.** When Codex asks for extra filesystem or network access, the card
   lists exactly what it asks for. A session grant is offered only for places Codex cannot

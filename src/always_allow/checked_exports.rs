@@ -85,21 +85,24 @@ pub(super) fn may_launch(argv: &[String]) -> bool {
 }
 
 /// Whether a rule for `argv` is not known to be safe in an agent that checks nothing more.
-pub(super) fn argv_needs_check(argv: &[String]) -> bool {
+pub(super) fn argv_needs_check(argv: &[String], prefix: bool) -> bool {
     let Some((first, rest)) = argv.split_first() else {
         return true;
     };
-    let step = rest
-        .first()
-        .is_some_and(|step| BUILD_STEPS.contains(&step.as_str()));
-    let plain = |word: &String| !names(word) && !word.contains(QUOTING);
-    let builds = BUILDERS.contains(&first.as_str()) && step && rest.iter().all(plain);
+    let switch = |word: &String| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        word.starts_with("--") && word.len() > 2 && word.chars().all(plain) && !names(word)
+    };
+    let step = rest.split_first().is_some_and(|(step, rest)| {
+        BUILD_STEPS.contains(&step.as_str()) && rest.iter().all(switch)
+    });
+    let builds = !prefix && BUILDERS.contains(&first.as_str()) && step;
     !(READS.contains(&first.as_str()) || builds)
 }
 
 /// Whether `rule` is not known to be safe in an agent that checks nothing more.
 pub(super) fn needs_check(rule: &Rule) -> bool {
-    matches!(&rule.target, Target::Argv { argv, .. } if argv_needs_check(argv))
+    matches!(&rule.target, Target::Argv { argv, prefix } if argv_needs_check(argv, *prefix))
 }
 
 /// The `permissions.toml` array and entry of `rule`.
@@ -343,7 +346,7 @@ pub(super) fn clean_codex_export(target: &CodexTarget) -> Result<usize, String> 
         .rules
         .into_iter()
         .flat_map(|r| r.patterns)
-        .partition(|pattern| argv_needs_check(pattern));
+        .partition(|pattern| argv_needs_check(pattern, true));
     if removed.is_empty() {
         return Ok(0);
     }

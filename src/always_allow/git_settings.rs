@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::git_calls::Call;
 use super::git_probe::{self, Git, Setting};
+use super::git_programs::{Reach, Variables};
 
 const SETTINGS_CAP: u64 = 1 << 20;
 const POINTER_CAP: u64 = 4 << 10;
@@ -21,6 +22,7 @@ pub(super) const RISKY_HOOK: &str = "a hook the command may run";
 pub(super) const RISKY_REMOTE: &str = "a remote not known to be far";
 pub(super) const UNKNOWN_CALL: &str = "an option or subcommand not known to be plain";
 pub(super) const UNDER_WAY: &str = "an operation under way";
+pub(super) const UNTRUSTED_GIT: Unproved = Unproved("a git the system does not own");
 const MISSING: &str = "a missing folder";
 const INCLUDE: &[u8] = b"[include";
 
@@ -32,6 +34,7 @@ pub(super) type Proof<T> = Result<T, Unproved>;
 
 const LINKED: Unproved = Unproved("a link among a repository's files");
 const UNLISTED: Unproved = Unproved("an unreadable folder");
+const NO_REPOSITORY: Unproved = Unproved("a link to no repository");
 
 const VARIABLES: &[(&str, &[&str])] = &[
     ("GIT_CONFIG_GLOBAL", &["/dev/null"]),
@@ -103,8 +106,49 @@ const SETTINGS: &[&str] = &[
     "pull.ff",
     "fetch.prune",
     "fetch.prunetags",
+    "fetch.parallel",
+    "fetch.writecommitgraph",
+    "diff.algorithm",
+    "diff.renames",
+    "diff.renamelimit",
+    "diff.mnemonicprefix",
+    "diff.noprefix",
+    "diff.context",
+    "diff.interhunkcontext",
+    "diff.indentheuristic",
+    "diff.colormoved",
+    "diff.colormovedws",
+    "diff.wserrorhighlight",
+    "diff.statgraphwidth",
+    "status.showuntrackedfiles",
+    "status.short",
+    "status.branch",
+    "status.showstash",
+    "status.relativepaths",
+    "status.aheadbehind",
+    "status.renames",
+    "log.date",
+    "log.decorate",
+    "log.abbrevcommit",
+    "log.follow",
+    "rerere.enabled",
+    "rerere.autoupdate",
+    "commit.verbose",
+    "commit.status",
+    "commit.cleanup",
+    "column.ui",
+    "column.status",
+    "column.branch",
+    "core.bigfilethreshold",
+    "core.whitespace",
     "merge.ff",
     "merge.conflictstyle",
+    "merge.renames",
+    "merge.renamelimit",
+    "merge.directoryrenames",
+    "merge.stat",
+    "merge.log",
+    "merge.autostash",
     "rebase.autostash",
     "rebase.autosquash",
     "gc.auto",
@@ -191,7 +235,6 @@ struct Repository {
 /// What git's settings say beyond being harmless.
 #[derive(Default)]
 struct Effects {
-    hooks: Option<PathBuf>,
     submodules_known: bool,
     diffs_submodules: bool,
     pushes_submodules: bool,
@@ -224,36 +267,51 @@ impl Budget {
 /// One check of the repositories a call may use.
 struct Check<'a> {
     git: Git<'a>,
+    reach: Reach,
+    start: PathBuf,
     call: &'a Call<'a>,
     budget: Budget,
 }
 
-/// Proves that no setting or hook of the repository `argv` uses names a program.
+/// Proves that no setting or hook of the repository `argv` uses names a program of the project.
 pub(super) fn prove(
     argv: &[String],
     cwd: Option<&str>,
     workspace: &Path,
-    env: &[(String, String)],
+    env: &Variables,
+    own: &Variables,
 ) -> Result<(), Unproved> {
     if !env.iter().all(|(name, value)| variable_ok(name, value)) {
         return Err(Unproved("a GIT_ variable"));
     }
+    let reach = Reach::new(env, own, workspace)?;
+    let program = reach.git(argv.first().map_or("", String::as_str))?;
     if argv.len() == 2 && argv[1] == "--version" {
         return Ok(());
     }
     let cwd = cwd.map(Path::new).filter(|c| c.is_absolute());
-    let call = Call::read(argv, cwd.ok_or(Unproved("no working folder"))?)?;
-    let start = resolve(&call.dir, true)?;
+    let cwd = cwd.ok_or(Unproved("no working folder"))?;
+    let call = Call::read(argv, cwd)?;
+    let git = Git::new(program, cwd, env)?;
+    let mut parts = call.dir.ancestors();
+    let start = loop {
+        match resolve(parts.next().unwrap_or(Path::new("/")), true) {
+            Err(Unproved(MISSING)) => {}
+            found => break found?,
+        }
+    };
+    let mut check = Check {
+        git,
+        reach,
+        start: start.clone(),
+        call: &call,
+        budget: Budget {
+            repositories: REPOSITORIES_CAP,
+            entries: ENTRIES_CAP,
+        },
+    };
     for here in start.ancestors() {
         if there(&here.join(".git"))?.is_some() {
-            let mut check = Check {
-                git: Git::find(&argv[0], &start, workspace, env)?,
-                call: &call,
-                budget: Budget {
-                    repositories: REPOSITORIES_CAP,
-                    entries: ENTRIES_CAP,
-                },
-            };
             let found = check.repository_at(here, &start)?;
             return check.repository(&found, call.remote, true);
         }
@@ -305,14 +363,43 @@ pub(super) fn resolve(path: &Path, links: bool) -> Proof<PathBuf> {
                 left.extend(parts(&target));
             }
             Some(_) => {}
-            None if links => {
-                at.pop();
-                return Ok(at);
-            }
             None => return Err(Unproved(MISSING)),
         }
     }
     Ok(at)
+}
+
+/// Returns the program `path` leads to when only the system can change it or any part on the way.
+pub(super) fn trusted_file(path: &Path) -> Proof<PathBuf> {
+    let owned = |at: &Path| {
+        let meta = there(at)?.ok_or(UNTRUSTED_GIT)?;
+        let safe = meta.uid() == 0 && (meta.is_symlink() || meta.mode() & 0o022 == 0);
+        safe.then_some(meta).ok_or(UNTRUSTED_GIT)
+    };
+    let mut path = path.to_owned();
+    for _ in 0..LINKS_CAP {
+        let mut link = None;
+        for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            if owned(part)?.is_symlink() {
+                link = Some(part.to_owned());
+                break;
+            }
+        }
+        let Some(link) = link else {
+            let meta = owned(&path)?;
+            let runs = meta.is_file() && meta.mode() & 0o111 != 0;
+            return runs.then_some(path).ok_or(UNTRUSTED_GIT);
+        };
+        let target = std::fs::read_link(&link).map_err(|_| UNTRUSTED_GIT)?;
+        let rest = path.strip_prefix(&link).unwrap_or(Path::new(""));
+        let whole = link.parent().unwrap_or(Path::new("/")).join(target);
+        path = if rest.as_os_str().is_empty() {
+            whole
+        } else {
+            whole.join(rest)
+        };
+    }
+    Err(UNTRUSTED_GIT)
 }
 
 /// Returns what is at `path` itself, or `None` when nothing is.
@@ -361,7 +448,7 @@ fn path_in(file: &Path, prefix: &[u8]) -> Proof<Option<PathBuf>> {
         .filter(|l| !l.is_empty() && !l.contains(&b'\n') && !l.contains(&b'\r'))
         .ok_or(Unproved("an unreadable link to a repository"))?;
     let base = file.parent().unwrap_or(Path::new("/"));
-    resolve(&base.join(OsStr::from_bytes(line)), false).map(Some)
+    resolve(&base.join(OsStr::from_bytes(line)), true).map(Some)
 }
 
 /// Whether git may take `folder` itself for a repository.
@@ -397,11 +484,20 @@ fn check_settings_file(file: &Path, needed: bool) -> Proof<()> {
     Ok(())
 }
 
+/// Refuses a repository that borrows objects, whose lender a transfer would start git in.
+fn check_lenders(common: &Path) -> Proof<()> {
+    let lenders = read(&common.join("objects/info/alternates"), POINTER_CAP)?;
+    if lenders.is_some_and(|text| !text.is_empty()) {
+        return Err(Unproved("a repository that borrows from another"));
+    }
+    Ok(())
+}
+
 impl Check<'_> {
     /// Returns the repository whose `.git` is in `folder`, once git run in `from` agrees.
     fn repository_at(&mut self, folder: &Path, from: &Path) -> Proof<Repository> {
         self.budget.repository()?;
-        let none = Unproved("a link to no repository");
+        let none = NO_REPOSITORY;
         let dot = folder.join(".git");
         let own = there(&dot)?.is_some_and(|m| m.is_dir());
         let git_dir = if own {
@@ -442,6 +538,9 @@ impl Check<'_> {
                 return Err(none);
             }
         }
+        for ours in [folder, &git_dir, &common] {
+            self.reach.add(ours);
+        }
         Ok(Repository {
             git_dir,
             common,
@@ -464,10 +563,10 @@ impl Check<'_> {
                 return Err(Unproved("a remote kept outside the settings"));
             }
         }
-        self.check_hooks(&repo.common.join("hooks"))?;
-        if let Some(folder) = &effects.hooks {
-            self.check_hooks(folder)?;
+        if self.call.transfers() {
+            check_lenders(&repo.common)?;
         }
+        self.check_hooks(&repo.common.join("hooks"))?;
         let deep = effects.diffs_submodules
             || CHECKS_OUT.contains(&sub)
             || (sub == "fetch" && effects.submodules_known)
@@ -481,12 +580,14 @@ impl Check<'_> {
         let Some(work_tree) = repo.work_tree.as_deref().filter(|_| inner) else {
             return Ok(());
         };
-        if deep {
-            for folder in self.repositories_below(work_tree)? {
-                let found = self.repository_at(&folder, &folder)?;
-                self.repository(&found, None, false)?;
-            }
-            return Ok(());
+        let below = if deep {
+            self.repositories_below(work_tree)?
+        } else {
+            Vec::new()
+        };
+        for folder in &below {
+            let found = self.repository_at(folder, folder)?;
+            self.repository(&found, None, false)?;
         }
         if HISTORY.contains(&sub) || there(&repo.git_dir.join("index"))?.is_none() {
             return Ok(());
@@ -504,6 +605,9 @@ impl Check<'_> {
                 }
                 Err(e) => return Err(e),
             };
+            if below.contains(&folder) {
+                continue;
+            }
             let found = self.repository_at(&folder, &folder)?;
             self.repository(&found, None, true)?;
         }
@@ -532,14 +636,17 @@ impl Check<'_> {
         let (mut own_settings, mut placed) = (false, false);
         let settings = git_probe::settings(&list)?;
         for setting in settings.iter().filter(|s| !s.asked_with()) {
-            let within = |folder: &PathBuf| {
-                let file = setting.file.filter(|file| file.is_absolute());
-                let file = file.and_then(|file| std::fs::canonicalize(file).ok());
-                file.is_none_or(|file| file.starts_with(folder))
-            };
+            let file = setting.file.filter(|file| file.is_absolute());
             let own = !matches!(setting.scope, "global" | "system")
-                || repo.work_tree.as_ref().is_some_and(within);
-            if own && !setting_ok(setting) {
+                || file.is_none_or(|file| self.reach.inside(file));
+            let ok = if own {
+                setting_ok(setting)
+            } else {
+                let top = repo.work_tree.as_deref().unwrap_or(&repo.git_dir);
+                let folders = [top, &self.start, &repo.git_dir];
+                self.reach.setting_ok(setting, self.call.sub, &folders)
+            };
+            if !ok {
                 return Err(Unproved(RISKY_SETTING));
             }
             own_settings |= own;
@@ -554,12 +661,6 @@ impl Check<'_> {
                 ("push", None, "recursesubmodules") => effects.pushes_submodules |= on,
                 ("diff", None, "submodule") => effects.diffs_submodules |= value != "short",
                 ("status", None, "submodulesummary") => effects.diffs_submodules |= on,
-                ("core", None, "hookspath") => {
-                    let top = repo.work_tree.as_deref().unwrap_or(&repo.git_dir);
-                    let folder = top.join(value);
-                    let ours = folder.starts_with(top) || folder.starts_with(&repo.common);
-                    effects.hooks = (ours && !value.starts_with('~')).then_some(folder);
-                }
                 _ => {}
             }
         }
@@ -646,6 +747,7 @@ impl Check<'_> {
         let mut found = Vec::new();
         for entry in entries(folder)?.into_iter().flatten() {
             self.budget.entry()?;
+            self.git.in_time()?;
             found.push(entry.map_err(|_| UNLISTED)?.path());
         }
         for path in found {
@@ -654,7 +756,13 @@ impl Check<'_> {
                 .ok_or(Unproved("modules nested too deep"))?;
             if there(&path.join("HEAD"))?.is_some() {
                 let git_dir = resolve(&path, false)?;
+                for pointer in ["commondir", "gitdir"] {
+                    if there(&git_dir.join(pointer))?.is_some() {
+                        return Err(Unproved("a kept submodule that leads elsewhere"));
+                    }
+                }
                 self.budget.repository()?;
+                self.reach.add(&git_dir);
                 self.check_files(&git_dir)?;
                 check_settings_file(&git_dir.join("config"), true)?;
                 let kept = Repository {
@@ -676,6 +784,7 @@ impl Check<'_> {
         let quiet = QUIET.contains(&sub) || HISTORY.contains(&sub);
         for entry in entries(folder)?.into_iter().flatten() {
             self.budget.entry()?;
+            self.git.in_time()?;
             let entry = entry.map_err(|_| UNLISTED)?;
             let name = entry.file_name();
             let fires = if quiet {
@@ -696,20 +805,34 @@ impl Check<'_> {
     /// Checks that nothing git writes in `git_dir` is a link to, or shared with, another file.
     fn check_files(&mut self, git_dir: &Path) -> Proof<()> {
         let mut left = vec![(git_dir.to_owned(), true)];
+        let (objects, hooks) = (git_dir.join("objects"), git_dir.join("hooks"));
+        let worktrees = git_dir.join("worktrees");
         while let Some((folder, rewritten)) = left.pop() {
-            self.git.in_time()?;
             let top = folder == git_dir;
-            let objects = folder.parent() == Some(git_dir) && folder.ends_with("objects");
+            let apart = folder.starts_with(&hooks);
             for entry in entries(&folder)?.ok_or(Unproved(MISSING))? {
                 self.budget.entry()?;
+                self.git.in_time()?;
                 let entry = entry.map_err(|_| UNLISTED)?;
                 let (kind, name) = (entry.file_type().map_err(|_| UNLISTED)?, entry.file_name());
+                if apart && !kind.is_dir() {
+                    continue;
+                }
                 if kind.is_symlink() {
                     return Err(LINKED);
                 }
                 if kind.is_dir() {
-                    let apart = top && (name == "hooks" || name == "modules");
-                    if !apart && !(objects && name.len() == 2) {
+                    let kept = folder.parent() == Some(worktrees.as_path());
+                    if name == "modules" && (top || kept) {
+                        continue;
+                    }
+                    if laid_out(&entry.path())? {
+                        let leads = path_in(&entry.path().join("commondir"), b"")?;
+                        if folder != worktrees || leads.as_deref() != Some(git_dir) {
+                            return Err(NO_REPOSITORY);
+                        }
+                    }
+                    if !(folder == objects && name.len() == 2) {
                         let data = top && (name == "objects" || name == "lfs");
                         left.push((entry.path(), rewritten && !data));
                     }
@@ -730,16 +853,9 @@ impl Check<'_> {
         let mut found = Vec::new();
         let mut left = vec![work_tree.to_owned()];
         while let Some(folder) = left.pop() {
-            self.git.in_time()?;
-            let list = match std::fs::read_dir(&folder) {
-                Ok(list) => list,
-                Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
-                    continue;
-                }
-                Err(_) => return Err(UNLISTED),
-            };
-            for entry in list {
-                self.budget.entry()?;
+            self.budget.entry()?;
+            for entry in entries(&folder)?.into_iter().flatten() {
+                self.git.in_time()?;
                 let entry = entry.map_err(|_| UNLISTED)?;
                 if entry.file_name().eq_ignore_ascii_case(".git") {
                     if folder != work_tree {
@@ -768,7 +884,8 @@ fn setting_ok(setting: &Setting) -> bool {
         return false;
     };
     match key.as_str() {
-        "core.fsmonitor" => FALSE.contains(&value.to_ascii_lowercase().as_str()),
+        "core.fsmonitor" | "commit.gpgsign" | "tag.gpgsign" | "push.gpgsign"
+        | "log.showsignature" => FALSE.contains(&value.to_ascii_lowercase().as_str()),
         "submodule.*.update" => matches!(value, "checkout" | "rebase" | "merge" | "none"),
         "remote.*.url"
         | "remote.*.pushurl"
@@ -781,7 +898,7 @@ fn setting_ok(setting: &Setting) -> bool {
 }
 
 /// Whether an address is written as one on another machine, over https or ssh.
-fn is_far(address: &str) -> bool {
+pub(super) fn is_far(address: &str) -> bool {
     let (host, rest) = match address.split_once("://") {
         Some(("https" | "ssh", rest)) => (rest, rest),
         Some(_) => return false,

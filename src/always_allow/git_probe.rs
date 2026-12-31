@@ -1,25 +1,44 @@
-use std::cell::RefCell;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::git_settings::{Proof, Unproved};
 
-const TIME_CAP: Duration = Duration::from_secs(1);
+pub(super) const TIME_CAP: Duration = Duration::from_secs(1);
 const SLOW_FOR: Duration = Duration::from_secs(10);
 const OUTPUT_CAP: usize = 64 << 20;
 
 pub(super) const HARMLESS: &[(&str, &str)] =
     &[("core.fsmonitor", "false"), ("core.hookspath", "/dev/null")];
 
+const PASSED_ON: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+];
+
 const NO_ANSWER: Unproved = Unproved("git gave no answer");
 
-thread_local! {
-    static SLOW: RefCell<Option<(PathBuf, Instant)>> = const { RefCell::new(None) };
+static SLOW: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// Has every check in `folder` ask at once for a while.
+pub(super) fn note_slow(folder: &Path) {
+    let mut slow = SLOW.lock().unwrap_or_else(PoisonError::into_inner);
+    slow.retain(|(at, since)| at != folder && since.elapsed() < SLOW_FOR);
+    slow.push((folder.to_owned(), Instant::now()));
+}
+
+/// Whether a check in `folder` took too long a short while ago.
+fn was_slow(folder: &Path) -> bool {
+    let slow = SLOW.lock().unwrap_or_else(PoisonError::into_inner);
+    slow.iter()
+        .any(|(at, since)| at == folder && since.elapsed() < SLOW_FOR)
 }
 
 /// The git program an approved call would start, asked questions that start nothing else.
@@ -37,43 +56,46 @@ pub(super) struct Answer {
     pub out: Vec<u8>,
 }
 
-/// Kills and reaps a child that is still running when dropped.
-struct Reaped(Child);
+/// Kills a child that is still running when dropped, and waits for it no longer than allowed.
+struct Reaped(Option<Child>, Instant);
 
 impl Drop for Reaped {
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(Some(_))) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let ended = |child: &mut Child| matches!(child.try_wait(), Ok(Some(_)));
+        if ended(&mut child) {
             return;
         }
-        if let Ok(group) = libc::pid_t::try_from(self.0.id()) {
+        if let Ok(group) = libc::pid_t::try_from(child.id()) {
             unsafe { libc::killpg(group, libc::SIGKILL) };
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = child.kill();
+        while !ended(&mut child) {
+            if Instant::now() >= self.1 {
+                std::thread::spawn(move || child.wait());
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+}
+
+/// Whether there is something to read, from what `poll` returned.
+fn polled(code: libc::c_int) -> Proof<bool> {
+    match code {
+        0 => Ok(false),
+        1.. => Ok(true),
+        _ => Err(NO_ANSWER),
     }
 }
 
 impl<'a> Git<'a> {
-    /// Finds the program that `word` starts for a call in `folder`, outside `workspace`.
-    pub fn find(
-        word: &str,
-        folder: &Path,
-        workspace: &Path,
-        env: &'a [(String, String)],
-    ) -> Proof<Self> {
-        let slow = SLOW.with_borrow(|slow| {
-            slow.as_ref()
-                .is_some_and(|(at, since)| at == folder && since.elapsed() < SLOW_FOR)
-        });
-        if slow {
+    /// Prepares questions to `program`, at most one second in all, for a call made in `folder`.
+    pub fn new(program: PathBuf, folder: &Path, env: &'a [(String, String)]) -> Proof<Self> {
+        if was_slow(folder) {
             return Err(Unproved("a repository that is slow to read"));
-        }
-        let program = program(word, env)?;
-        let real = |path: &Path| std::fs::canonicalize(path).map_err(|_| NO_ANSWER);
-        let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
-        let parent = real(program.parent().unwrap_or(Path::new("/")))?;
-        if real(&program)?.starts_with(&workspace) || parent.starts_with(&workspace) {
-            return Err(Unproved("a git program inside the workspace"));
         }
         Ok(Self {
             program,
@@ -89,7 +111,7 @@ impl<'a> Git<'a> {
         if Instant::now() < self.deadline {
             return Ok(());
         }
-        SLOW.set(Some((self.folder.clone(), Instant::now())));
+        note_slow(&self.folder);
         Err(Unproved("a repository that takes too long to read"))
     }
 
@@ -101,10 +123,13 @@ impl<'a> Git<'a> {
         for (key, value) in HARMLESS {
             command.args(["-c", &format!("{key}={value}")]);
         }
+        let passed = self.env.iter();
+        let passed = passed.filter(|(name, _)| PASSED_ON.contains(&name.as_str()));
         command
             .args(words)
             .current_dir(folder)
-            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .env_clear()
+            .envs(passed.map(|(name, value)| (name, value)))
             .envs([
                 ("GIT_NO_LAZY_FETCH", "1"),
                 ("GIT_OPTIONAL_LOCKS", "0"),
@@ -116,8 +141,10 @@ impl<'a> Git<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        let mut child = Reaped(command.spawn().map_err(|_| NO_ANSWER)?);
-        let mut pipe = child.0.stdout.take().ok_or(NO_ANSWER)?;
+        let child = command.spawn().map_err(|_| NO_ANSWER)?;
+        let mut child = Reaped(Some(child), self.deadline);
+        let running = child.0.as_mut().ok_or(NO_ANSWER)?;
+        let mut pipe = running.stdout.take().ok_or(NO_ANSWER)?;
         let mut out = Vec::new();
         let mut chunk = vec![0; 64 << 10];
         loop {
@@ -128,7 +155,7 @@ impl<'a> Git<'a> {
                 revents: 0,
             };
             let wait = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
-            if unsafe { libc::poll(&mut ready, 1, wait) } == 0 {
+            if !polled(unsafe { libc::poll(&mut ready, 1, wait) })? {
                 self.in_time()?;
                 continue;
             }
@@ -147,7 +174,7 @@ impl<'a> Git<'a> {
             self.in_time()?;
         }
         loop {
-            match child.0.try_wait() {
+            match running.try_wait() {
                 Ok(Some(status)) => {
                     return Ok(Answer {
                         code: status.code(),
@@ -170,31 +197,6 @@ impl<'a> Git<'a> {
             .then_some(answer.out)
             .ok_or(NO_ANSWER)
     }
-}
-
-/// Returns the file a shell with `env` starts for the word `word`.
-fn program(word: &str, env: &[(String, String)]) -> Proof<PathBuf> {
-    let unknown = Unproved("a git program that is not known");
-    if word.contains('/') {
-        let path = PathBuf::from(word);
-        return path.is_absolute().then_some(path).ok_or(unknown);
-    }
-    let named = env.iter().rev().find(|(name, _)| name == "PATH");
-    let path = match named {
-        Some((_, value)) => value.into(),
-        None => std::env::var_os("PATH").ok_or(unknown)?,
-    };
-    for folder in std::env::split_paths(&path) {
-        if !folder.is_absolute() {
-            return Err(unknown);
-        }
-        let file = folder.join(word);
-        let runs = |m: std::fs::Metadata| m.is_file() && m.permissions().mode() & 0o111 != 0;
-        if std::fs::metadata(&file).is_ok_and(runs) {
-            return Ok(file);
-        }
-    }
-    Err(unknown)
 }
 
 /// One setting git reads.
@@ -311,56 +313,49 @@ mod tests {
         }
     }
 
-    /// Only a program outside the workspace, found the way a shell finds it, is asked.
-    #[test]
-    fn a_program_the_workspace_supplies_is_never_started() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let root = std::fs::canonicalize(tmp.path()).expect("canon");
-        let (inside, outside) = (root.join("ws/bin"), root.join("bin"));
-        for folder in [&inside, &outside] {
-            std::fs::create_dir_all(folder).expect("dir");
-            let file = folder.join("git");
-            std::fs::write(&file, "#!/bin/sh\n").expect("file");
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        }
-        std::os::unix::fs::symlink(inside.join("git"), root.join("git")).expect("link");
-        let ws = root.join("ws");
-        let show = |path: &Path| path.to_string_lossy().into_owned();
-        let found = |word: &str, path: String| {
-            let env = [("PATH".to_owned(), path)];
-            Git::find(word, &ws, &ws, &env).is_ok()
-        };
-        let (inner, outer) = (show(&inside), show(&outside));
-        assert!(found("git", outer.clone()));
-        assert!(found("git", format!("/missing:{outer}:{inner}")));
-        assert!(found(&format!("{outer}/git"), String::new()));
-        for path in [
-            inner.clone(),
-            format!("{inner}:{outer}"),
-            format!("bin:{outer}"),
-            format!(":{outer}"),
-            show(&root),
-            String::new(),
-            "/missing".to_owned(),
-        ] {
-            assert!(!found("git", path.clone()), "{path}");
-        }
-        for word in ["./git", "bin/git", &format!("{inner}/git")] {
-            assert!(!found(word, outer.clone()), "{word}");
-        }
+    /// Returns questions to a script of ours, put in `folder`.
+    fn script<'a>(folder: &Path, text: &str) -> Git<'a> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = folder.join("git");
+        std::fs::write(&file, text).expect("file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        Git::new(file, folder, &[]).expect("not slow")
     }
 
     /// A program that never answers is stopped, and its folder asks at once for a while.
     #[test]
     fn a_program_that_never_answers_is_stopped() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let file = tmp.path().join("git");
-        std::fs::write(&file, "#!/bin/sh\nexec sleep 600\n").expect("file");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let (word, folder) = (file.to_string_lossy(), Path::new("/"));
-        let find = || Git::find(&word, folder, Path::new("/nowhere"), &[]);
-        let mut git = find().expect("found");
+        let folder = tmp.path();
+        let mut git = script(folder, "#!/bin/sh\nexec sleep 600\n");
+        let start = Instant::now();
         assert!(git.ask(folder, &["x"]).is_err());
-        assert!(find().is_err());
+        assert!(start.elapsed() < TIME_CAP * 2);
+        note_slow(Path::new("/another/slow/one"));
+        for slow in [folder, Path::new("/another/slow/one")] {
+            assert!(Git::new(folder.join("git"), slow, &[]).is_err());
+        }
+    }
+
+    /// Only the variables git needs to find its settings reach it.
+    #[test]
+    fn a_question_passes_on_no_other_variable() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = ["HOME", "ODD", "GIT_TRACE", "BASH_ENV", "PATH"]
+            .map(|name| (name.to_owned(), format!("/odd/{name}")));
+        let text = "#!/bin/sh\necho \"$HOME $ODD $GIT_TRACE $BASH_ENV $PATH\"\n";
+        let mut git = script(tmp.path(), text);
+        git.env = &env;
+        let answer = git.told(tmp.path(), &["x"]).expect("an answer");
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("/odd/HOME "), "{text}");
+        assert_eq!(text.matches("/odd/").count(), 1, "{text}");
+    }
+
+    /// A wait that failed is no answer.
+    #[test]
+    fn a_failed_wait_asks() {
+        assert_eq!((polled(0), polled(1)), (Ok(false), Ok(true)));
+        assert!(polled(-1).is_err());
     }
 }

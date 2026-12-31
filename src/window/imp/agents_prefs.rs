@@ -3351,6 +3351,7 @@ pub(super) mod tests {
                 cwd: Some("/w"),
                 home: None,
                 env: &[],
+                own_env: &[],
             };
             let rule = Rule::new("*", "Bash", "ls -la")
                 .and_then(|r| r.complete(&c))

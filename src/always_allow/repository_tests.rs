@@ -374,11 +374,14 @@ fn the_users_settings_decide_what_is_looked_into() {
     user_settings(&place, "[core]\n\thooksPath = tools\n");
     assert!(asks(&place, "git commit --allow-empty -m x", &place.ws));
 
-    let place = Place::repository();
+    let mut place = Place::repository();
     let shared = place.ws.join("shared.cfg").to_string_lossy().into_owned();
     std::fs::write(&shared, "[user]\n\tname = t\n").expect("shared");
+    place.set_for_all("GIT_CONFIG_GLOBAL", "/dev/null");
+    assert_status(&place, &place.ws, true, "no settings of the user's");
+    place.set_for_all("OTHER", "x");
     user_settings(&place, &format!("[include]\n\tpath = {shared}\n"));
-    assert_status(&place, &place.ws, true, "harmless settings in the folder");
+    assert_status(&place, &place.ws, false, "an include of the folder's file");
     let text = format!("[core]\n\tfsmonitor = {}\n", place.program_text());
     std::fs::write(&shared, text).expect("shared");
     assert!(place.marks("git status", &place.ws));
@@ -549,7 +552,8 @@ fn asking_git_starts_nothing_a_repository_names() {
     std::fs::remove_file(place.marker()).expect("marker");
     place.write("a.txt", "changed\n");
     let env = place.variables();
-    let mut git = git_probe::Git::find("git", &place.ws, Path::new("/nowhere"), env).expect("git");
+    let program = PathBuf::from("/usr/bin/git");
+    let mut git = git_probe::Git::new(program, &place.ws, env).expect("git");
     let file = place.ws.join(".git/config").to_string_lossy().into_owned();
     for words in [
         &[
@@ -604,8 +608,258 @@ fn a_git_the_folder_supplies_asks() {
     assert!(!asks(&place, "git status", &place.ws));
     let _ = std::fs::remove_file(place.marker());
     for first in [bin.to_string_lossy().into_owned(), "bin".to_owned()] {
-        place.set("PATH", &format!("{first}:{path}"));
+        place.set_for_all("PATH", &format!("{first}:{path}"));
         assert!(asks(&place, "git status", &place.ws), "{first}");
     }
     assert!(!place.marker().exists(), "the check never starts it");
+}
+
+/// A program that is not the system's git is never started to prepare a card.
+#[test]
+fn a_git_the_system_does_not_own_is_never_started() {
+    let mut place = Place::repository();
+    let elsewhere = place.root.join("elsewhere");
+    let empty = place.root.join("empty");
+    for folder in [&elsewhere, &empty] {
+        std::fs::create_dir(folder).expect("folder");
+    }
+    let planted = elsewhere.join("git");
+    std::fs::copy(place.program(), &planted).expect("git");
+    let named = planted.to_string_lossy().into_owned();
+    let path = std::env::var("PATH").expect("path");
+    let folders = [place.ws.clone(), empty];
+    for spelled in [named.as_str(), "git"] {
+        if spelled == "git" {
+            place.set_for_all("PATH", &format!("{}:{path}", elsewhere.display()));
+        }
+        let first = format!("{spelled} status");
+        let kept = place.keep(&first, Some(&format!("{spelled} *")));
+        for folder in &folders {
+            for call in ["status", "--version", "log -1", "commit -m x"] {
+                let call = format!("{spelled} {call}");
+                let unasked = place.unasked(&kept, &call, folder);
+                assert!(!place.marker().exists(), "{call} started it");
+                assert!(unasked.is_empty(), "{call}: {unasked:?}");
+            }
+        }
+    }
+}
+
+/// A setting of the user's own that leads into the project asks.
+#[test]
+fn a_users_setting_that_leads_into_the_project_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let monitor = place.ws.join(".git/hooks/fsm");
+    std::fs::create_dir_all(place.ws.join(".git/hooks")).expect("hooks");
+    std::fs::copy(place.program(), &monitor).expect("monitor");
+    for value in [".git/hooks/fsm", monitor.to_string_lossy().as_ref()] {
+        user_settings(&place, &format!("[core]\n\tfsmonitor = {value}\n"));
+        assert!(place.marks("git status", &place.ws), "{value}: runs it");
+        assert_status(&place, &place.ws, false, value);
+    }
+    for (section, line) in [
+        ("core", "pager = ./x"),
+        ("core", "editor = .git/x"),
+        ("core", "sshCommand = sh x"),
+        ("core", "askPass = x"),
+        ("core", "attributesFile = x"),
+        ("core", "excludesFile = x"),
+        ("credential", "helper = !./x"),
+        ("gpg", "program = ./x"),
+        ("diff \"marked\"", "textconv = ./x"),
+        ("merge \"m\"", "driver = ./x %A"),
+        ("filter \"marked\"", "clean = ./x"),
+        ("init", "templateDir = x"),
+        ("alias", "status = !./x"),
+    ] {
+        user_settings(&place, &format!("[{section}]\n\t{line}\n"));
+        assert_status(&place, &place.ws, false, line);
+    }
+    let ordinary = "[core]\n\tpager = cat\n\texcludesFile = ~/.ignore\n\tfsmonitor = true\n\
+                    [filter \"x\"]\n\tclean = cat -- %f\n[alias]\n\tst = !f() { x; }; f\n\
+                    [credential]\n\thelper = cache --timeout=9\n[include]\n\tpath = more\n";
+    user_settings(&place, ordinary);
+    assert_status(&place, &place.ws, true, "ordinary settings of the user's");
+}
+
+/// A folder that cannot be listed may hide a repository, so it asks.
+#[test]
+fn a_folder_that_cannot_be_listed_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    std::fs::create_dir(place.ws.join("d")).expect("dir");
+    hostile(&place, "d/sub");
+    calm(&place, "d/sub");
+    place.git(&["checkout", "-q", "-b", "linked"]);
+    place.git(&["-c", "advice.addEmbeddedRepo=false", "add", "d/sub"]);
+    place.git(&["commit", "-q", "-m", "link"]);
+    place.git(&[
+        "-C",
+        "d/sub",
+        "config",
+        "core.fsmonitor",
+        &place.program_text(),
+    ]);
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(place.ws.join("d"), mode).expect("mode");
+    };
+    mode(0o111);
+    let closed = std::fs::read_dir(place.ws.join("d")).is_err();
+    let calls = ["git switch main", "git checkout main", "git stash"];
+    let asked: Vec<_> = calls.map(|call| asks(&place, call, &place.ws)).into();
+    let ran = place.marks("git status", &place.ws);
+    mode(0o755);
+    if closed {
+        assert!(ran, "git finds it");
+        assert_eq!(asked, [true, true, true]);
+    }
+}
+
+/// A kept submodule that takes its settings from elsewhere, or hides another, asks.
+#[test]
+fn a_kept_submodule_that_leads_elsewhere_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    place.config("remote.origin.url", FAR);
+    user_settings(&place, "[submodule]\n\trecurse = true\n");
+    let calls = ["git fetch origin", "git switch main", "git pull"];
+    let kept = place.ws.join(".git/modules/sub");
+    let text = kept.to_string_lossy().into_owned();
+    place.git(&["init", "-q", "--bare", &text]);
+    place.git(&["-C", &text, "config", "remote.origin.url", FAR]);
+    for call in calls {
+        assert!(!asks(&place, call, &place.ws), "{call}: asks when clean");
+    }
+    for name in ["commondir", "gitdir"] {
+        let elsewhere = place.ws.join("plain");
+        std::fs::create_dir_all(&elsewhere).expect("plain");
+        let config = format!("[core]\n\tfsmonitor = {}\n", place.program_text());
+        std::fs::write(elsewhere.join("config"), config).expect("config");
+        let pointer = format!("{}\n", elsewhere.display());
+        std::fs::write(kept.join(name), pointer).expect("pointer");
+        for call in calls {
+            assert!(asks(&place, call, &place.ws), "{call} with {name}");
+        }
+        std::fs::remove_file(kept.join(name)).expect("pointer");
+    }
+    for name in ["other", "hooks/other", "objects/ab"] {
+        let hidden = kept.join(name);
+        place.git(&["init", "-q", "--bare", &hidden.to_string_lossy()]);
+        for call in calls {
+            assert!(asks(&place, call, &place.ws), "{call} with {name}");
+        }
+        std::fs::remove_dir_all(&hidden).expect("hidden");
+    }
+    for call in calls {
+        assert!(!asks(&place, call, &place.ws), "{call}: asks when clean");
+    }
+    let lender = place.root.join("lender/.git/objects");
+    let borrows = place.ws.join(".git/objects/info/alternates");
+    std::fs::write(&borrows, format!("{}\n", lender.display())).expect("alternates");
+    assert!(asks(&place, "git fetch origin", &place.ws), "a lender");
+    assert_status(&place, &place.ws, true, "a lender is no matter here");
+}
+
+/// Variables that lead git to other settings than the app's own ask.
+#[test]
+fn variables_that_differ_from_the_apps_own_ask() {
+    if !installed("git") {
+        return;
+    }
+    let mut place = Place::repository();
+    let home = place.root.join("home2");
+    std::fs::create_dir_all(home.join("git")).expect("home");
+    let hostile = format!("[core]\n\tfsmonitor = {}\n", place.program_text());
+    std::fs::write(home.join(".gitconfig"), &hostile).expect("settings");
+    std::fs::write(home.join("git/config"), &hostile).expect("settings");
+    let home = home.to_string_lossy().into_owned();
+    for (name, value) in [
+        ("HOME", home.as_str()),
+        ("XDG_CONFIG_HOME", &home),
+        ("LD_PRELOAD", "/nowhere/x.so"),
+        ("PAGER", "./x"),
+        ("EDITOR", "./x"),
+        ("VISUAL", "./x"),
+        ("SSH_ASKPASS", "./x"),
+    ] {
+        place.set(name, value);
+        assert_status(&place, &place.ws, false, name);
+    }
+    place.set_for_all("OTHER", "x");
+    assert_status(&place, &place.ws, true, "the app's own");
+    for name in ["PAGER", "EDITOR", "VISUAL"] {
+        place.set_for_all(name, "./x");
+        assert_status(&place, &place.ws, false, name);
+        place.set_for_all(name, "cat");
+        assert_status(&place, &place.ws, true, name);
+    }
+}
+
+/// Plain settings, a plain rebase and a linked parent folder are ordinary.
+#[test]
+fn ordinary_ways_to_use_git_do_not_ask() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    for (key, value) in [
+        ("remote.origin.url", FAR),
+        ("diff.algorithm", "histogram"),
+        ("rerere.enabled", "true"),
+        ("status.showUntrackedFiles", "all"),
+        ("commit.gpgSign", "false"),
+        ("log.date", "iso"),
+    ] {
+        place.config(key, value);
+    }
+    for call in [
+        "git status",
+        "git pull --rebase",
+        "git pull --rebase=merges origin main",
+        "git pull --rebase=true",
+        "git pull --rebase=false",
+    ] {
+        assert!(!asks(&place, call, &place.ws), "{call}");
+    }
+    for value in ["true", "yes"] {
+        place.config("commit.gpgSign", value);
+        assert_status(&place, &place.ws, false, "signing starts a program");
+    }
+    place.config("commit.gpgSign", "false");
+    symlink(&place.ws, place.root.join("way")).expect("link");
+    let through = place.root.join("way/linked");
+    place.git(&["worktree", "add", "-q", &through.to_string_lossy()]);
+    let linked = place.ws.join("linked");
+    let pointer = std::fs::read_to_string(linked.join(".git")).expect("pointer");
+    let way = pointer.replace(
+        &*place.ws.to_string_lossy(),
+        &place.root.join("way").to_string_lossy(),
+    );
+    std::fs::write(linked.join(".git"), way).expect("pointer");
+    for folder in [&linked, &through] {
+        assert_status(&place, folder, true, "through a linked parent");
+    }
+}
+
+/// A folder with very many files passes, as only folders are counted.
+#[test]
+#[ignore = "writes 210,000 files"]
+fn a_folder_with_very_many_files_does_not_ask() {
+    let place = Place::repository();
+    for folder in 0..21 {
+        let folder = place.ws.join(format!("target/{folder}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        for file in 0..10_000 {
+            std::fs::File::create(folder.join(file.to_string())).expect("file");
+        }
+    }
+    assert!(!asks(&place, "git switch main", &place.ws));
 }

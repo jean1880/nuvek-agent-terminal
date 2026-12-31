@@ -2874,12 +2874,14 @@ impl Inner {
         let (workspace, cwd) = self.rule_dirs(input, action.as_ref());
         let home = Self::home();
         let variables = crate::agent_home::child_env(&self.launch_env.borrow());
+        let own = crate::codex_home::process_env();
         let ctx = crate::always_allow::Context {
             driver: driver.info().key,
             workspace: &workspace,
             cwd: cwd.as_deref(),
             home: home.as_deref(),
             env: &variables,
+            own_env: &own,
         };
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
@@ -3101,6 +3103,7 @@ impl Inner {
             cwd: pending.and_then(|(_, cwd, _)| cwd.as_deref()),
             home: home.as_deref(),
             env: &[],
+            own_env: &[],
         };
         let scope = if decision == Decision::AllowAlways {
             crate::always_allow::Scope::Always
@@ -6966,6 +6969,7 @@ pub(crate) mod tests {
                         cwd: None,
                         home: None,
                         env: &[],
+                        own_env: &[],
                     },
                 )
                 .unwrap();
@@ -7056,6 +7060,7 @@ pub(crate) mod tests {
                         cwd: None,
                         home: None,
                         env: &[],
+                        own_env: &[],
                     },
                 )
                 .unwrap();
@@ -11544,6 +11549,7 @@ pub(crate) mod tests {
                 cwd: Some(&cwd),
                 home: None,
                 env: &[],
+                own_env: &[],
             };
             let touch = crate::always_allow::Action::Shell {
                 command: "touch b.tmp".into(),

@@ -1435,6 +1435,38 @@ fn scripted_a_held_permission_card_never_outlives_its_request() {
     });
 }
 
+/// Checks that a permission request that takes over another's id is the one shown.
+#[test]
+fn scripted_a_replaced_permission_request_is_never_the_one_shown() {
+    in_loop(|ctx| {
+        let fixture = Fixture::new();
+        let session = fixture.session();
+        fixture.prompt(&session, "pending");
+        fixture.wait_pending(ctx);
+        let generation = session.inner.generation.get();
+        let feed = |line: &str| session.inner.on_line(generation, line, false);
+        let first = permission_line(&fixture, 903);
+        let other = first.replace("\"network\":{\"enabled\":true}", "\"fileSystem\":{}");
+        assert_ne!(first, other);
+        feed(&first);
+        feed(&other);
+        settle(ctx);
+        assert_eq!(permission_cards(&fixture), 1);
+        let shows = |text: &str| {
+            let cards = session.inner.codex_permissions.borrow();
+            let mut cards = cards.values();
+            let only = cards.next().filter(|_| cards.next().is_none());
+            only.is_some_and(|card| format!("{:?}", card.original.event).contains(text))
+        };
+        assert!(shows("fileSystem"), "the later request");
+        feed(&first);
+        settle(ctx);
+        assert_eq!(permission_cards(&fixture), 2);
+        assert!(shows("network"), "the card on screen was replaced");
+        session.shutdown(false);
+    });
+}
+
 /// Checks that a request that changed while waiting is shown again, not sent.
 #[test]
 fn scripted_a_request_that_changed_while_waiting_is_shown_again_not_sent() {

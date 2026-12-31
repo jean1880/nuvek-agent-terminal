@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::git_settings::{Proof, Unproved};
-use super::{basename, command_tokens, git_probe, git_settings, rg_settings, Action, Context};
+use super::{
+    basename, claude_folder, command_tokens, git_probe, git_settings, rg_settings, Action, Context,
+    Said,
+};
 
 /// What is known about the programs a command may start without naming them.
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +31,7 @@ pub struct HiddenCheck {
     argv: Vec<String>,
     cwd: Option<String>,
     workspace: PathBuf,
+    said: Said,
     env: Vec<(String, String)>,
     own: Vec<(String, String)>,
 }
@@ -54,9 +58,16 @@ impl HiddenCheck {
             argv,
             cwd: cwd.map(str::to_owned),
             workspace: workspace.to_owned(),
+            said: Said::default(),
             env,
             own,
         })
+    }
+
+    /// Notes how the folder of the command is known.
+    pub fn said(mut self, said: Said) -> Self {
+        self.said = said;
+        self
     }
 
     /// The folder a slow check is remembered for.
@@ -67,15 +78,29 @@ impl HiddenCheck {
     /// Reads the disk and asks git, so it is for a worker thread.
     pub(super) fn run(self) -> Checked {
         let cwd = self.cwd.as_deref();
+        let word = self.argv.first().map_or("", String::as_str);
         let proof = if git_probe::was_slow(self.folder()) {
             Err(git_probe::SLOW_REPOSITORY)
-        } else if self.argv.first().is_some_and(|w| basename(w) == "rg") {
-            git_settings::prove_path(cwd, &self.workspace, &self.env)
+        } else if let Err(unknown) = self.folder_known() {
+            Err(unknown)
+        } else if basename(word) == "rg" {
+            git_settings::prove_program(word, cwd, &self.workspace, &self.env)
                 .and_then(|()| rg_settings::prove(cwd, &self.env))
         } else {
             git_settings::prove(&self.argv, cwd, &self.workspace, &self.env, &self.own)
         };
         self.found(proof)
+    }
+
+    /// Proves that the command runs in the folder it is judged in.
+    fn folder_known(&self) -> Proof<()> {
+        match &self.said {
+            Said::Nowhere => Err(Unproved("a folder the agent did not say")),
+            Said::InRequest => Ok(()),
+            Said::ByClaude { settings } => {
+                claude_folder::prove(self.cwd.as_deref(), &self.workspace, &self.env, settings)
+            }
+        }
     }
 
     /// Runs the check on a worker thread; without a result after `wait` the command asks.
@@ -119,6 +144,7 @@ impl Hidden<'_> {
                     argv: argv.to_owned(),
                     cwd: ctx.cwd.map(str::to_owned),
                     workspace: ctx.workspace.to_owned(),
+                    said: Said::default(),
                     env: env.to_owned(),
                     own: env.to_owned(),
                 };

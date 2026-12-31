@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::git_probe::Setting;
-use super::git_settings::{is_far, trusted_file, Proof, Unproved, UNTRUSTED_GIT};
+use super::git_settings::{starts_far, trusted_file, Proof, Unproved, UNTRUSTED_GIT};
 use super::{basename, launches, simple_command_tokens, user_keys, RUNNERS};
 
 pub(super) type Variables = [(String, String)];
@@ -95,9 +95,18 @@ const FILE_KEYS: &[&str] = &[
     "proxysslcert",
     "proxysslkey",
     "proxysslcainfo",
+    "ignorerevsfile",
+    "orderfile",
+    "skiplist",
 ];
 
 const SWITCH: &[&str] = &["true", "false", "yes", "no", "on", "off", "1", "0", ""];
+
+const STRATEGIES: &[&str] = &["ort", "recursive", "resolve", "octopus", "ours", "subtree"];
+
+const DRIVERS: &[&str] = &["text", "binary", "union"];
+
+const REPOSITORY_TEXT: &[&str] = &["%f", "%P", "%S", "%X", "%Y"];
 
 /// The folders an agent may write, and where the programs of its calls are found.
 pub(super) struct Reach {
@@ -137,6 +146,28 @@ pub(super) fn rebases_plainly(value: &str) -> bool {
     switches(value) || matches!(value, "merges" | "m")
 }
 
+/// Whether git's own text for a driver, such as a file name, can only be a whole argument.
+fn driver_text_ok(value: &str) -> bool {
+    let holds = |word: &str| REPOSITORY_TEXT.iter().any(|text| word.contains(text));
+    if !holds(value) {
+        return true;
+    }
+    let (mut before, mut ended) = ("", false);
+    for word in value.split(' ').filter(|word| !word.is_empty()) {
+        if holds(word) && !ended && !word.contains('=') && !before.starts_with('-') {
+            return false;
+        }
+        ended |= word == "--";
+        before = word;
+    }
+    !value.contains(['\'', '"'])
+}
+
+/// Whether every pinned key is written out, so that none is read from a file.
+fn pins_keys(value: &str) -> bool {
+    value.split(';').all(|key| key.starts_with("sha256//"))
+}
+
 impl Reach {
     /// Reads where programs come from for a git call with `env` in `workspace`, or refuses it.
     pub fn new(env: &Variables, own: &Variables, workspace: &Path) -> Proof<Self> {
@@ -152,11 +183,16 @@ impl Reach {
     /// Reads where programs come from for any call with `env` in `workspace`.
     pub fn searching(env: &Variables, workspace: &Path) -> Proof<Self> {
         let path = variable(env, "PATH").ok_or(ODD_PATH)?;
+        let home = variable(env, "HOME");
+        let unclear = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+        if unclear(path) || home.is_some_and(unclear) {
+            return Err(ODD_PATH);
+        }
         let path: Vec<PathBuf> = std::env::split_paths(path).collect();
         if !path.iter().all(|folder| folder.is_absolute()) {
             return Err(ODD_PATH);
         }
-        let home = variable(env, "HOME").map(PathBuf::from);
+        let home = home.map(PathBuf::from);
         let mut reach = Self {
             path,
             home: home.filter(|home| home.is_absolute()),
@@ -173,6 +209,20 @@ impl Reach {
             return Err(OWN_PROGRAM);
         }
         Ok(())
+    }
+
+    /// Refuses the program the word `word` starts when it is, or leads to, one of the project.
+    pub fn judge_program(&self, word: &str) -> Proof<()> {
+        let named = PathBuf::from(word);
+        let file = if !word.contains('/') {
+            self.find(word)?
+        } else if named.is_absolute() {
+            Some(named)
+        } else {
+            return Err(OWN_PROGRAM);
+        };
+        let ours = file.is_some_and(|file| self.inside(&file));
+        (!ours).then_some(()).ok_or(OWN_PROGRAM)
     }
 
     /// Judges every program the variables lead git to, once every project folder is added.
@@ -272,11 +322,23 @@ impl Reach {
 
     /// Whether each command of a plain pipe `value` runs nothing of the project.
     fn pager_ok(&self, value: &str) -> bool {
-        value.split('|').all(|part| self.command_ok(part.trim()))
+        value
+            .split('|')
+            .all(|part| self.command_ok(part.trim_matches(' ')))
     }
 
     /// Whether the command line `value` runs nothing of the project.
     fn command_ok(&self, value: &str) -> bool {
+        self.line_ok(value, false)
+    }
+
+    /// Whether the command line `value` runs nothing of the project, where only `ssh` may launch.
+    fn ssh_ok(&self, value: &str) -> bool {
+        self.line_ok(value, true)
+    }
+
+    /// Whether a command line runs nothing of the project, with or without `ssh` as its program.
+    fn line_ok(&self, value: &str, ssh: bool) -> bool {
         let home = self.home.as_ref().map(|home| home.to_string_lossy());
         let whole = |word: &str| match (word.strip_prefix("~/"), &home) {
             (Some(rest), Some(home)) => format!("{home}/{rest}"),
@@ -297,7 +359,7 @@ impl Reach {
             self.find(program).ok().flatten()
         };
         found.is_some_and(|file| file.is_absolute() && !self.inside(&file))
-            && (!runs || name == "ssh")
+            && (!runs || (ssh && name == "ssh"))
             && rest.iter().all(|word| {
                 let option = name == "ssh" && word.to_ascii_lowercase().contains("command");
                 !option && self.word_ok(word)
@@ -385,7 +447,7 @@ impl Reach {
             ("submodule", Some(_), "update") => value
                 .strip_prefix('!')
                 .is_none_or(|line| self.command_ok(line)),
-            ("url", Some(base), "insteadof" | "pushinsteadof") => is_far(base),
+            ("url", Some(base), "insteadof" | "pushinsteadof") => starts_far(base),
             ("protocol", Some("http" | "https" | "ssh" | "git"), "allow") => true,
             ("protocol", _, "allow") => matches!(value, "never" | "user"),
             ("pull", None, "rebase") | ("branch", Some(_), "rebase") => rebases_plainly(value),
@@ -395,10 +457,17 @@ impl Reach {
                 value.is_empty() || self.pager_ok(value)
             }
             ("core", None, "fsmonitor") => switches(value) || self.command_ok(value),
+            ("core", None, "sshcommand") => value.is_empty() || self.ssh_ok(value),
+            ("pull", None, "twohead" | "octopus") => {
+                value.split(' ').all(|name| STRATEGIES.contains(&name))
+            }
+            ("merge", Some(_), "recursive") => DRIVERS.contains(&value),
+            ("mailmap", None, "file") => self.file_ok(value, None),
+            ("http", _, "pinnedpubkey") => pins_keys(value) || self.file_ok(value, None),
             ("trace2", ..) if switches(value) => true,
             (_, _, name) if FILE_KEYS.contains(&name) => self.file_ok(value, None),
             (_, _, name) if PROGRAM_KEYS.contains(&name) => {
-                value.is_empty() || self.command_ok(value)
+                value.is_empty() || (driver_text_ok(value) && self.command_ok(value))
             }
             _ => !self.names_our_file(value),
         }
@@ -533,6 +602,9 @@ mod tests {
             ("pager.log", "./run"),
             ("core.sshcommand", "ssh -o ProxyCommand=x"),
             ("core.sshcommand", "ssh -F run"),
+            ("core.pager", "ssh host"),
+            ("core.editor", "ssh host"),
+            ("gpg.program", "ssh"),
             ("core.hookspath", ".git/tools"),
             ("core.hookspath", &beside.project.to_string_lossy()),
             ("core.attributesfile", "attributes"),
@@ -584,6 +656,9 @@ mod tests {
             "cat | sh",
             "cat || cat",
             "cat |",
+            "cat |\n./run",
+            "cat\n| cat",
+            "cat |\tcat",
             "cat | less; cat",
             "cat | less > x",
             "cat | less '+!run'",

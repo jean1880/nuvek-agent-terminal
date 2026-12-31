@@ -71,6 +71,7 @@ struct Shared {
     watchers: RefCell<Vec<PhaseCallback>>,
     key_file: RefCell<KeyFileHold>,
     environs: [Environ; 2],
+    argv: Vec<String>,
 }
 
 impl Shared {
@@ -251,6 +252,7 @@ impl AgentProcess {
             watchers: RefCell::new(Vec::new()),
             key_file: RefCell::new(spec.key_file.clone()),
             environs: [started, child_environ(&[], &[])],
+            argv: spec.argv.clone(),
         });
         spawn_reader(shared.clone(), stdout, Box::new(on_stdout), "stdout");
         spawn_reader(shared.clone(), stderr, Box::new(on_stderr), "stderr");
@@ -273,6 +275,20 @@ impl AgentProcess {
             let text = |s: &OsString| s.to_string_lossy().into_owned();
             env.iter().map(|(k, v)| (text(k), text(v))).collect()
         })
+    }
+
+    /// Each settings value on this process's command line.
+    pub fn settings_given(&self) -> Vec<String> {
+        let mut words = self.shared.argv.iter();
+        let mut given = Vec::new();
+        while let Some(word) = words.next() {
+            if word == "--settings" {
+                given.extend(words.next().cloned());
+            } else if let Some(value) = word.strip_prefix("--settings=") {
+                given.push(value.to_owned());
+            }
+        }
+        given
     }
 
     /// The process id (also its process group id), when the spawn reported one.
@@ -566,6 +582,8 @@ impl std::fmt::Debug for AgentEnv {
 
 type Environ = Vec<(OsString, OsString)>;
 
+pub const KEEPS_FOLDER: (&str, &str) = ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
+
 /// Returns every variable of a process started now with `env` and without `unset`.
 fn child_environ(env: &[(String, String)], unset: &[String]) -> Environ {
     child_environ_from(
@@ -576,7 +594,7 @@ fn child_environ(env: &[(String, String)], unset: &[String]) -> Environ {
     )
 }
 
-/// Returns `inherited` without `unset`, with the shell's `PATH` and then `env` on top.
+/// Returns `inherited` without `unset`, then the shell's `PATH`, `env` and [`KEEPS_FOLDER`] on top.
 fn child_environ_from(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     shell_path: Option<&str>,
@@ -588,7 +606,7 @@ fn child_environ_from(
         .collect();
     let path = shell_path.map(|path| ("PATH", path));
     let given = exported(env).map(|(name, value)| (name.as_str(), value.as_str()));
-    for (name, value) in path.into_iter().chain(given) {
+    for (name, value) in path.into_iter().chain(given).chain([KEEPS_FOLDER]) {
         all.retain(|(old, _)| old != name);
         all.push((name.into(), value.into()));
     }
@@ -946,6 +964,33 @@ mod tests {
             assert_eq!(value(&started, "PATH").as_deref(), Some("/own"));
             assert_eq!(value(&started, "MARK").as_deref(), Some("a=b"));
             assert_eq!(value(&plain, "MARK"), None);
+        });
+    }
+
+    /// No profile takes away the variable that keeps Claude's commands in one folder.
+    #[test]
+    fn every_process_keeps_claude_in_its_folder() {
+        let name = "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR";
+        let mut spec = sh(&format!("echo \"${name}\""));
+        spec.env = vec![(name.into(), "0".into())];
+        spec.unset = vec![name.into()];
+        in_loop(|ctx| {
+            let (_proc, out, _err, exit) = start(&spec);
+            assert!(pump_until(ctx, 10, || exit.get().is_some()));
+            assert_eq!(*out.borrow(), ["1"]);
+            let env = AgentEnv {
+                env: spec.env.clone(),
+                unset: spec.unset.clone(),
+            };
+            let side = run_side(
+                spec.argv.clone(),
+                None,
+                &env,
+                std::time::Duration::from_secs(10),
+            );
+            let (said, ok) = ctx.block_on(side);
+            assert!(ok);
+            assert_eq!(said.trim(), "1");
         });
     }
 

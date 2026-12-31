@@ -388,7 +388,12 @@ impl Inner {
             self.open_approvals.borrow_mut().clear();
             return;
         }
-        let held: Vec<String> = self.held_permissions.borrow_mut().drain().collect();
+        let held: Vec<String> = self
+            .held_permissions
+            .borrow_mut()
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
         let checks = std::mem::take(&mut *self.held_checks.borrow_mut());
         for wire in held.into_iter().chain(checks.into_keys()) {
             self.deny_request(wire, message.as_str());

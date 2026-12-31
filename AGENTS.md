@@ -1290,9 +1290,26 @@ Architectural mandates, standards, and workflows for this codebase.
   on a worker thread, once per request (`HiddenCheck`). The session holds the request,
   unanswered and unshown, until the result is in (`hold_for_check`); one that ended, was
   replaced or belongs to a stopped turn or agent is dropped, and a gate without a result for
-  that very command asks. `rg` is matched only when
+  that very command asks. A Stop on any card and every turn end deny what is still held, and a
+  request that takes over the id of a card on screen expires that card first
+  (`expire_replaced`). An address counts as each thing the user's `insteadOf` and
+  `pushInsteadOf` can make of it (`Check::leads_far`). A user's setting that hands the
+  repository's own text to something that reads it as instructions stays off the list
+  (`rebase.instructionFormat`), and a driver's `%f` or `%P` may only be a whole argument
+  (`driver_text_ok`). A `.lfsconfig` in the folder or the index asks before a checkout when a
+  Git LFS filter is set up; one that only the fetched or chosen commit holds is not seen.
+  A command must run in the folder it is judged in (`Said`). Claude's permission request names
+  none, so the adapter has Claude report it before each Bash call (a `PreToolUse` callback,
+  `approval_folder`), and every process is started with `KEEPS_FOLDER`, which takes Claude back to
+  its folder after each command. No report, a process without that variable, or settings that
+  change it ask (`always_allow/claude_folder.rs`); so does any `env` block in the project's
+  `.claude` settings, as Claude hands those variables to its commands. Codex names the folder in
+  its request; a missing or relative one asks. `rg` is matched only when
   the file `RIPGREP_CONFIG_PATH` names in the agent's launch environment holds known options
-  alone (`rg_settings.rs`); a value a shell profile sets is not seen. The check runs before the
+  alone (`rg_settings.rs`). Known limits: a variable set by a shell start-up file, by the `env`
+  block of the user's own Claude settings, by a hook, or by `shell_environment_policy` in a Codex
+  configuration is not seen, nor one from a project `env` block that was taken out again while
+  the agent runs. The check runs before the
   command, so a change in between is not seen. Other agents do not run it, so an export
   (`permissions.toml`, Claude, Antigravity, Codex) holds only rules on an allowlist: plain read
   programs (`READS`), and a named step of a build tool as an exact command alone (`BUILDERS`, `BUILD_STEPS`,

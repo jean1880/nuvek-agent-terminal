@@ -496,6 +496,10 @@ pub trait Adapter {
     fn is_own_bridge_approval(&self, _request: &str) -> bool {
         false
     }
+    /// Returns the folder the agent reported for the command of a pending approval.
+    fn approval_folder(&self, _request: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Maps one line of a JSON-lines protocol to events.

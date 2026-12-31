@@ -156,7 +156,6 @@ const KEYS: &[(&str, &[&str])] = &[
         &[
             "helper",
             "interactive",
-            "protectprotocol",
             "sanitizeprompt",
             "usehttppath",
             "username",
@@ -167,7 +166,6 @@ const KEYS: &[(&str, &[&str])] = &[
         &[
             "helper",
             "interactive",
-            "protectprotocol",
             "provider",
             "sanitizeprompt",
             "usehttppath",
@@ -452,7 +450,6 @@ const KEYS: &[(&str, &[&str])] = &[
             "autostash",
             "backend",
             "forkpoint",
-            "instructionformat",
             "maxlabellength",
             "missingcommitscheck",
             "rebasemerges",

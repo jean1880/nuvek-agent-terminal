@@ -581,6 +581,7 @@ fn asking_git_starts_nothing_a_repository_names() {
         ],
         &["symbolic-ref", "-q", "HEAD"],
         &["ls-files", "-s", "-z"],
+        &["ls-files", "-z", "--", ".lfsconfig"],
     ] {
         let answer = git.ask(&place.ws, words).expect("an answer");
         assert!(!place.marker().exists(), "{words:?}");
@@ -966,4 +967,175 @@ fn a_folder_with_very_many_files_does_not_ask() {
         }
     }
     assert!(!asks(&place, "git switch main", &place.ws));
+}
+
+/// A setting of the user's that turns the repository's own text into instructions asks.
+#[test]
+fn a_users_setting_that_runs_the_repositorys_text_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    for (text, covered) in [
+        ("[rebase]\n\tautoSquash = true\n", true),
+        ("[rebase]\n\tinstructionFormat = %B\n", false),
+        ("[credential]\n\tprotectProtocol = false\n", false),
+        (
+            "[credential \"https://example.com\"]\n\tprotectProtocol = false\n",
+            false,
+        ),
+        ("[filter \"x\"]\n\tclean = cat -- %f\n", true),
+        ("[filter \"x\"]\n\tclean = cat --name=%f\n", true),
+        ("[filter \"x\"]\n\tclean = cat -p %f\n", true),
+        ("[filter \"x\"]\n\tclean = cat %f\n", false),
+        ("[filter \"x\"]\n\tclean = cat -- '%f'\n", false),
+        ("[filter \"x\"]\n\tsmudge = \"cat -- \\\"%f\\\"\"\n", false),
+        ("[merge \"x\"]\n\tdriver = cat %O %A %B -p %P\n", true),
+        ("[merge \"x\"]\n\tdriver = cat %O %A %B '%P'\n", false),
+        ("[pull]\n\ttwohead = ort resolve\n", true),
+        ("[pull]\n\ttwohead = mine\n", false),
+        ("[pull]\n\toctopus = octopus\n", true),
+        ("[pull]\n\toctopus = octopus mine\n", false),
+        ("[merge \"x\"]\n\trecursive = binary\n", true),
+        ("[merge \"x\"]\n\trecursive = mine\n", false),
+    ] {
+        user_settings(&place, text);
+        assert_status(&place, &place.ws, covered, text);
+    }
+}
+
+/// Each setting of the user's that names a file asks when the file is one of the project.
+#[test]
+fn a_users_setting_that_reads_a_file_of_the_project_asks() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let ours = place.ws.join("not-there-yet");
+    for (section, key) in [
+        ("blame", "ignoreRevsFile"),
+        ("diff", "orderFile"),
+        ("mailmap", "file"),
+        ("fsck", "skipList"),
+        ("http", "pinnedPubkey"),
+    ] {
+        for (value, covered) in [
+            ("~/kept", true),
+            ("not-there-yet", false),
+            (ours.to_string_lossy().as_ref(), false),
+        ] {
+            user_settings(&place, &format!("[{section}]\n\t{key} = {value}\n"));
+            assert_status(&place, &place.ws, covered, &format!("{key} = {value}"));
+        }
+    }
+    user_settings(
+        &place,
+        "[http]\n\tpinnedPubkey = \"sha256//a=;sha256//b=\"\n",
+    );
+    assert_status(&place, &place.ws, true, "keys written out");
+}
+
+/// An address counts as what the user's settings turn it into.
+#[test]
+fn an_address_is_judged_as_git_rewrites_it() {
+    if !installed("git") {
+        return;
+    }
+    let rewrite =
+        |base: &str, key: &str, from: &str| format!("[url \"{base}\"]\n\t{key} = {from}\n");
+    let hub = "https://example.com/";
+    let short = rewrite("gh:", "insteadOf", hub);
+    let pushed = rewrite("gh:", "pushInsteadOf", hub);
+    let file = rewrite("file:", "insteadOf", hub);
+    let ssh = rewrite("git@example.com:", "insteadOf", hub);
+    let longer = format!(
+        "{short}{}",
+        rewrite("git@example.com:", "insteadOf", "https://")
+    );
+    for (settings, address, covered) in [
+        (&short, "https://example.com/a.git", true),
+        (&short, "https://example.com/:a", false),
+        (&short, "https://example.com/", false),
+        (&pushed, "https://example.com/:a", false),
+        (&file, "https://example.com////srv/a", false),
+        (&ssh, "https://example.com/a.git", true),
+        (&ssh, "https://example.com/-oProxyCommand=x", false),
+        (&longer, "https://example.com/:a", false),
+        (&short, "https://other.example/:a", true),
+    ] {
+        for key in ["remote.origin.url", "submodule.x.url"] {
+            let place = Place::repository();
+            place.config("remote.origin.url", FAR);
+            place.config(key, address);
+            user_settings(&place, settings);
+            for call in ["git pull", "git push"] {
+                let asked = asks(&place, call, &place.ws);
+                assert_eq!(!asked, covered, "{call}, {key} = {address}: {settings}");
+            }
+            assert_status(&place, &place.ws, true, "nothing is transferred");
+        }
+    }
+    let place = Place::repository();
+    place.config("remote.origin.url", "https://example.com/:a");
+    user_settings(&place, &short);
+    let told = place.git(&["remote", "get-url", "origin"]);
+    assert_eq!(told, "gh::a", "what git makes of it");
+}
+
+/// A repository's own Git LFS settings ask before files are checked out through the filter.
+#[test]
+fn a_repository_that_sets_up_lfs_asks_before_a_checkout() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    place.config("remote.origin.url", FAR);
+    let tool = place.root.join("home/git-lfs");
+    std::fs::copy(place.program(), &tool).expect("tool");
+    let filter = format!(
+        "[filter \"lfs\"]\n\tsmudge = {0} smudge -- %f\n\tprocess = {0} filter-process\n",
+        tool.display()
+    );
+    let calls = ["git switch main", "git pull", "git restore ."];
+    let judged = |covered: bool, why: &str| {
+        for call in calls {
+            assert_eq!(!asks(&place, call, &place.ws), covered, "{call}: {why}");
+        }
+        assert!(!asks(&place, "git log", &place.ws), "{why}");
+    };
+    user_settings(&place, &filter);
+    judged(true, "no settings of its own");
+    place.write(".lfsconfig", "[lfs]\n\turl = https://example.org/x\n");
+    judged(false, "in the folder");
+    place.git(&["add", ".lfsconfig"]);
+    std::fs::remove_file(place.ws.join(".lfsconfig")).expect("gone");
+    judged(false, "in the index");
+    user_settings(&place, "");
+    judged(true, "no filter");
+}
+
+/// An `rg` that is, or leads to, a program of the project asks, and so does an unclear file name.
+#[test]
+fn an_rg_that_leads_into_the_project_asks() {
+    let mut place = Place::repository();
+    let ws = place.ws.clone();
+    let kept = place.keep("rg one a.txt", Some("rg *"));
+    let bin = place.root.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("path"));
+    place.set_for_all("PATH", &path);
+    assert!(!place.unasked(&kept, "rg one a.txt", &ws).is_empty());
+    let ours = ws.join("tool");
+    std::fs::copy(place.program(), &ours).expect("tool");
+    symlink(&ours, bin.join("rg")).expect("link");
+    assert!(place.unasked(&kept, "rg one a.txt", &ws).is_empty());
+
+    let rc = place.root.join("rc\u{FFFD}");
+    std::fs::write(&rc, "--smart-case\n").expect("rc");
+    place.set("RIPGREP_CONFIG_PATH", &rc.to_string_lossy());
+    let asked = place.unasked(&kept, "rg one a.txt", &ws).is_empty();
+    assert!(asked, "the bytes behind it are lost");
+    let path = std::env::var("PATH").expect("path");
+    place.set_for_all("PATH", &format!("{path}:/no/\u{FFFD}"));
+    assert!(place.unasked(&kept, "rg one a.txt", &ws).is_empty());
 }

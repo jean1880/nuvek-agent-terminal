@@ -2428,10 +2428,15 @@ impl Transcript {
                 remembers,
             } => {
                 let request = env.request.clone().unwrap_or_else(|| self.next_id("req"));
-                if self.requests.contains_key(&request) {
+                let live = matches!(response, ResponseCapability::Live);
+                let shown = self.requests.contains_key(&request);
+                if shown && !(live && self.card_expired(&request)) {
                     return out;
                 }
-                let id = format!("approval:{request}");
+                let mut id = format!("approval:{request}");
+                while self.items.contains_key(&id) {
+                    id.push('+');
+                }
                 let state = match response {
                     ResponseCapability::Live => ApprovalState::Pending,
                     ResponseCapability::Expired => ApprovalState::Expired,
@@ -2476,10 +2481,13 @@ impl Transcript {
             } => out.extend(self.offer_quick_replies(env.request.as_deref(), questions)),
             Event::QuestionRequested { questions, .. } => {
                 let request = env.request.clone().unwrap_or_else(|| self.next_id("req"));
-                if self.requests.contains_key(&request) {
+                if self.requests.contains_key(&request) && !self.card_expired(&request) {
                     return out;
                 }
-                let id = format!("question:{request}");
+                let mut id = format!("question:{request}");
+                while self.items.contains_key(&id) {
+                    id.push('+');
+                }
                 let body = Body::Question(QuestionCard {
                     request: request.clone(),
                     questions: questions.clone(),
@@ -2931,6 +2939,16 @@ impl Transcript {
                 self.extra_access.push(line);
             }
         }
+    }
+
+    /// Whether the card of a request can no longer be answered because it expired.
+    fn card_expired(&self, request: &str) -> bool {
+        let item = self.requests.get(request).and_then(|id| self.items.get(id));
+        item.is_some_and(|item| match &item.body {
+            Body::Approval(card) => card.state == ApprovalState::Expired,
+            Body::Question(card) => card.state == QuestionState::Expired,
+            _ => false,
+        })
     }
 
     fn update_approval(&mut self, env: &Envelope, f: impl FnOnce(&mut Approval)) -> Vec<Change> {
@@ -5113,6 +5131,42 @@ mod tests {
         assert_eq!(state(&t), ApprovalState::Resolved(Decision::Allow));
         t.apply(&ev(Event::ApprovalExpired).request("r1"), Driver::Claude);
         assert_eq!(state(&t), ApprovalState::Resolved(Decision::Allow));
+    }
+
+    /// A request that takes over the id of an expired card gets a card of its own.
+    #[test]
+    fn a_request_with_an_expired_cards_id_is_shown() {
+        let mut t = Transcript::new();
+        let asks = |command: &str| {
+            Envelope::new(Event::ApprovalRequested {
+                tool: "Bash".into(),
+                title: None,
+                input: json!({"command": command}),
+                reason: None,
+                options: vec![Decision::Allow, Decision::Deny],
+                response: ResponseCapability::Live,
+                remembers: None,
+            })
+            .request("r1")
+        };
+        t.apply(&asks("ls"), Driver::Claude);
+        assert!(t.apply(&asks("rm x"), Driver::Claude).is_empty());
+        t.apply(&ev(Event::ApprovalExpired).request("r1"), Driver::Claude);
+        let added = t.apply(&asks("rm x"), Driver::Claude);
+        let [Change::Added(new)] = &added[..] else {
+            panic!("no card: {added:?}");
+        };
+        assert_ne!(new, "approval:r1");
+        t.mark_approval_sent("r1", Decision::Allow);
+        let card = |id: &str| match &t.get(id).expect("card").body {
+            Body::Approval(a) => (a.state, a.input["command"].clone()),
+            _ => panic!("not an approval"),
+        };
+        assert_eq!(card("approval:r1"), (ApprovalState::Expired, json!("ls")));
+        assert_eq!(
+            card(new),
+            (ApprovalState::Sent(Decision::Allow), json!("rm x"))
+        );
     }
 
     #[test]

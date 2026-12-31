@@ -116,6 +116,9 @@ pub(super) fn prove(cwd: Option<&str>, env: &[(String, String)]) -> Result<(), U
         if value.is_empty() {
             continue;
         }
+        if value.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(Unproved("a ripgrep settings file with an unclear name"));
+        }
         let cwd = cwd.ok_or(Unproved("no working folder"))?;
         let data = read(&resolve(&Path::new(cwd).join(value), true)?, FILE_CAP)?
             .ok_or(Unproved("a missing ripgrep settings file"))?;

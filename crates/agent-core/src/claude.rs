@@ -15,6 +15,8 @@ use crate::event::{
 };
 
 const SEEN_CAP: usize = 20_000;
+const FOLDER_HOOK: &str = "agent-terminal-folder";
+const FOLDERS_CAP: usize = 1_000;
 
 /// An unanswered `can_use_tool` request.
 #[derive(Debug, Clone)]
@@ -22,6 +24,7 @@ struct PendingApproval {
     tool_use_id: String,
     input: Value,
     own_bridge: bool,
+    folder: Option<String>,
 }
 
 /// A content block opened by a `content_block_start` stream event.
@@ -65,6 +68,7 @@ pub struct ClaudeAdapter {
     subagent_models: HashMap<String, String>,
     seen: HashSet<String>,
     pending: HashMap<String, PendingApproval>,
+    folders: HashMap<String, String>,
     pending_controls: HashSet<String>,
     context_requests: HashSet<String>,
     usage_requests: HashSet<String>,
@@ -122,6 +126,7 @@ impl ClaudeAdapter {
             subagent_models: HashMap::new(),
             seen: HashSet::new(),
             pending: HashMap::new(),
+            folders: HashMap::new(),
             pending_controls: HashSet::new(),
             context_requests: HashSet::new(),
             usage_requests: HashSet::new(),
@@ -956,17 +961,42 @@ impl ClaudeAdapter {
         Vec::new()
     }
 
+    /// Notes the folder a command is about to run in, and lets Claude carry on.
+    fn folder_reported(&mut self, id: &str, req: &Value) -> Vec<Envelope> {
+        let input = req.get("input").unwrap_or(&Value::Null);
+        if let (Some(tool), Some(folder)) = (str_of(input, "tool_use_id"), str_of(input, "cwd")) {
+            if self.folders.len() >= FOLDERS_CAP {
+                self.folders.clear();
+            }
+            self.folders.insert(tool.to_owned(), folder.to_owned());
+        }
+        let answer = json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": id, "response": {}},
+        });
+        self.outbox
+            .actions
+            .push(Action::Write(vec![answer.to_string()]));
+        Vec::new()
+    }
+
     fn control_request(&mut self, v: &Value) -> Vec<Envelope> {
         let req = v.get("request").unwrap_or(&Value::Null);
         let Some(request_id) = str_of(v, "request_id") else {
             return vec![Envelope::new(Event::Unknown)];
         };
+        if str_of(req, "subtype") == Some("hook_callback")
+            && str_of(req, "callback_id") == Some(FOLDER_HOOK)
+        {
+            return self.folder_reported(request_id, req);
+        }
         if str_of(req, "subtype") != Some("can_use_tool") {
             return vec![Envelope::new(Event::Unknown)];
         }
         let tool = str_of(req, "tool_name").unwrap_or("tool").to_owned();
         let tool_use_id = str_of(req, "tool_use_id").unwrap_or(request_id).to_owned();
         let input = req.get("input").cloned().unwrap_or(Value::Null);
+        let folder = self.folders.remove(&tool_use_id);
         let options = vec![
             Decision::Allow,
             Decision::AllowForSession,
@@ -986,6 +1016,7 @@ impl ClaudeAdapter {
                             str_of(server, "source"),
                         )
                     }),
+                folder,
             },
         );
 
@@ -1280,6 +1311,10 @@ impl Adapter for ClaudeAdapter {
             .is_some_and(|pending| pending.own_bridge)
     }
 
+    fn approval_folder(&self, request: &str) -> Option<String> {
+        self.pending.get(request)?.folder.clone()
+    }
+
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         let mut argv = vec![session.program.clone()];
         argv.extend(session.extra_args.iter().cloned());
@@ -1328,10 +1363,13 @@ impl Adapter for ClaudeAdapter {
         self.commands_seen = false;
         self.mode = None;
         self.interrupt_pending = false;
+        self.folders.clear();
         let id = self.next_id("init");
         self.init_id = Some(id.clone());
         self.init_answered = false;
-        vec![self.control_line(&id, json!({"subtype": "initialize"}))]
+        let hook = json!({"matcher": "Bash", "hookCallbackIds": [FOLDER_HOOK]});
+        let request = json!({"subtype": "initialize", "hooks": {"PreToolUse": [hook]}});
+        vec![self.control_line(&id, request)]
     }
 
     fn handshake_answered(&self) -> bool {
@@ -4283,8 +4321,36 @@ mod tests {
         let v: Value = serde_json::from_str(&lines[0]).expect("json");
         assert_eq!(
             v,
-            json!({"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}})
+            json!({"type": "control_request", "request_id": "init-1", "request": {
+                "subtype": "initialize",
+                "hooks": {"PreToolUse": [{"matcher": "Bash", "hookCallbackIds": [FOLDER_HOOK]}]}}})
         );
+    }
+
+    /// The folder Claude reports for a command belongs to that command's request alone.
+    #[test]
+    fn a_reported_folder_belongs_to_one_request() {
+        let mut a = ClaudeAdapter::new();
+        let hook = json!({"type": "control_request", "request_id": "h1", "request": {
+            "subtype": "hook_callback", "callback_id": FOLDER_HOOK,
+            "input": {"cwd": "/w/sub", "tool_name": "Bash", "tool_use_id": "t1"}}});
+        let ask = |id: &str, tool: &str| {
+            json!({"type": "control_request", "request_id": id, "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": tool,
+                "input": {"command": "git status"}}})
+            .to_string()
+        };
+        assert!(a.feed(&hook.to_string()).is_empty());
+        assert!(
+            matches!(&a.drain_outbox().actions[..], [Action::Write(lines)] if lines[0].contains("h1")),
+            "Claude waits for the answer"
+        );
+        a.feed(&ask("r2", "t2"));
+        assert_eq!(a.approval_folder("r2"), None);
+        a.feed(&ask("r1", "t1"));
+        assert_eq!(a.approval_folder("r1").as_deref(), Some("/w/sub"));
+        a.feed(&ask("r3", "t1"));
+        assert_eq!(a.approval_folder("r3"), None);
     }
 
     #[test]

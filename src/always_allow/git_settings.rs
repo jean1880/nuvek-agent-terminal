@@ -11,7 +11,7 @@ use super::git_probe::{self, Git, Setting};
 use super::git_programs::{rebases_plainly, Reach, Variables};
 use super::user_keys;
 
-const SETTINGS_CAP: u64 = 1 << 20;
+pub(super) const SETTINGS_CAP: u64 = 1 << 20;
 const POINTER_CAP: u64 = 4 << 10;
 const REPOSITORIES_CAP: usize = 64;
 const ENTRIES_CAP: usize = 200_000;
@@ -25,8 +25,10 @@ pub(super) const RISKY_REMOTE: &str = "a remote not known to be far";
 pub(super) const UNKNOWN_CALL: &str = "an option or subcommand not known to be plain";
 pub(super) const UNDER_WAY: &str = "an operation under way";
 pub(super) const UNTRUSTED_GIT: Unproved = Unproved("a git the system does not own");
-const MISSING: &str = "a missing folder";
+pub(super) const MISSING: &str = "a missing folder";
 const INCLUDE: &[u8] = b"[include";
+const LFS_SETTINGS: &str = ".lfsconfig";
+const LFS_REDIRECTED: Unproved = Unproved("a repository that sets up Git LFS itself");
 
 /// Why a repository is not proved harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +237,7 @@ struct Repository {
 /// What git's settings say beyond being harmless.
 #[derive(Default)]
 struct Effects {
+    fills_in_files: bool,
     submodules_known: bool,
     diffs_submodules: bool,
     pushes_submodules: bool,
@@ -271,6 +274,7 @@ struct Check<'a> {
     call: &'a Call<'a>,
     budget: Budget,
     users: Vec<UserSetting>,
+    addresses: Vec<String>,
 }
 
 /// A global or system setting, kept until every folder of the project is known.
@@ -347,13 +351,19 @@ fn add_projects(reach: &mut Reach, folder: &Path) -> Proof<()> {
     Ok(())
 }
 
-/// Proves that no folder of a project is searched for the programs of a call made in `cwd`.
-pub(super) fn prove_path(cwd: Option<&str>, workspace: &Path, env: &Variables) -> Proof<()> {
+/// Proves that no program of a project is `program`, or is found before those a call in `cwd` uses.
+pub(super) fn prove_program(
+    program: &str,
+    cwd: Option<&str>,
+    workspace: &Path,
+    env: &Variables,
+) -> Proof<()> {
     let mut reach = Reach::searching(env, workspace)?;
     for folder in std::iter::once(workspace).chain(cwd.map(Path::new)) {
         add_projects(&mut reach, folder)?;
     }
-    reach.judge_path()
+    reach.judge_path()?;
+    reach.judge_program(program)
 }
 
 /// Proves that no setting or hook of the repository `argv` uses names a program of the project.
@@ -390,6 +400,7 @@ pub(super) fn prove(
             entries: ENTRIES_CAP,
         },
         users: Vec::new(),
+        addresses: Vec::new(),
     };
     for here in start.ancestors() {
         if there(&here.join(".git"))?.is_some() {
@@ -657,6 +668,15 @@ impl Check<'_> {
                 self.check_modules(&repo.common.join("modules"), MODULES_DEPTH)?;
             }
         }
+        let redirects = effects.fills_in_files && CHECKS_OUT.contains(&sub);
+        if let Some(folder) = repo.work_tree.as_ref().filter(|_| redirects) {
+            let tracked = ["ls-files", "-z", "--", LFS_SETTINGS];
+            if there(&folder.join(LFS_SETTINGS))?.is_some()
+                || !self.git.told(folder, &tracked)?.is_empty()
+            {
+                return Err(LFS_REDIRECTED);
+            }
+        }
         let Some(work_tree) = repo.work_tree.as_deref().filter(|_| inner) else {
             return Ok(());
         };
@@ -736,6 +756,9 @@ impl Check<'_> {
             let value = setting.value.unwrap_or("true");
             let on = !FALSE.contains(&value.to_ascii_lowercase().as_str());
             match setting.parts() {
+                ("filter", Some(_), "smudge" | "process") => {
+                    effects.fills_in_files |= value.contains("lfs");
+                }
                 ("submodule", Some(_), _) | ("submodule", None, "active") => {
                     effects.submodules_known = true;
                 }
@@ -780,7 +803,25 @@ impl Check<'_> {
                 return Err(risky(&setting));
             }
         }
+        if !self.addresses.iter().all(|address| self.leads_far(address)) {
+            return Err(Unproved(RISKY_REMOTE));
+        }
         Ok(())
+    }
+
+    /// Whether an address, and each one the user's settings may make of it, is far.
+    fn leads_far(&self, address: &str) -> bool {
+        let rewrites = self.users.iter().filter_map(|kept| {
+            let base = kept.key.strip_prefix("url.")?;
+            let base = base
+                .strip_suffix(".insteadof")
+                .or_else(|| base.strip_suffix(".pushinsteadof"))?;
+            let rest = address.strip_prefix(kept.value.as_deref()?)?;
+            Some(format!("{base}{rest}"))
+        });
+        std::iter::once(address.to_owned())
+            .chain(rewrites)
+            .all(|address| is_far(&address))
     }
 
     /// Checks that a transfer reaches only remotes git knows by name, each of them far.
@@ -819,13 +860,11 @@ impl Check<'_> {
                     if !matches!(key, "url" | "pushurl") {
                         continue;
                     }
-                    if !is_far(value) {
-                        return Err(Unproved(RISKY_REMOTE));
-                    }
+                    self.addresses.push(value.to_owned());
                     *addresses += usize::from(key == "url");
                 }
-                ("submodule", Some(_), "url") if !is_far(value) => {
-                    return Err(Unproved(RISKY_REMOTE));
+                ("submodule", Some(_), "url") => {
+                    self.addresses.push(value.to_owned());
                 }
                 ("remote", None, "pushdefault") if remote.is_none() => wanted.push(value),
                 ("branch", Some(name), key @ ("remote" | "pushremote")) => {
@@ -1014,8 +1053,17 @@ fn setting_ok(setting: &Setting) -> bool {
     }
 }
 
-/// Whether an address is written as one on another machine, over https or ssh.
-pub(super) fn is_far(address: &str) -> bool {
+/// Whether an address is written out as one on another machine, over https or ssh.
+fn is_far(address: &str) -> bool {
+    let bare = address.contains("://")
+        || address
+            .split_once(':')
+            .is_some_and(|(_, rest)| !rest.is_empty());
+    bare && !address.contains("::") && starts_far(address)
+}
+
+/// Whether the start of an address leads to another machine over https or ssh.
+pub(super) fn starts_far(address: &str) -> bool {
     let (host, rest) = match address.split_once("://") {
         Some(("https" | "ssh", rest)) => (rest, rest),
         Some(_) => return false,
@@ -1069,6 +1117,10 @@ mod tests {
             "a",
             ":a",
             "",
+            "gh:",
+            "gh::x",
+            "https://a::b",
+            "file:///x",
         ] {
             assert!(!is_far(near), "{near}");
         }

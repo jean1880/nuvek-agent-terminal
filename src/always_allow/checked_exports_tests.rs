@@ -1,4 +1,6 @@
-use super::checked_exports::{argv_needs_check, Retracted};
+use std::os::unix::fs::PermissionsExt;
+
+use super::checked_exports::{argv_needs_check, EarlierExport};
 use super::*;
 
 const TOML: &str = "[allow]\nshell = [\n]\nshell_exact = [\n]\n";
@@ -73,10 +75,6 @@ impl Agents {
         std::fs::write(path, text).expect("write");
     }
 
-    fn store(&self) -> PathBuf {
-        self.dir.path().join("state").join(FILE_NAME)
-    }
-
     fn claude(&self) -> PathBuf {
         claude_settings(self.dir.path())
     }
@@ -85,14 +83,8 @@ impl Agents {
         agy_settings(self.dir.path())
     }
 
-    fn retract(&self) -> Retracted {
-        AlwaysRules::retract_exports(
-            &self.store(),
-            Some(self.dir.path()),
-            std::slice::from_ref(&self.source),
-            Ok(&self.codex),
-        )
-        .expect("retract")
+    fn found(&self, rules: &AlwaysRules) -> Vec<EarlierExport> {
+        rules.earlier_exports(Some(self.dir.path()), std::slice::from_ref(&self.source))
     }
 }
 
@@ -102,7 +94,13 @@ fn rules_that_can_start_git_or_ripgrep_need_the_check() {
     for pattern in HELD {
         assert!(needs(pattern), "{pattern}");
     }
-    for pattern in ["ls *", "cargo test", "sed -n *", "env FOO=1 ls", "gitk *"] {
+    for pattern in [
+        "ls *",
+        "cargo test",
+        "sed -n 1p a",
+        "env FOO=1 ls",
+        "gitk *",
+    ] {
         assert!(!needs(pattern), "{pattern}");
     }
     assert!(argv_needs_check(&["bash".to_owned()], true));
@@ -162,16 +160,61 @@ fn an_export_says_what_it_kept_here_and_is_then_in_sync() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-/// What an earlier version exported goes at the next launch, once, and nothing else does.
+/// Entries in the user's own files are never removed without an answer.
 #[test]
-fn earlier_exports_are_removed_once() {
+fn a_launch_never_removes_the_users_entries_by_itself() {
     let agents = Agents::new();
-    let mut rules = kept(&["git status *", "git log -1", "rg *", "ls *"]);
-    let mut imported = global("git show *");
-    imported.origin = "import".to_owned();
-    rules.add(imported);
-    std::fs::create_dir_all(agents.store().parent().expect("parent")).expect("state");
-    rules.save(&agents.store()).expect("store");
+    let rules = kept(&["git status *"]);
+    let text = r#"{"permissions":{"allow":["Bash(git status:*)"]}}"#;
+    agents.write(&agents.claude(), text);
+    let found = agents.found(&rules);
+    assert_eq!(read(&agents.claude()), text);
+    let question = earlier_exports_question(&found);
+    let file = tilde(&agents.claude());
+    assert!(question.contains(&format!("\n{file}\nBash(git status:*)")));
+
+    let store = agents.dir.path().join(FILE_NAME);
+    assert!(!exports_asked(&store));
+    set_exports_asked(&store).expect("asked");
+    assert!(exports_asked(&store), "either answer is kept");
+}
+
+/// The question names every file and counts what it does not list.
+#[test]
+fn a_long_question_counts_what_it_leaves_out() {
+    let export = |n: usize| EarlierExport {
+        file: PathBuf::from("/x/settings.json"),
+        entries: (0..n).map(|i| format!("entry{i}")).collect(),
+    };
+    assert!(!earlier_exports_question(&[export(12)]).contains("more"));
+    let long = earlier_exports_question(&[export(14)]);
+    assert!(long.ends_with("entry11\nand 2 more"), "{long}");
+}
+
+/// A linked settings file stays a link, and its target keeps its mode.
+#[test]
+fn a_removal_follows_a_link_and_keeps_the_mode() {
+    let agents = Agents::new();
+    let real = agents.dir.path().join("dotfiles/claude.json");
+    agents.write(&real, r#"{"permissions":{"allow":["Bash(rg:*)"]}}"#);
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    std::fs::remove_file(agents.claude()).expect("old");
+    std::os::unix::fs::symlink(&real, agents.claude()).expect("link");
+    for export in agents.found(&kept(&["rg *"])) {
+        export.remove().expect("removed");
+    }
+    let link = std::fs::symlink_metadata(agents.claude()).expect("link");
+    assert!(link.is_symlink());
+    assert!(allowed(&real).is_empty());
+    let mode = std::fs::metadata(&real).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+}
+
+/// Only the entries that were shown are removed.
+#[test]
+fn earlier_exports_are_removed_when_the_user_says_so() {
+    let agents = Agents::new();
+    let rules = kept(&["git status *", "git log -1", "rg *", "ls *"]);
     agents.write(
         &agents.source,
         "[allow]\nshell = [\n    \"git status\",\n    \"git show\",\n    \"rg\",\n    \"ls\",\n]\n\
@@ -196,10 +239,15 @@ fn earlier_exports_are_removed_once() {
     );
     agents.write(&agents.codex.export_file(), &old.expect("old"));
 
-    let done = agents.retract();
-    assert_eq!(done.failed, Vec::<String>::new());
-    assert_eq!(done.removed, 10);
-    assert!(done.summary().expect("said").contains("10 earlier"));
+    assert_eq!(clean_codex_export(&agents.codex), Ok(2));
+    assert_eq!(clean_codex_export(&agents.codex), Ok(0));
+    let found = agents.found(&rules);
+    let count: usize = found.iter().map(|f| f.entries.len()).sum();
+    assert_eq!((found.len(), count), (3, 8), "{found:?}");
+    for export in &found {
+        export.remove().expect("removed");
+    }
+    assert!(agents.found(&rules).is_empty());
     assert_eq!(
         read(&agents.source),
         "[allow]\nshell = [\n    \"git show\",\n    \"ls\",\n]\nshell_exact = [\n]\n[deny]\n\
@@ -215,29 +263,4 @@ fn earlier_exports_are_removed_once() {
     assert_eq!(allowed(&agents.agy()), ["command(ls)"]);
     let now = codex_rules::render(&[words(&["ls"])], &[host("ls")]).expect("new");
     assert_eq!(read(&agents.codex.export_file()), now);
-    let left = AlwaysRules::open(&agents.store()).expect("open");
-    assert_eq!(left, rules, "the app keeps its own rules");
-
-    let again = r#"{"permissions":{"allow":["Bash(rg:*)"]}}"#;
-    agents.write(&agents.claude(), again);
-    assert_eq!(agents.retract(), Retracted::default());
-    assert_eq!(read(&agents.claude()), again, "the user's later choice");
-}
-
-#[test]
-fn earlier_exports_in_an_unreadable_file_are_tried_again() {
-    let agents = Agents::new();
-    std::fs::create_dir_all(agents.store().parent().expect("parent")).expect("state");
-    kept(&["rg *"]).save(&agents.store()).expect("store");
-    agents.write(&agents.claude(), "{ not json");
-    let first = agents.retract();
-    assert_eq!((first.removed, first.failed.len()), (0, 1), "{first:?}");
-    assert_eq!(read(&agents.claude()), "{ not json");
-    assert!(!exports_checked(&agents.store()));
-    agents.write(
-        &agents.claude(),
-        r#"{"permissions":{"allow":["Bash(rg:*)"]}}"#,
-    );
-    assert_eq!(agents.retract().removed, 1);
-    assert!(exports_checked(&agents.store()));
 }

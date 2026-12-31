@@ -618,39 +618,63 @@ impl AgentTerminalWindow {
         )
     }
 
-    /// Removes, once, the git and ripgrep rules an earlier version exported to other agents.
-    pub(super) fn retract_earlier_exports(&self) {
-        let Some(path) =
-            crate::always_allow::path().filter(|p| !crate::always_allow::exports_checked(p))
-        else {
+    /// Asks, once, whether to remove git and ripgrep rules earlier versions may have exported.
+    pub(super) fn review_earlier_exports(&self) {
+        use crate::always_allow::{self, AlwaysRules};
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(path) = always_allow::path().filter(|p| !always_allow::exports_asked(p)) else {
             return;
         };
+        if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let sources = self.permission_sources();
         let codex_inputs = self.codex_inputs();
         let obj = self.obj().downgrade();
+        let remember = |path: &std::path::Path| {
+            if let Err(e) = always_allow::set_exports_asked(path) {
+                tracing::warn!(error = %e, "the answer about earlier exports was not kept");
+            }
+        };
         glib::spawn_future_local(async move {
             let codex = codex_target(codex_inputs).await;
-            Self::rules_job(
-                move || {
-                    crate::always_allow::AlwaysRules::retract_exports(
-                        &path,
-                        None,
-                        &sources,
-                        codex.as_ref().map_err(String::as_str),
-                    )
-                },
-                move |result| match result {
-                    Some(Ok(retracted)) => {
-                        if let (Some(text), Some(obj)) = (retracted.summary(), obj.upgrade()) {
+            let store = path.clone();
+            let find = move || {
+                if let Err(e) = codex.and_then(|t| always_allow::clean_codex_export(&t)) {
+                    tracing::warn!(error = %e, "earlier Codex rules were not checked");
+                }
+                AlwaysRules::open(&store).map(|rules| rules.earlier_exports(None, &sources))
+            };
+            Self::rules_job(find, move |found| {
+                let (Some(Ok(found)), Some(obj)) = (found, obj.upgrade()) else {
+                    return;
+                };
+                if found.is_empty() {
+                    return remember(&path);
+                }
+                let dialog =
+                    earlier_exports_dialog(&always_allow::earlier_exports_question(&found));
+                obj.imp().ask(dialog, "remove", move |imp, remove| {
+                    remember(&path);
+                    if !remove {
+                        return;
+                    }
+                    let obj = imp.obj().downgrade();
+                    let clean = move || -> Vec<String> {
+                        found.iter().filter_map(|f| f.remove().err()).collect()
+                    };
+                    Self::rules_job(clean, move |failed| {
+                        let text = match failed {
+                            Some(failed) if failed.is_empty() => "The entries were removed".into(),
+                            Some(failed) => format!("Not removed: {}", failed.join(", ")),
+                            None => "The removal did not finish".to_owned(),
+                        };
+                        if let Some(obj) = obj.upgrade() {
                             obj.imp().show_toast(&text);
                         }
-                    }
-                    Some(Err(e)) => {
-                        tracing::warn!(error = %e, "earlier exports were not checked");
-                    }
-                    None => tracing::warn!("the check of earlier exports did not finish"),
-                },
-            );
+                    });
+                });
+            });
         });
     }
 
@@ -2437,6 +2461,18 @@ fn export_confirmation(warning: &str) -> adw::AlertDialog {
         warning,
         ("cancel", "Cancel"),
         ("export", "Export"),
+        adw::ResponseAppearance::Destructive,
+        false,
+    )
+}
+
+/// The question about entries earlier versions may have exported.
+fn earlier_exports_dialog(question: &str) -> adw::AlertDialog {
+    confirm_dialog(
+        "Remove earlier exported rules?",
+        question,
+        ("keep", "Keep"),
+        ("remove", "Remove"),
         adw::ResponseAppearance::Destructive,
         false,
     )

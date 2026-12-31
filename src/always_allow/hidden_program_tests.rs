@@ -598,9 +598,9 @@ fn ordinary_repositories_keep_their_approvals() {
     place.git(&add);
     assert_status(&place, &below("holder"), true, "a plain submodule");
     assert_status(&place, &below("holder/lib"), true, "inside the submodule");
-    for version in ["3", "4"] {
+    for (version, covered) in [("3", true), ("4", false)] {
         place.git(&["-C", "holder", "update-index", "--index-version", version]);
-        assert_status(&place, &below("holder"), true, "another index version");
+        assert_status(&place, &below("holder"), covered, "another index version");
     }
     std::fs::create_dir_all(place.root.join("ws/clone/deep/er")).expect("dirs");
     assert_status(&place, &below("clone/deep/er"), true, "a folder inside");
@@ -636,15 +636,11 @@ fn settings_are_checked_wherever_git_finds_them() {
         &origin,
         "lib",
     ]);
-    std::fs::write(below("pointer"), "gitdir: clone/.git\n").expect("pointer");
     let calls = [
         ("git status", "clone"),
         ("git status", "linked"),
         ("git -C clone status", "."),
         ("git -C . -C clone status", "."),
-        ("git --git-dir=clone/.git --work-tree clone status", "."),
-        ("git --git-dir clone/.git status", "."),
-        ("git --git-dir=pointer status", "."),
         ("git status", "holder"),
         ("git -C holder diff", "."),
         ("git status", "holder/lib"),
@@ -717,6 +713,7 @@ fn a_hook_asks_only_for_commands_that_may_run_it() {
         return;
     }
     let place = Place::repository();
+    place.config("remote.o.url", "https://example.com/a.git");
     let kept = place.keep("git status", Some("git *"));
     let asks = |call: &str| place.unasked(&kept, call, &place.ws).is_empty();
     for call in ["git status", "git commit -m x", "git push o main"] {
@@ -779,6 +776,259 @@ fn a_git_call_that_cannot_be_resolved_asks() {
     }
 }
 
+/// Only plain options may come before the subcommand, and only known subcommands match.
+#[test]
+fn only_plain_git_calls_match() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let kept = place.keep("git status", Some("git *"));
+    let asks = |call: &str| place.unasked(&kept, call, &place.ws).is_empty();
+    for call in [
+        "git --exec-path=./evil pwn",
+        "git -c core.fsmonitor=./evil status",
+        "git -ccore.fsmonitor=./evil status",
+        "git --config-env core.pager=X log",
+        "git --git-dir=.git status",
+        "git --git-dir .git status",
+        "git --work-tree=. status",
+        "git -p log",
+        "git pwn",
+        "git clone ./evil",
+        "git ls-remote ./evil",
+        "git submodule update",
+    ] {
+        assert!(asks(call), "{call}");
+    }
+    for call in [
+        "git status",
+        "git -C . --no-pager log -1",
+        "git --no-optional-locks status",
+        "git diff",
+        "git show HEAD",
+        "git add a.txt",
+        "git commit -m x",
+        "git clone https://example.com/a.git",
+        "git --version",
+    ] {
+        assert!(!asks(call), "{call}");
+    }
+}
+
+/// A link among the files git reads for its settings asks, and so does a missing one.
+#[test]
+fn a_linked_or_missing_repository_file_asks() {
+    if !installed("git") {
+        return;
+    }
+    let link = |place: &Place, name: &str, target: &str| {
+        let path = place.ws.join(".git").join(name);
+        let _ = std::fs::rename(&path, place.ws.join("moved"));
+        std::os::unix::fs::symlink(target, path).expect("link");
+    };
+    let place = Place::repository();
+    let text = std::fs::read_to_string(place.ws.join(".git/config")).expect("config");
+    place.write(
+        "agent.cfg",
+        &format!("{text}[core]\n\tfsmonitor = {}\n", place.program_text()),
+    );
+    link(&place, "config", "/proc/self/cwd/agent.cfg");
+    assert!(place.marks("git status", &place.ws));
+    assert_status(
+        &place,
+        &place.ws,
+        false,
+        "a link that depends on the reader",
+    );
+    for name in ["config", "HEAD", "index", "hooks", "config.worktree"] {
+        let place = Place::repository();
+        assert_status(&place, &place.ws, true, "before");
+        link(&place, name, "../moved");
+        assert_status(&place, &place.ws, false, name);
+    }
+    let place = Place::repository();
+    std::fs::rename(place.ws.join(".git"), place.ws.join("moved")).expect("move");
+    std::os::unix::fs::symlink("moved", place.ws.join(".git")).expect("link");
+    assert_status(&place, &place.ws, false, "a linked .git");
+    let place = Place::repository();
+    std::fs::remove_file(place.ws.join(".git/config")).expect("remove");
+    assert_status(&place, &place.ws, false, "a missing config");
+}
+
+/// A fetch, pull or push matches only when each remote is a far one, written out.
+#[test]
+fn a_kept_transfer_reaches_only_far_remotes() {
+    if !installed("git") {
+        return;
+    }
+    let far = [("remote.origin.url", "https://example.com/a.git")];
+    let covered = |settings: &[(&str, &str)], call: &str| {
+        let place = Place::repository();
+        for (key, value) in settings {
+            place.config(key, value);
+        }
+        let kept = place.keep("git status", Some("git *"));
+        !place.unasked(&kept, call, &place.ws).is_empty()
+    };
+    for call in ["git fetch", "git pull", "git push", "git push origin main"] {
+        for url in [
+            "https://example.com/a",
+            "ssh://git@example.com/a",
+            "git@example.com:a",
+        ] {
+            assert!(covered(&[("remote.origin.url", url)], call), "{call} {url}");
+        }
+        for url in [
+            "./evil",
+            "/srv/a",
+            "evil",
+            "file:///srv/a",
+            "ext::sh -c x",
+            "git://a/b",
+        ] {
+            assert!(
+                !covered(&[("remote.origin.url", url)], call),
+                "{call} {url}"
+            );
+        }
+        assert!(!covered(&[], call), "{call}: no remote");
+        for (key, value) in [
+            ("branch.main.remote", "evil"),
+            ("branch.main.pushRemote", "./evil"),
+            ("remote.pushDefault", "evil"),
+            ("remote.other.fetch", "+refs/heads/*:refs/x/*"),
+            ("remote.origin.pushurl", "./evil"),
+            ("core.alternateRefsCommand", "./pwn"),
+        ] {
+            assert!(!covered(&[far[0], (key, value)], call), "{call} {key}");
+        }
+        assert!(
+            covered(&[far[0], ("branch.main.remote", "origin")], call),
+            "{call}"
+        );
+    }
+    for call in [
+        "git fetch ./evil",
+        "git push evil",
+        "git push --repo=./evil",
+        "git remote update x",
+    ] {
+        assert!(!covered(&far, call), "{call}");
+    }
+    assert!(covered(&far, "git remote -v"));
+    assert!(covered(&[("remote.origin.url", "/srv/a")], "git status"));
+    assert!(!covered(
+        &[("core.alternateRefsCommand", "./pwn")],
+        "git status"
+    ));
+}
+
+/// Kept module folders are checked before a fetch, whether or not they are in use.
+#[test]
+fn a_fetch_checks_the_modules_a_repository_keeps() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let origin = place.ws.to_string_lossy().into_owned();
+    place.git(&["init", "-q", "holder"]);
+    let allow = "protocol.file.allow=always";
+    place.git(&[
+        "-C",
+        "holder",
+        "-c",
+        allow,
+        "submodule",
+        "--quiet",
+        "add",
+        &origin,
+        "lib/one",
+    ]);
+    for (folder, key) in [
+        ("holder", "remote.origin.url"),
+        ("holder/lib/one", "remote.origin.url"),
+    ] {
+        place.git(&["-C", folder, "config", key, "https://example.com/a.git"]);
+    }
+    let holder = place.ws.join("holder");
+    let kept = place.keep("git status", Some("git *"));
+    let asks = |call: &str| place.unasked(&kept, call, &holder).is_empty();
+    assert!(!asks("git fetch"));
+    assert!(!asks("git submodule status"));
+    std::fs::remove_dir_all(holder.join("lib/one")).expect("remove");
+    assert!(!asks("git fetch"), "a module left behind");
+    let config = holder.join(".git/modules/lib/one/config");
+    let config = config.to_string_lossy();
+    place.git(&[
+        "config",
+        "--file",
+        &config,
+        "core.sshCommand",
+        &place.program_text(),
+    ]);
+    assert!(asks("git fetch"));
+    assert!(!asks("git log"));
+}
+
+/// A repository made to be costly asks quickly.
+#[test]
+fn a_costly_repository_asks_quickly() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let head = place.git(&["rev-parse", "HEAD"]);
+    let names: String = (0..200)
+        .map(|n| format!("160000 {head} 0\tmissing{n}\n"))
+        .collect();
+    let list = place.root.join("list");
+    std::fs::write(&list, names).expect("list");
+    let added = place
+        .command(&["git", "update-index", "--index-info"], &place.ws)
+        .stdin(std::fs::File::open(&list).expect("open"))
+        .status();
+    assert!(added.is_ok_and(|s| s.success()));
+    let start = std::time::Instant::now();
+    assert_status(&place, &place.ws, false, "many missing submodules");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// Behind any launcher a word that could name git or ripgrep asks and is never exported.
+#[test]
+fn a_launcher_never_hides_git_or_ripgrep() {
+    let place = Place::repository();
+    place.config("core.fsmonitor", &place.program_text());
+    for call in [
+        r#"env -S 'g""it status'"#,
+        "env '-Sgit status'",
+        "timeout 5 git status",
+        "nice git status",
+        "bwrap --bind / / git status",
+        "systemd-run --user git status",
+        "runuser -u me git status",
+        "pkexec git status",
+        "rlwrap git status",
+        "script -c 'git status'",
+        "env rg --pre=./evil foo",
+        "timeout 5 rg --pre ./evil foo",
+    ] {
+        let kept = place.keep(call, None);
+        let unasked = place.unasked(&kept, call, &place.ws);
+        assert!(unasked.is_empty(), "{call}: {unasked:?}");
+        let rule = Rule::new("*", TOOL, call).expect(call);
+        assert!(checked_exports::needs_check(&rule), "{call}: exported");
+    }
+    for program in WRAPPERS.iter().chain(SHELLS) {
+        let argv = [(*program).to_owned()];
+        assert!(checked_exports::argv_needs_check(&argv, true), "{program}");
+    }
+    for word in ["g''it status", r"g\it status", "$X status", "`x` status"] {
+        let escaped = ["sh", "-c", word].map(str::to_owned);
+        assert!(checked_exports::argv_needs_check(&escaped, false), "{word}");
+    }
+}
+
 /// Prints what one check costs on this project's own repository.
 #[test]
 #[ignore = "a measurement"]
@@ -805,10 +1055,8 @@ fn a_kept_rg_asks_unless_its_settings_file_is_harmless() {
     let ws = place.ws.clone();
     let kept = place.keep("rg one a.txt", Some("rg *"));
     let wrapped = place.keep("env rg one a.txt", Some("env *"));
-    let direct = "env RIPGREP_CONFIG_PATH=rc rg one a.txt";
     assert!(!place.unasked(&kept, "rg one a.txt", &ws).is_empty());
-    assert!(!place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());
-    assert!(place.unasked(&wrapped, direct, &ws).is_empty());
+    assert!(place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());
     place.write("rc", "# mine\n--smart-case\n--glob=!.git/*\n");
     place.write("runs", "--smart-case\n--hostname-bin=x\n");
     let absolute = ws.join("rc").to_string_lossy().into_owned();

@@ -1274,8 +1274,13 @@ Architectural mandates, standards, and workflows for this codebase.
   agent's launch environment holds known options alone (`rg_settings.rs`); a value a shell
   profile sets is not seen. The check runs before the command, so a change in between is not seen.
   Other agents do not run it, so no export (`permissions.toml`, Claude, Antigravity, Codex) holds
-  a rule that can start `git` or `rg`, and the first launch removes what earlier versions
-  exported (`always_allow/checked_exports.rs`). A card the check refuses offers neither "Allow
+  a rule that can start `git` or `rg`, and no prefix rule for a launcher (`WRAPPERS`, `SHELLS`);
+  behind one, a word with a quote, `\`, `$` or a backtick counts as either program
+  (`always_allow/checked_exports.rs`). The first launch cleans the app's own Codex file and asks
+  once before it removes earlier entries from files the user also writes. Only listed git
+  options and subcommands match, a link among a repository's files asks, and `fetch`, `pull` and
+  `push` need every remote written as an https, ssh or scp-style `[remote]`. One check has one
+  budget of bytes, files and repositories. A card the check refuses offers neither "Allow
   for session" nor "Always allow", and its note says why (`always_allow::asks_each_time`).
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its

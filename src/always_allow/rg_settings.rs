@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::git_settings::{read, Unproved};
+use super::git_settings::{read, resolve, Unproved};
 
 const VARIABLE: &str = "RIPGREP_CONFIG_PATH";
 const FILE_CAP: u64 = 64 << 10;
@@ -117,7 +117,7 @@ pub(super) fn prove(cwd: Option<&str>, env: &[(String, String)]) -> Result<(), U
             continue;
         }
         let cwd = cwd.ok_or(Unproved("no working folder"))?;
-        let data = read(&Path::new(cwd).join(value), FILE_CAP)?
+        let data = read(&resolve(&Path::new(cwd).join(value), true)?, FILE_CAP)?
             .ok_or(Unproved("a missing ripgrep settings file"))?;
         let text = std::str::from_utf8(&data)
             .map_err(|_| Unproved("an unreadable ripgrep settings file"))?;
@@ -126,11 +126,6 @@ pub(super) fn prove(cwd: Option<&str>, env: &[(String, String)]) -> Result<(), U
         }
     }
     Ok(())
-}
-
-/// Whether the settings variable is set, by the environment or in the command itself.
-pub(super) fn named(argv: &[String], env: &[(String, String)]) -> bool {
-    env.iter().any(|(name, _)| name == VARIABLE) || argv.iter().any(|w| w.contains(VARIABLE))
 }
 
 /// Whether every line is an option that only changes what is searched or shown.

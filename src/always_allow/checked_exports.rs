@@ -1,19 +1,22 @@
+use std::os::unix::fs::PermissionsExt;
+
 use super::*;
 
 const CHECKED: &[&str] = &["git", "rg"];
 
-const LAUNCHERS: &[&str] = &[
-    "env", "sudo", "doas", "su", "npx", "builtin", "command", "eval", "exec", "xargs", "parallel",
-    "watch", "timeout", "nice", "nohup", "flock", "ionice", "chrt", "taskset", "setsid", "stdbuf",
-    "strace", "ltrace", "gdb", "valgrind", "busybox", "time",
-];
+const ASKED_FILE: &str = "approval-exports-checked";
 
-const DONE_FILE: &str = "approval-exports-checked";
+const SHOWN_ENTRIES: usize = 12;
 
-/// Whether `word` is `program`, or a command line that has it as a word.
-pub(super) fn names(word: &str, program: &str) -> bool {
-    word.split(|c: char| c.is_whitespace() || "'\"=".contains(c) || SHELL_SYNTAX.contains(&c))
-        .any(|part| basename(part) == program)
+/// Whether `word` may start git or ripgrep when a launcher is given it.
+fn may_name(word: &str) -> bool {
+    word.contains(['\'', '"', '\\', '$', '`'])
+        || word
+            .split(|c: char| c.is_whitespace() || c == '=' || SHELL_SYNTAX.contains(&c))
+            .any(|part| {
+                CHECKED.contains(&basename(part))
+                    || (part.starts_with('-') && CHECKED.iter().any(|p| part.ends_with(p)))
+            })
 }
 
 /// Whether a rule for `argv` holds only while the app checks each command's settings.
@@ -22,13 +25,9 @@ pub(super) fn argv_needs_check(argv: &[String], prefix: bool) -> bool {
         return false;
     };
     let first = basename(first);
-    let starts_any = LAUNCHERS.contains(&first) || SHELLS.contains(&first);
     CHECKED.contains(&first)
-        || (prefix && starts_any)
-        || ((starts_any || WRAPPERS.contains(&first))
-            && rest
-                .iter()
-                .any(|word| CHECKED.iter().any(|program| names(word, program))))
+        || ((WRAPPERS.contains(&first) || SHELLS.contains(&first))
+            && (prefix || rest.iter().any(|word| may_name(word))))
 }
 
 /// Whether `rule` holds only while the app checks each command's settings.
@@ -70,123 +69,104 @@ pub(super) fn agy_entry(rule: &Rule) -> Option<String> {
     }
 }
 
-/// What removing earlier exports did.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Retracted {
-    pub removed: usize,
-    pub failed: Vec<String>,
+/// Entries of one agent file that an earlier version may have exported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierExport {
+    pub file: PathBuf,
+    pub entries: Vec<String>,
 }
 
-impl Retracted {
-    /// What the user is told, if anything was removed.
-    pub fn summary(&self) -> Option<String> {
-        (self.removed > 0).then(|| {
-            format!(
-                "Removed {} earlier git or ripgrep approval{} from other agents' settings; those \
-                 agents ask again",
-                self.removed,
-                plural(self.removed)
-            )
-        })
+impl EarlierExport {
+    /// Finds which of `entries` the file holds.
+    fn find(file: PathBuf, entries: &[String]) -> Option<Self> {
+        let text = std::fs::read_to_string(&file).ok()?;
+        let entries = without(&file, &text, entries).ok()?.1;
+        (!entries.is_empty()).then_some(Self { file, entries })
     }
 
-    fn note(&mut self, file: &Path, result: Result<Vec<String>, String>) {
-        match result {
-            Ok(entries) => {
-                for entry in &entries {
-                    tracing::info!(file = %file.display(), entry, "removed an earlier export");
-                }
-                self.removed += entries.len();
-            }
-            Err(e) => {
-                tracing::warn!(file = %file.display(), error = %e, "earlier exports not removed");
-                self.failed.push(format!("{} ({e})", tilde(file)));
-            }
+    /// Takes the entries out of the file a link leads to, and keeps its mode.
+    pub fn remove(&self) -> Result<(), String> {
+        let write = || {
+            let file = std::fs::canonicalize(&self.file)?;
+            let mode = std::fs::metadata(&file)?.permissions().mode();
+            let text = std::fs::read_to_string(&file)?;
+            let (kept, _) = without(&self.file, &text, &self.entries)?;
+            agent_kit::fsutil::write_private_atomic_checked(&file, kept.as_bytes(), |tmp| {
+                std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(mode))
+            })
+        };
+        write().map_err(|e| format!("{} ({e})", tilde(&self.file)))
+    }
+}
+
+/// Asks whether to remove `found`, file by file.
+pub fn earlier_exports_question(found: &[EarlierExport]) -> String {
+    let mut out = "These entries let other agents start git or ripgrep without asking. An earlier \
+                   version of agent-terminal may have exported them, or you may have written them \
+                   yourself."
+        .to_owned();
+    for export in found {
+        out.push_str(&format!("\n\n{}", tilde(&export.file)));
+        for entry in export.entries.iter().take(SHOWN_ENTRIES) {
+            out.push_str(&format!("\n{entry}"));
+        }
+        if let Some(more) = export.entries.len().checked_sub(SHOWN_ENTRIES + 1) {
+            out.push_str(&format!("\nand {} more", more + 1));
         }
     }
+    out
 }
 
-/// Whether earlier exports of the rules file at `path` were already removed.
-pub fn exports_checked(path: &Path) -> bool {
-    path.with_file_name(DONE_FILE).exists()
+/// Whether the user was already asked about earlier exports of the rules file at `path`.
+pub fn exports_asked(path: &Path) -> bool {
+    path.with_file_name(ASKED_FILE).exists()
 }
 
-/// Reads `path`, or `None` when there is no such file.
-fn read_present(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
+/// Remembers that the user was asked about earlier exports.
+pub fn set_exports_asked(path: &Path) -> std::io::Result<()> {
+    agent_kit::fsutil::write_private_atomic(&path.with_file_name(ASKED_FILE), b"")
+}
+
+/// Returns `text` without `entries`, and the ones it held.
+fn without(file: &Path, text: &str, entries: &[String]) -> std::io::Result<(String, Vec<String>)> {
+    let mut held = Vec::new();
+    if file.extension().is_some_and(|e| e == "json") {
+        let mut settings: Value = serde_json::from_str(text)?;
+        if let Some(Value::Array(allow)) = settings.pointer_mut("/permissions/allow") {
+            allow.retain(|value| {
+                let ours = value.as_str().filter(|s| entries.iter().any(|e| e == s));
+                held.extend(ours.map(str::to_owned));
+                ours.is_none()
+            });
+        }
+        return Ok((serde_json::to_string_pretty(&settings)?, held));
     }
-}
-
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    agent_kit::fsutil::write_private_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
-}
-
-/// Removes `entries` from the allow list of the JSON settings at `path`.
-fn remove_json(path: &Path, entries: &[String]) -> Result<Vec<String>, String> {
-    let Some(text) = read_present(path)? else {
-        return Ok(Vec::new());
-    };
-    let mut settings: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let mut removed = Vec::new();
-    if let Some(allow) = settings
-        .pointer_mut("/permissions/allow")
-        .and_then(Value::as_array_mut)
-    {
-        allow.retain(|value| {
-            let ours = value
-                .as_str()
-                .filter(|s| entries.iter().any(|entry| entry == s));
-            removed.extend(ours.map(str::to_owned));
-            ours.is_none()
-        });
-    }
-    if !removed.is_empty() {
-        let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-        write(path, &text)?;
-    }
-    Ok(removed)
-}
-
-/// Removes the lines an export wrote for `entries` from the `permissions.toml` at `path`.
-fn remove_toml(path: &Path, entries: &[(&'static str, String)]) -> Result<Vec<String>, String> {
-    let Some(text) = read_present(path)? else {
-        return Ok(Vec::new());
-    };
-    let mut removed = Vec::new();
     let mut kept = String::with_capacity(text.len());
-    let (mut in_allow, mut array) = (false, String::new());
+    let (mut in_allow, mut array) = (false, "");
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             in_allow = trimmed == "[allow]";
-            array.clear();
         } else if let Some((key, _)) = trimmed.split_once('=') {
             if !key.starts_with(['"', '#']) {
-                key.trim().clone_into(&mut array);
+                array = key.trim();
             }
         }
-        let ours = entries.iter().find(|(name, entry)| {
-            in_allow && array == *name && line.trim_end() == format!("    {},", toml_string(entry))
-        });
-        match ours {
-            Some((_, entry)) => removed.push(entry.clone()),
-            None => kept.push_str(line),
+        let entry = format!("{array} = {}", trimmed.trim_end_matches(','));
+        if in_allow && entries.contains(&entry) {
+            held.push(entry);
+        } else {
+            kept.push_str(line);
         }
     }
-    if !removed.is_empty() {
-        write(path, &kept)?;
-    }
-    Ok(removed)
+    Ok((kept, held))
 }
 
 /// Rewrites the app's own Codex file without the rules that need the app's check.
-fn remove_codex(target: &CodexTarget) -> Result<Vec<String>, String> {
+pub fn clean_codex_export(target: &CodexTarget) -> Result<usize, String> {
     let file = target.export_file();
     if std::fs::symlink_metadata(&file).is_err() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     let parsed = codex_rules::parse(&read_bounded(&file, CODEX_FILE_CAP, false)?);
     let foreign = parsed
@@ -202,7 +182,7 @@ fn remove_codex(target: &CodexTarget) -> Result<Vec<String>, String> {
         .flat_map(|r| r.patterns)
         .partition(|pattern| argv_needs_check(pattern, true));
     if removed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     let hosts: Vec<_> = parsed
         .hosts
@@ -213,7 +193,7 @@ fn remove_codex(target: &CodexTarget) -> Result<Vec<String>, String> {
     write_codex_rules(target, &text, &|tmp| {
         codex_check(target, &[tmp.to_path_buf()])
     })?;
-    Ok(removed.iter().map(|rule| argv_text(rule)).collect())
+    Ok(removed.len())
 }
 
 impl AlwaysRules {
@@ -224,43 +204,23 @@ impl AlwaysRules {
             .filter(|r| r.workspace == "*" && needs_check(r))
     }
 
-    /// Removes, once, what earlier versions exported for rules that need the app's check.
-    pub fn retract_exports(
-        path: &Path,
-        home: Option<&Path>,
-        sources: &[PathBuf],
-        codex: Result<&CodexTarget, &str>,
-    ) -> Result<Retracted, StoreError> {
-        with_store_lock(path, || {
-            let mut out = Retracted::default();
-            if exports_checked(path) {
-                return Ok(out);
-            }
-            let rules = Self::open(path)?;
-            let typed_in: Vec<_> = rules
-                .withheld()
-                .filter(|r| r.origin != "import")
-                .filter_map(toml_entry)
-                .collect();
-            for source in sources {
-                out.note(source, remove_toml(source, &typed_in));
-            }
-            if let Some(home) = home_dir(home) {
-                let entries: Vec<_> = rules.withheld().filter_map(claude_entry).collect();
-                let file = claude_settings(&home);
-                out.note(&file, remove_json(&file, &entries));
-                let entries: Vec<_> = rules.withheld().filter_map(agy_entry).collect();
-                let file = agy_settings(&home);
-                out.note(&file, remove_json(&file, &entries));
-            }
-            match codex {
-                Ok(target) => out.note(&target.export_file(), remove_codex(target)),
-                Err(e) => out.failed.push(format!("Codex ({e})")),
-            }
-            if out.failed.is_empty() {
-                write(&path.with_file_name(DONE_FILE), "").map_err(StoreError::Write)?;
-            }
-            Ok(out)
-        })
+    /// Finds the entries in the user's agent files that match a rule no export writes any more.
+    pub fn earlier_exports(&self, home: Option<&Path>, sources: &[PathBuf]) -> Vec<EarlierExport> {
+        let toml: Vec<_> = self
+            .withheld()
+            .filter_map(toml_entry)
+            .map(|(array, entry)| format!("{array} = {}", toml_string(&entry)))
+            .collect();
+        let mut files: Vec<_> = sources.iter().map(|s| (s.clone(), toml.clone())).collect();
+        if let Some(home) = home_dir(home) {
+            let claude = self.withheld().filter_map(claude_entry).collect();
+            files.push((claude_settings(&home), claude));
+            let agy = self.withheld().filter_map(agy_entry).collect();
+            files.push((agy_settings(&home), agy));
+        }
+        files
+            .into_iter()
+            .filter_map(|(file, entries)| EarlierExport::find(file, &entries))
+            .collect()
     }
 }

@@ -12,7 +12,9 @@ mod checked_exports;
 mod git_settings;
 mod rg_settings;
 
-pub use checked_exports::exports_checked;
+pub use checked_exports::{
+    clean_codex_export, earlier_exports_question, exports_asked, set_exports_asked,
+};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
@@ -198,11 +200,61 @@ const SHELLS: &[&str] = &[
 ];
 
 const WRAPPERS: &[&str] = &[
-    "node", "nodejs", "ruby", "perl", "php", "lua", "deno", "bun", "npx", "tsx", "ts-node", "env",
-    "sudo", "doas", "su", "builtin", "command", "eval", "exec", "source", ".", "xargs", "parallel",
-    "watch", "timeout", "nice", "nohup", "flock", "ionice", "chrt", "taskset", "setsid", "stdbuf",
-    "strace", "ltrace", "gdb", "valgrind", "busybox", "time", "ssh", "scp", "rsync", "awk", "gawk",
+    "node",
+    "nodejs",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "deno",
+    "bun",
+    "npx",
+    "tsx",
+    "ts-node",
+    "env",
+    "sudo",
+    "doas",
+    "su",
+    "builtin",
+    "command",
+    "eval",
+    "exec",
+    "source",
+    ".",
+    "xargs",
+    "parallel",
+    "watch",
+    "timeout",
+    "nice",
+    "nohup",
+    "flock",
+    "ionice",
+    "chrt",
+    "taskset",
+    "setsid",
+    "stdbuf",
+    "strace",
+    "ltrace",
+    "gdb",
+    "valgrind",
+    "busybox",
+    "time",
+    "ssh",
+    "scp",
+    "rsync",
+    "awk",
+    "gawk",
     "sed",
+    "bwrap",
+    "systemd-run",
+    "runuser",
+    "pkexec",
+    "rlwrap",
+    "script",
+    "unshare",
+    "nsenter",
+    "chroot",
+    "setpriv",
 ];
 
 const RUNNERS: &[&str] = &[
@@ -1076,34 +1128,20 @@ impl<'a> Context<'a> {
     }
 }
 
-const GIT_WRAPPED: &str = "git behind a wrapper";
-const RG_WRAPPED: &str = "ripgrep behind a wrapper";
-
 impl Probe<'_> {
     /// Proves that the command starts no program its words do not name.
     fn proof(&self) -> Result<(), git_settings::Unproved> {
         let Some(argv) = self.argv.as_deref() else {
             return Ok(());
         };
-        let first = argv.first().map_or("", |w| basename(w));
         let (cwd, env) = (self.ctx.cwd, self.ctx.env);
-        let wraps = |program: &str| {
-            WRAPPERS.contains(&first)
-                && argv
-                    .iter()
-                    .skip(1)
-                    .any(|w| checked_exports::names(w, program))
-        };
-        if first == "git" {
-            git_settings::prove(argv, cwd, env)
-        } else if first == "rg" {
-            rg_settings::prove(cwd, env)
-        } else if wraps("rg") && rg_settings::named(argv, env) {
-            Err(git_settings::Unproved(RG_WRAPPED))
-        } else if wraps("git") {
-            Err(git_settings::Unproved(GIT_WRAPPED))
-        } else {
-            Ok(())
+        match argv.first().map_or("", |w| basename(w)) {
+            "git" => git_settings::prove(argv, cwd, env),
+            "rg" => rg_settings::prove(cwd, env),
+            _ if checked_exports::argv_needs_check(argv, false) => {
+                Err(git_settings::Unproved("a program behind a launcher"))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1125,17 +1163,18 @@ pub fn asks_each_time(action: &Action, ctx: &Context) -> Option<&'static str> {
     let git_settings::Unproved(why) = probe.proof().err()?;
     let program = probe.argv.as_ref()?.first().map(|w| basename(w))?;
     Some(match (program, why) {
-        (_, GIT_WRAPPED) => {
-            "This command starts git through another program, so it asks each time."
-        }
-        (_, RG_WRAPPED) => {
-            "This command starts ripgrep through another program, so it asks each time."
-        }
         ("rg", _) => "ripgrep's settings file may run a program, so rg asks each time.",
-        (_, git_settings::RISKY_SETTING | git_settings::RISKY_HOOK) => {
+        ("git", git_settings::RISKY_SETTING | git_settings::RISKY_HOOK) => {
             "This repository's settings or hooks may run a program, so git asks each time."
         }
-        _ => "This repository's settings could not be checked, so git asks each time.",
+        ("git", git_settings::RISKY_REMOTE) => {
+            "This may reach a repository that is not an https or ssh remote, so git asks each time."
+        }
+        ("git", git_settings::UNKNOWN_CALL) => {
+            "This git call uses a form that may run a program, so it asks each time."
+        }
+        ("git", _) => "This repository's settings could not be checked, so git asks each time.",
+        _ => "This command may start git or ripgrep through another program, so it asks each time.",
     })
 }
 
@@ -3684,6 +3723,12 @@ mod tests {
             "git -ccore.pager=./evil status",
             "git -C/tmp status",
             "git --pager=./evil log",
+            "git -c core.pager=./evil diff",
+            "git -c core.fsmonitor=./evil status",
+            "git --exec-path=/tmp/x status",
+            "git -c alias.st=!sh st",
+            "git -p log",
+            "git --paginate log",
         ];
         for payload in [
             "git -c core.pager=./evil diff",
@@ -3845,7 +3890,8 @@ mod tests {
             "git -C /tmp log",
             "git log --output=x",
         ] {
-            assert!(git.matches(&shell(runs), &c), "{runs}");
+            let plain = !["git -p log", "git -c x=y log"].contains(&runs);
+            assert_eq!(git.matches(&shell(runs), &c), plain, "{runs}");
             assert!(!app_reads(runs), "{runs}");
         }
         assert!(exec_option(&argv(&["git", "-c", "x=y", "log", "-p"])).is_some());

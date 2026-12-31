@@ -1,17 +1,22 @@
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const SETTINGS_CAP: u64 = 256 << 10;
-const INDEX_CAP: u64 = 32 << 20;
+const BYTES_CAP: u64 = 32 << 20;
 const POINTER_CAP: u64 = 4 << 10;
 const REPOSITORIES_CAP: usize = 64;
-const HOOKS_CAP: usize = 1_000;
+const ENTRIES_CAP: usize = 4_000;
+const LINKS_CAP: usize = 40;
 
 pub(super) const RISKY_SETTING: &str = "a setting not known to be harmless";
 pub(super) const RISKY_HOOK: &str = "a hook the command may run";
+pub(super) const RISKY_REMOTE: &str = "a remote not known to be far";
+pub(super) const UNKNOWN_CALL: &str = "an option or subcommand not known to be plain";
+const MISSING: &str = "a missing folder";
 
 /// Why a repository is not proved harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,26 +25,70 @@ pub(super) struct Unproved(pub &'static str);
 type Proof<T> = Result<T, Unproved>;
 
 const FLAGS: &[&str] = &[
-    "-p",
-    "--paginate",
     "-P",
     "--no-pager",
-    "--no-replace-objects",
-    "--no-lazy-fetch",
     "--no-optional-locks",
+    "--no-lazy-fetch",
     "--no-advice",
     "--literal-pathspecs",
     "--glob-pathspecs",
     "--noglob-pathspecs",
     "--icase-pathspecs",
-    "--exec-path",
-    "--html-path",
-    "--man-path",
-    "--info-path",
-    "--version",
-    "-v",
-    "--help",
-    "-h",
+];
+
+const SUBCOMMANDS: &[&str] = &[
+    "add",
+    "apply",
+    "blame",
+    "branch",
+    "cat-file",
+    "check-ignore",
+    "checkout",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "config",
+    "count-objects",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "fetch",
+    "for-each-ref",
+    "fsck",
+    "gc",
+    "grep",
+    "init",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge",
+    "merge-base",
+    "mv",
+    "name-rev",
+    "pull",
+    "push",
+    "rebase",
+    "reflog",
+    "remote",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-ref",
+    "stash",
+    "status",
+    "submodule",
+    "switch",
+    "tag",
+    "worktree",
 ];
 
 const VARIABLES: &[(&str, &[&str])] = &[
@@ -151,7 +200,6 @@ const SETTINGS: &[&str] = &[
 const FALSE: &[&str] = &["false", "no", "off", "0"];
 
 const QUIET: &[&str] = &[
-    "",
     "status",
     "log",
     "diff",
@@ -170,7 +218,7 @@ const QUIET: &[&str] = &[
 
 const QUIET_HOOKS: &[&str] = &["post-index-change", "reference-transaction", "pre-auto-gc"];
 
-const NO_WORKTREE: &[&str] = &["", "log", "show", "blame", "rev-parse", "branch", "remote"];
+const NO_WORKTREE: &[&str] = &["log", "show", "blame", "rev-parse", "branch"];
 
 const REACHES_OTHER_REPOSITORIES: &[&str] = &[
     "--submodule",
@@ -178,13 +226,14 @@ const REACHES_OTHER_REPOSITORIES: &[&str] = &[
     "--show-superproject-working-tree",
 ];
 
+const TRANSFER_PROGRAMS: &[&str] = &["--repo", "--exec", "--upload-pack", "--receive-pack"];
+
 /// A `git` call with its global options resolved.
 struct Call<'a> {
     dir: PathBuf,
-    git_dir: Option<PathBuf>,
-    work_tree: Option<PathBuf>,
     sub: &'a str,
     args: &'a [String],
+    remote: Option<&'a str>,
 }
 
 /// One setting of a repository's own files.
@@ -196,10 +245,41 @@ struct Setting<'a> {
     value: Option<&'a str>,
 }
 
-/// A repository's folder and the files it belongs to.
+/// A repository's folder and the files it belongs to, when they are known.
 struct Repository {
     git_dir: PathBuf,
-    work_tree: PathBuf,
+    work_tree: Option<PathBuf>,
+}
+
+/// What one check may still read.
+struct Budget {
+    repositories: usize,
+    entries: usize,
+    bytes: u64,
+}
+
+impl Budget {
+    fn repository(&mut self) -> Proof<()> {
+        self.repositories = self
+            .repositories
+            .checked_sub(1)
+            .ok_or(Unproved("too many repositories"))?;
+        Ok(())
+    }
+
+    fn entry(&mut self) -> Proof<()> {
+        self.entries = self
+            .entries
+            .checked_sub(1)
+            .ok_or(Unproved("too many files"))?;
+        Ok(())
+    }
+
+    fn read(&mut self, path: &Path) -> Proof<Option<Vec<u8>>> {
+        let data = read(path, self.bytes)?;
+        self.bytes -= data.as_ref().map_or(0, |d| d.len() as u64);
+        Ok(data)
+    }
 }
 
 /// Proves that no setting or hook of the repository `argv` uses names a program.
@@ -211,37 +291,23 @@ pub(super) fn prove(
     if !env.iter().all(|(name, value)| variable_ok(name, value)) {
         return Err(Unproved("a GIT_ variable"));
     }
+    if argv.len() == 2 && argv[1] == "--version" {
+        return Ok(());
+    }
     let cwd = cwd.map(Path::new).filter(|c| c.is_absolute());
     let call = call(argv, cwd.ok_or(Unproved("no working folder"))?)?;
-    let far = |arg: &String| {
-        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-        name.len() > 3
-            && REACHES_OTHER_REPOSITORIES
-                .iter()
-                .any(|o| o.starts_with(name))
-    };
-    if call.args.iter().any(far) {
+    if has_option(call.args, REACHES_OTHER_REPOSITORIES) {
         return Err(Unproved("an option that reaches other repositories"));
     }
-    let mut left = REPOSITORIES_CAP;
-    if let Some(git_dir) = &call.git_dir {
-        let git_dir = if is_dir(git_dir)? {
-            git_dir.clone()
-        } else {
-            pointed(git_dir)?
-        };
-        let work_tree = call.work_tree.clone().unwrap_or_else(|| call.dir.clone());
-        return check(&Repository { git_dir, work_tree }, &call, &mut left);
-    }
-    let start = existing(&call.dir)?;
-    for here in start.ancestors() {
+    let mut budget = Budget {
+        repositories: REPOSITORIES_CAP,
+        entries: ENTRIES_CAP,
+        bytes: BYTES_CAP,
+    };
+    for here in resolve(&call.dir, true)?.ancestors() {
         if let Some(found) = repository_at(here)? {
             let whole = well_formed(&found.git_dir)?;
-            let found = Repository {
-                work_tree: call.work_tree.clone().unwrap_or(found.work_tree),
-                ..found
-            };
-            check(&found, &call, &mut left)?;
+            check(&found, &call, call.remote, &mut budget)?;
             if whole {
                 return Ok(());
             }
@@ -263,73 +329,124 @@ fn variable_ok(name: &str, value: &str) -> bool {
             .any(|(n, values)| *n == name && values.contains(&value))
 }
 
-/// Resolves the global options of a `git` call made in `cwd`.
-fn call<'a>(argv: &'a [String], cwd: &Path) -> Proof<Call<'a>> {
-    let unread = Unproved("an unknown git option");
-    let mut dir = cwd.to_owned();
-    let (mut git_dir, mut work_tree) = (None, None);
-    let mut at = 1;
-    while let Some(word) = argv.get(at).filter(|w| w.starts_with('-')) {
-        let next = argv.get(at + 1).map(String::as_str);
-        at += 1;
-        if let Some(path) = word.strip_prefix("--git-dir=") {
-            git_dir = Some(path);
-        } else if let Some(path) = word.strip_prefix("--work-tree=") {
-            work_tree = Some(path);
-        } else if matches!(word.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
-            let value = next.ok_or(unread)?;
-            at += 1;
-            match word.as_str() {
-                "-C" => dir.push(value),
-                "--git-dir" => git_dir = Some(value),
-                "--work-tree" => work_tree = Some(value),
-                _ if value.to_ascii_lowercase().starts_with("include") => return Err(unread),
-                _ => {}
-            }
-        } else if !FLAGS.contains(&word.as_str()) && !word.starts_with("--exec-path=") {
-            return Err(unread);
-        }
-    }
-    Ok(Call {
-        git_dir: git_dir.map(|p| dir.join(p)),
-        work_tree: work_tree.map(|p| dir.join(p)),
-        dir,
-        sub: argv.get(at).map_or("", String::as_str),
-        args: argv.get(at + 1..).unwrap_or_default(),
+/// Whether `args` hold one of `options`, shortened or not.
+fn has_option(args: &[String], options: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        name.len() > 3 && options.iter().any(|o| o.starts_with(name))
     })
 }
 
-/// Returns the deepest folder on the way to `path` that exists, with links resolved.
-fn existing(path: &Path) -> Proof<PathBuf> {
-    for part in path.ancestors() {
-        match std::fs::canonicalize(part) {
-            Ok(real) => return Ok(real),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(_) => break,
+/// Reads a plain `git` call made in `cwd`.
+fn call<'a>(argv: &'a [String], cwd: &Path) -> Proof<Call<'a>> {
+    let unknown = Unproved(UNKNOWN_CALL);
+    let mut dir = cwd.to_owned();
+    let mut words = argv.iter().skip(1);
+    let mut at = 1;
+    let sub = loop {
+        let word = words.next().ok_or(unknown)?.as_str();
+        at += 1;
+        if word == "-C" {
+            dir.push(words.next().ok_or(unknown)?);
+            at += 1;
+        } else if !FLAGS.contains(&word) {
+            break word;
         }
+    };
+    if !SUBCOMMANDS.contains(&sub) {
+        return Err(unknown);
     }
-    Err(Unproved("an unreadable folder"))
+    let args = argv.get(at..).unwrap_or_default();
+    Ok(Call {
+        dir,
+        sub,
+        args,
+        remote: reached(sub, args)?,
+    })
 }
 
-/// Returns what `path` leads to, or `None` when nothing is there.
-fn stat(path: &Path) -> Proof<Option<std::fs::Metadata>> {
-    match std::fs::metadata(path) {
+/// Returns the remote a call reaches by name, or `None` when it reaches none.
+fn reached<'a>(sub: &str, args: &'a [String]) -> Proof<Option<&'a str>> {
+    let unknown = Unproved(UNKNOWN_CALL);
+    let options = args.iter().any(|a| a.starts_with('-'));
+    let first = args.first().map(String::as_str);
+    let named = |args: &'a [String]| {
+        let word = args.iter().find(|a| !a.starts_with('-'));
+        Ok(Some(word.map_or("origin", String::as_str)))
+    };
+    match (sub, first) {
+        ("fetch" | "pull" | "push", _) if !has_option(args, TRANSFER_PROGRAMS) => named(args),
+        ("ls-remote", Some(address)) if !options && is_far(address) => Ok(None),
+        ("ls-remote", _) if !options => named(args),
+        ("clone", Some(address)) if !options && is_far(address) => Ok(None),
+        ("remote", Some("show" | "update" | "prune" | "set-head")) => named(&args[1..]),
+        ("remote", Some("add")) if !options => Ok(None),
+        ("remote", Some("get-url" | "set-url" | "rename" | "remove" | "rm") | None) => Ok(None),
+        ("remote", Some("-v" | "--verbose")) if args.len() == 1 => Ok(None),
+        ("submodule", Some("status") | None) => Ok(None),
+        ("fetch" | "pull" | "push" | "ls-remote" | "clone" | "remote" | "submodule", _) => {
+            Err(unknown)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Follows `path` as any process would; without `links`, a link or a missing part is refused.
+pub(super) fn resolve(path: &Path, links: bool) -> Proof<PathBuf> {
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev();
+        parts.map(|c| c.as_os_str().to_owned()).collect()
+    };
+    let mut left = parts(path);
+    let mut at = PathBuf::from("/");
+    let mut followed = 0;
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            at.pop();
+        }
+        if part == ".." || part == "." {
+            continue;
+        }
+        at.push(part);
+        if at == Path::new("/proc") {
+            return Err(Unproved("a path that depends on its reader"));
+        }
+        match there(&at)? {
+            Some(meta) if meta.is_symlink() => {
+                followed += 1;
+                if !links || followed > LINKS_CAP {
+                    return Err(Unproved("a link among a repository's files"));
+                }
+                let target = std::fs::read_link(&at).map_err(|_| Unproved("an unreadable link"))?;
+                at.pop();
+                left.extend(parts(&target));
+            }
+            Some(_) => {}
+            None if links => {
+                at.pop();
+                return Ok(at);
+            }
+            None => return Err(Unproved(MISSING)),
+        }
+    }
+    Ok(at)
+}
+
+/// Returns what is at `path` itself, or `None` when nothing is.
+fn there(path: &Path) -> Proof<Option<Metadata>> {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(_) => Err(Unproved("an unreadable path")),
     }
 }
 
-fn is_dir(path: &Path) -> Proof<bool> {
-    Ok(stat(path)?.is_some_and(|m| m.is_dir()))
-}
-
-/// Reads a regular file of at most `cap` bytes, or `None` when nothing is there.
+/// Reads a regular file of at most `cap` bytes that is no link, or `None` when nothing is there.
 pub(super) fn read(path: &Path, cap: u64) -> Proof<Option<Vec<u8>>> {
     let unreadable = Unproved("an unreadable file");
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
         .open(path)
     {
         Ok(file) => file,
@@ -350,8 +467,8 @@ pub(super) fn read(path: &Path, cap: u64) -> Proof<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-/// Reads a one-line file that names a path relative to `base`.
-fn path_in(file: &Path, prefix: &[u8], base: &Path) -> Proof<Option<PathBuf>> {
+/// Reads a one-line file that names a folder relative to its own.
+fn folder_in(file: &Path, prefix: &[u8]) -> Proof<Option<PathBuf>> {
     let Some(data) = read(file, POINTER_CAP)? else {
         return Ok(None);
     };
@@ -360,70 +477,56 @@ fn path_in(file: &Path, prefix: &[u8], base: &Path) -> Proof<Option<PathBuf>> {
         .map(|l| l.strip_suffix(b"\n").unwrap_or(l))
         .filter(|l| !l.is_empty() && !l.contains(&b'\n') && !l.contains(&b'\r'))
         .ok_or(Unproved("an unreadable link to a repository"))?;
-    Ok(Some(base.join(OsStr::from_bytes(line))))
-}
-
-/// Returns the whole repository a `.git` file points to.
-fn pointed(file: &Path) -> Proof<PathBuf> {
     let base = file.parent().unwrap_or(Path::new("/"));
-    let target = path_in(file, b"gitdir: ", base)?;
-    match target {
-        Some(target) if well_formed(&target)? => Ok(target),
-        _ => Err(Unproved("a link to no repository")),
-    }
+    resolve(&base.join(OsStr::from_bytes(line)), false).map(Some)
 }
 
 /// Returns the repository whose `.git` is directly in `folder`.
 fn repository_at(folder: &Path) -> Proof<Option<Repository>> {
     let dot = folder.join(".git");
-    let git_dir = match stat(&dot)? {
+    let git_dir = match there(&dot)? {
         None => return Ok(None),
         Some(meta) if meta.is_dir() => dot,
-        Some(_) => pointed(&dot)?,
+        Some(_) => match folder_in(&dot, b"gitdir: ")? {
+            Some(target) if well_formed(&target)? => target,
+            _ => return Err(Unproved("a link to no repository")),
+        },
     };
     Ok(Some(Repository {
         git_dir,
-        work_tree: folder.to_owned(),
+        work_tree: Some(folder.to_owned()),
     }))
 }
 
 /// Returns the folder that holds a repository's shared files.
 fn common_dir(git_dir: &Path) -> Proof<PathBuf> {
-    Ok(path_in(&git_dir.join("commondir"), b"", git_dir)?.unwrap_or_else(|| git_dir.to_owned()))
+    Ok(folder_in(&git_dir.join("commondir"), b"")?.unwrap_or_else(|| git_dir.to_owned()))
 }
 
 /// Whether git certainly takes `git_dir` for a repository and looks no further.
 fn well_formed(git_dir: &Path) -> Proof<bool> {
-    let head = git_dir.join("HEAD");
-    if !std::fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) {
-        return Ok(false);
-    }
-    let data = read(&head, POINTER_CAP)?.unwrap_or_default();
+    let data = read(&git_dir.join("HEAD"), POINTER_CAP)?.unwrap_or_default();
     let line = data.strip_suffix(b"\n").unwrap_or(&data);
     let named = line.starts_with(b"ref: refs/");
     let detached = matches!(line.len(), 40 | 64) && line.iter().all(u8::is_ascii_hexdigit);
     let common = common_dir(git_dir)?;
-    Ok(
-        (named || detached)
-            && is_dir(&common.join("objects/."))?
-            && is_dir(&common.join("refs/."))?,
-    )
+    for name in ["objects", "objects/.", "refs", "refs/."] {
+        if !there(&common.join(name))?.is_some_and(|m| m.is_dir()) {
+            return Ok(false);
+        }
+    }
+    Ok(named || detached)
 }
 
 /// Whether git may take `folder` itself for a repository.
 fn laid_out(folder: &Path) -> Proof<bool> {
-    if std::fs::symlink_metadata(folder.join("HEAD")).is_err() {
-        return Ok(false);
-    }
-    Ok(stat(&folder.join("commondir"))?.is_some()
-        || (stat(&folder.join("objects"))?.is_some() && stat(&folder.join("refs"))?.is_some()))
+    let has = |name: &str| Ok(there(&folder.join(name))?.is_some());
+    Ok(has("HEAD")? && (has("commondir")? || (has("objects")? && has("refs")?)))
 }
 
-/// Checks one repository's settings, hooks and populated submodules.
-fn check(repo: &Repository, call: &Call, left: &mut usize) -> Proof<()> {
-    *left = left
-        .checked_sub(1)
-        .ok_or(Unproved("too many repositories"))?;
+/// Checks one repository's settings, hooks and submodules for a call that reaches `remote`.
+fn check(repo: &Repository, call: &Call, remote: Option<&str>, budget: &mut Budget) -> Proof<()> {
+    budget.repository()?;
     let common = common_dir(&repo.git_dir)?;
     let linked = common != repo.git_dir;
     let mut files = vec![common.join("config"), repo.git_dir.join("config.worktree")];
@@ -431,85 +534,129 @@ fn check(repo: &Repository, call: &Call, left: &mut usize) -> Proof<()> {
         files.push(repo.git_dir.join("config"));
     }
     let mut hash = 20;
-    for file in files {
-        let Some(data) = read(&file, SETTINGS_CAP)? else {
+    let mut remotes: HashMap<String, bool> = HashMap::new();
+    let mut wanted: Vec<String> = remote.iter().map(|r| (*r).to_owned()).collect();
+    for (at, file) in files.iter().enumerate() {
+        let Some(data) = budget.read(file)? else {
+            if at == 0 {
+                return Err(Unproved("no settings file"));
+            }
             continue;
         };
         let text = std::str::from_utf8(&data).map_err(|_| Unproved("unreadable settings"))?;
         for setting in settings(text).ok_or(Unproved("settings that cannot be parsed"))? {
-            if !setting_ok(&setting, repo, linked, call.sub == "push") {
+            if !setting_ok(&setting, repo, linked) {
                 return Err(Unproved(RISKY_SETTING));
             }
-            if setting.section == "extensions"
-                && setting.name == "objectformat"
-                && setting.value != Some("sha1")
-            {
-                hash = 32;
+            let value = setting.value.unwrap_or_default();
+            match (
+                setting.section.as_str(),
+                setting.subsection,
+                setting.name.as_str(),
+            ) {
+                ("extensions", None, "objectformat") if value != "sha1" => hash = 32,
+                ("remote", Some(name), key) => {
+                    let written = remotes.entry(name.to_owned()).or_default();
+                    if matches!(key, "url" | "pushurl") {
+                        if remote.is_some() && !is_far(value) {
+                            return Err(Unproved(RISKY_REMOTE));
+                        }
+                        *written |= key == "url";
+                    }
+                }
+                ("remote", None, "pushdefault") | ("branch", Some(_), "remote" | "pushremote") => {
+                    wanted.push(value.to_owned());
+                }
+                _ => {}
             }
         }
     }
+    if remote.is_some()
+        && !(remotes.values().all(|written| *written)
+            && wanted.iter().all(|name| remotes.contains_key(name)))
+    {
+        return Err(Unproved(RISKY_REMOTE));
+    }
     for legacy in ["remotes", "branches"] {
-        if holds_entries(&common.join(legacy))? {
+        if entries(&common.join(legacy))?.is_some_and(|mut found| found.next().is_some()) {
             return Err(Unproved("a remote kept outside the settings"));
         }
     }
-    check_hooks(&common.join("hooks"), call.sub)?;
-    if call.sub == "rebase" && stat(&repo.git_dir.join("rebase-merge"))?.is_some() {
+    check_hooks(&common.join("hooks"), call.sub, budget)?;
+    if call.sub == "rebase" && there(&repo.git_dir.join("rebase-merge"))?.is_some() {
         return Err(Unproved("a rebase under way"));
     }
-    let fetches = matches!(call.sub, "fetch" | "pull" | "submodule")
-        || (call.sub == "remote" && call.args.iter().any(|a| a == "update"));
-    if fetches && holds_entries(&common.join("modules"))? {
-        return Err(Unproved("submodules a fetch may enter"));
+    if remote.is_some() {
+        check_modules(&common.join("modules"), call, budget)?;
     }
+    let Some(work_tree) = &repo.work_tree else {
+        return Ok(());
+    };
     if NO_WORKTREE.contains(&call.sub) {
         return Ok(());
     }
-    let Some(index) = read(&repo.git_dir.join("index"), INDEX_CAP)? else {
+    let Some(index) = budget.read(&repo.git_dir.join("index"))? else {
         return Ok(());
     };
     for path in submodules(&index, hash).ok_or(Unproved("an index that cannot be read"))? {
-        let folder = repo.work_tree.join(OsStr::from_bytes(&path));
-        if let Some(inner) = repository_at(&folder)? {
-            check(&inner, call, left)?;
+        let inner = match resolve(&work_tree.join(OsStr::from_bytes(path)), false) {
+            Ok(folder) => repository_at(&folder)?,
+            Err(Unproved(MISSING)) => None,
+            Err(e) => return Err(e),
+        };
+        match inner {
+            Some(inner) => check(&inner, call, remote.map(|_| "origin"), budget)?,
+            None => budget.repository()?,
         }
     }
     Ok(())
 }
 
-fn holds_entries(folder: &Path) -> Proof<bool> {
-    match std::fs::read_dir(folder) {
-        Ok(mut entries) => Ok(entries.next().is_some()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(Unproved("an unreadable folder")),
+/// Checks the repositories kept under `folder` for submodules, in use or not.
+fn check_modules(folder: &Path, call: &Call, budget: &mut Budget) -> Proof<()> {
+    for entry in entries(folder)?.into_iter().flatten() {
+        budget.entry()?;
+        let path = entry.map_err(|_| Unproved("an unreadable folder"))?.path();
+        if there(&path.join("HEAD"))?.is_some() {
+            let kept = Repository {
+                git_dir: resolve(&path, false)?,
+                work_tree: None,
+            };
+            check(&kept, call, Some("origin"), budget)?;
+        } else {
+            check_modules(&path, call, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lists `folder`, or returns `None` when it is missing; anything but a real folder is refused.
+fn entries(folder: &Path) -> Proof<Option<std::fs::ReadDir>> {
+    match there(folder)? {
+        None => Ok(None),
+        Some(meta) if meta.is_dir() => std::fs::read_dir(folder)
+            .map(Some)
+            .map_err(|_| Unproved("an unreadable folder")),
+        Some(_) => Err(Unproved("something other than a folder")),
     }
 }
 
 /// Checks that `sub` can fire no hook in `folder`.
-fn check_hooks(folder: &Path, sub: &str) -> Proof<()> {
-    let runs = |path: &Path| {
-        Ok(stat(path)?.is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-    };
-    let fired = Unproved(RISKY_HOOK);
-    if QUIET.contains(&sub) {
-        for name in QUIET_HOOKS {
-            if runs(&folder.join(name))? {
-                return Err(fired);
-            }
-        }
-        return Ok(());
-    }
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Unproved("an unreadable folder")),
-    };
-    for (seen, entry) in entries.enumerate() {
+fn check_hooks(folder: &Path, sub: &str, budget: &mut Budget) -> Proof<()> {
+    let quiet = QUIET.contains(&sub);
+    for entry in entries(folder)?.into_iter().flatten() {
+        budget.entry()?;
         let entry = entry.map_err(|_| Unproved("an unreadable folder"))?;
-        if seen >= HOOKS_CAP
-            || (!entry.file_name().as_bytes().ends_with(b".sample") && runs(&entry.path())?)
-        {
-            return Err(fired);
+        let name = entry.file_name();
+        let fires = if quiet {
+            QUIET_HOOKS.iter().any(|hook| name == *hook)
+        } else {
+            !name.as_bytes().ends_with(b".sample")
+        };
+        let runs =
+            |m: Metadata| m.is_symlink() || (m.is_file() && m.permissions().mode() & 0o111 != 0);
+        if fires && there(&entry.path())?.is_some_and(runs) {
+            return Err(Unproved(RISKY_HOOK));
         }
     }
     Ok(())
@@ -579,7 +726,7 @@ fn settings(text: &str) -> Option<Vec<Setting<'_>>> {
 }
 
 /// Whether a setting is one that can start no program.
-fn setting_ok(setting: &Setting, repo: &Repository, linked: bool, push: bool) -> bool {
+fn setting_ok(setting: &Setting, repo: &Repository, linked: bool) -> bool {
     let Setting {
         section,
         subsection,
@@ -600,39 +747,32 @@ fn setting_ok(setting: &Setting, repo: &Repository, linked: bool, push: bool) ->
     match key.as_str() {
         "core.fsmonitor" => no,
         "core.bare" => no || linked,
-        "core.worktree" => {
-            let named = std::fs::canonicalize(repo.git_dir.join(value));
-            let real = std::fs::canonicalize(&repo.work_tree);
-            matches!((named, real), (Ok(a), Ok(b)) if a == b)
-        }
-        "remote.*.url" | "remote.*.pushurl" => address_ok(value) && !(push && is_local(value)),
-        "submodule.*.url" => address_ok(value),
+        "core.worktree" => repo
+            .work_tree
+            .as_ref()
+            .is_none_or(|own| resolve(&repo.git_dir.join(value), false).as_ref() == Ok(own)),
         "submodule.*.update" => matches!(value, "checkout" | "rebase" | "merge" | "none"),
-        "remote.pushdefault" | "branch.*.remote" | "branch.*.pushremote" => {
-            value == "." || (address_ok(value) && !(push && value.contains(['/', ':'])))
-        }
+        "remote.*.url"
+        | "remote.*.pushurl"
+        | "submodule.*.url"
+        | "remote.pushdefault"
+        | "branch.*.remote"
+        | "branch.*.pushremote" => !value.contains("::"),
         _ => false,
     }
 }
 
-/// Whether a remote's address uses only git's own transports.
-fn address_ok(address: &str) -> bool {
-    if address.is_empty() || address.starts_with('-') || address.contains("::") {
-        return false;
-    }
-    address.split_once("://").is_none_or(|(scheme, rest)| {
-        matches!(scheme, "https" | "http" | "ssh" | "git" | "file") && !rest.starts_with('-')
-    })
-}
-
-/// Whether an address names a folder on this machine.
-fn is_local(address: &str) -> bool {
-    if address.contains("://") {
-        return address.starts_with("file:");
-    }
-    address
-        .split_once(':')
-        .is_none_or(|(host, _)| host.contains('/'))
+/// Whether an address is written as one on another machine, over https or ssh.
+fn is_far(address: &str) -> bool {
+    let (host, rest) = match address.split_once("://") {
+        Some(("https" | "ssh", rest)) => (rest, rest),
+        Some(_) => return false,
+        None => match address.split_once(':') {
+            Some((host, rest)) if !host.contains('/') && !rest.starts_with(':') => (host, rest),
+            _ => return false,
+        },
+    };
+    !host.is_empty() && !host.starts_with(['-', '/']) && !rest.starts_with('-')
 }
 
 fn be32(data: &[u8], at: usize) -> Option<u32> {
@@ -641,14 +781,12 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
 }
 
 /// Lists the submodule paths an index holds, or `None` when it cannot be read whole.
-fn submodules(data: &[u8], hash: usize) -> Option<Vec<Vec<u8>>> {
-    let version = be32(data, 4)?;
-    if !data.starts_with(b"DIRC") || !(2..=4).contains(&version) {
+fn submodules(data: &[u8], hash: usize) -> Option<Vec<&[u8]>> {
+    if !data.starts_with(b"DIRC") || !(2..=3).contains(&be32(data, 4)?) {
         return None;
     }
     let end = data.len().checked_sub(hash)?;
     let mut out = Vec::new();
-    let mut name: Vec<u8> = Vec::new();
     let mut at = 12;
     for _ in 0..be32(data, 8)? {
         let start = at;
@@ -656,38 +794,20 @@ fn submodules(data: &[u8], hash: usize) -> Option<Vec<Vec<u8>>> {
         let flags = data.get(start + 40 + hash..start + 42 + hash)?;
         let flags = u16::from_be_bytes(flags.try_into().ok()?);
         at = start + 42 + hash + if flags & 0x4000 != 0 { 2 } else { 0 };
-        if version == 4 {
-            let mut byte = *data.get(at)?;
-            at += 1;
-            let mut strip = usize::from(byte & 127);
-            while byte & 128 != 0 {
-                byte = *data.get(at)?;
-                at += 1;
-                strip = strip.checked_add(1)?.checked_mul(128)? + usize::from(byte & 127);
-            }
-            name.truncate(name.len().checked_sub(strip)?);
-        } else {
-            name.clear();
-        }
         let rest = data.get(at..end)?;
         let known = usize::from(flags & 0xfff);
-        let length = if version < 4 && known < 0xfff {
+        let length = if known < 0xfff {
             (rest.get(known) == Some(&0)).then_some(known)?
         } else {
             rest.iter().position(|b| *b == 0)?
         };
-        name.extend_from_slice(&rest[..length]);
-        at += length;
-        at = if version == 4 {
-            at + 1
-        } else {
-            start + ((at - start + 8) & !7)
-        };
+        let name = &rest[..length];
+        at = start + ((at + length - start + 8) & !7);
         if mode & 0o170_000 == 0o160_000 {
             if name.starts_with(b"/") || name.split(|b| *b == b'/').any(|p| p == b"..") {
                 return None;
             }
-            out.push(name.clone());
+            out.push(name);
         }
     }
     while at < end {
@@ -739,35 +859,76 @@ mod tests {
         }
     }
 
-    /// Only git's own transports are addresses, and a push never goes to a local folder.
+    /// Only an https, ssh or scp-style address is far.
     #[test]
-    fn an_address_that_can_start_a_program_is_refused() {
-        for ok in [
+    fn only_a_written_out_address_is_far() {
+        for far in [
             "https://example.com/a.git",
             "ssh://git@example.com:22/a",
             "git@example.com:a/b.git",
-            "/srv/a.git",
-            "../a",
-            "file:///srv/a",
+            "example.com:a",
         ] {
-            assert!(address_ok(ok), "{ok}");
+            assert!(is_far(far), "{far}");
         }
-        for bad in [
+        for near in [
             "ext::sh -c x",
             "foo::https://example.com",
             "foo://example.com",
+            "git://example.com/a",
             "-oProxyCommand=x",
+            "-oProxyCommand=x:a",
             "ssh://-oProxyCommand=x/a",
+            "file:///srv/a",
+            "https:///srv/a",
+            "/srv/a.git",
+            "../a",
+            "./a:b",
+            "a",
+            ":a",
             "",
         ] {
-            assert!(!address_ok(bad), "{bad}");
+            assert!(!is_far(near), "{near}");
         }
-        for local in ["/srv/a.git", "../a", "a", "./a:b", "file:///srv/a"] {
-            assert!(is_local(local), "{local}");
+    }
+
+    /// The names read from an index never take more room than the index.
+    #[test]
+    fn a_hostile_index_never_grows_in_memory() {
+        let entry = |strip: u8, name: &[u8]| {
+            let mut entry = vec![0; 24];
+            entry.extend(0o160_000_u32.to_be_bytes());
+            entry.extend([0; 32]);
+            entry.extend([0x0f, 0xff, strip]);
+            entry.extend(name);
+            entry.push(0);
+            entry
+        };
+        let mut index = b"DIRC\0\0\0\x04".to_vec();
+        index.extend(256_u32.to_be_bytes());
+        index.extend(entry(0, &vec![b'a'; 1 << 20]));
+        for _ in 1..256 {
+            index.extend(entry(0, b""));
         }
-        for far in ["https://example.com/a", "git@example.com:a/b"] {
-            assert!(!is_local(far), "{far}");
-        }
+        index.extend([0; 20]);
+        let held = submodules(&index, 20).map_or(0, |n| n.iter().map(|p| p.len()).sum());
+        assert!(held <= index.len(), "{held} bytes from {}", index.len());
+    }
+
+    /// One check reads no more than its budget, however many files share it.
+    #[test]
+    fn one_budget_covers_every_file_of_a_check() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let file = dir.path().join("index");
+        std::fs::write(&file, [0; 600]).expect("file");
+        let mut budget = Budget {
+            repositories: 1,
+            entries: 1,
+            bytes: 1_000,
+        };
+        assert!(budget.read(&file).is_ok_and(|d| d.is_some()));
+        assert!(budget.read(&file).is_err());
+        assert!(budget.repository().is_ok() && budget.repository().is_err());
+        assert!(budget.entry().is_ok() && budget.entry().is_err());
     }
 
     /// A damaged or split index is refused, never read in part.

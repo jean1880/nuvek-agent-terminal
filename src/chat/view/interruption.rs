@@ -483,11 +483,12 @@ fn approval_preview(tool: &str, input: &serde_json::Value) -> String {
             "Part of this request could not be summarized. Review it before answering.".to_owned()
         };
     }
-    let called = payload::tool_title(ItemKind::Tool, tool, Some(input), "");
+    let own = crate::tool_policy::own_fields(tool, input);
+    let called = payload::tool_title(ItemKind::Tool, tool, Some(&own), "");
     if !called.target.is_empty() || called.kind == agent_core::tool_title::ToolKind::Mcp {
         return called.text();
     }
-    agent_kit::editdiff::preview_from_input(input)
+    crate::tool_policy::shown_edits(tool, input)
         .first()
         .map(|edit| format!("Edit {}", edit.path))
         .unwrap_or_default()

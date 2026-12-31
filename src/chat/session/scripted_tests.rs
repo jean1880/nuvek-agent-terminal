@@ -1542,6 +1542,89 @@ fn scripted_an_answer_under_check_never_reaches_the_next_request() {
     });
 }
 
+/// Checks that a permission check never answers a later request with the same id and input.
+#[test]
+fn scripted_a_permission_check_answers_only_its_own_request() {
+    in_loop(|ctx| {
+        let fixture = Fixture::new();
+        let session = fixture.session();
+        fixture.prompt(&session, "pending");
+        fixture.wait_pending(ctx);
+        let inner = &session.inner;
+        let generation = inner.generation.get();
+        let build = json!({"fileSystem": {"write": [fixture.dir.path().join("build")]}});
+        let line = permission_line(&fixture, 907)
+            .replace("{\"network\":{\"enabled\":true}}", &build.to_string());
+        inner.on_line(generation, &line, false);
+        let (card, options, _) = fixture.wait_card(ctx);
+        assert!(options.contains(&Decision::AllowForSession));
+        let asked = inner.codex_permissions.borrow()[&card].original.clone();
+        let end = || inner.emit(Envelope::new(Event::ApprovalExpired).request(card.as_str()));
+        end();
+        fixture.seen.borrow_mut().clear();
+
+        inner.dispatch_envelopes(generation, vec![asked.clone()]);
+        while ctx.iteration(false) {}
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        end();
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), fixture.dir.path().join("build")).expect("link");
+        inner.dispatch_envelopes(generation, vec![asked]);
+        let (_, options, _) = fixture.wait_card(ctx);
+        assert!(
+            !options.contains(&Decision::AllowForSession),
+            "judged as the disk is now"
+        );
+        session.shutdown(false);
+    });
+}
+
+/// Checks that a stop or a turn's end cancels an Allow that is still being checked.
+#[test]
+fn scripted_a_stop_cancels_an_answer_under_check() {
+    in_loop(|ctx| {
+        for stop in [true, false] {
+            let fixture = Fixture::new();
+            let session = fixture.session();
+            fixture.prompt(&session, "pending");
+            fixture.wait_pending(ctx);
+            let inner = &session.inner;
+            let generation = inner.generation.get();
+            inner.on_line(generation, &permission_line(&fixture, 908), false);
+            let (card, ..) = fixture.wait_card(ctx);
+            session.respond_approval(&card, Decision::AllowForSession);
+            assert!(inner.codex_permissions.borrow()[&card].checking);
+            if stop {
+                inner.command(Command::Interrupt);
+            } else {
+                let ended = Envelope::new(Event::TurnCompleted {
+                    state: TurnState::Completed,
+                    usage: None,
+                    cost_usd: None,
+                    error: None,
+                    model: None,
+                    billing: None,
+                });
+                inner.dispatch_envelopes(generation, vec![ended]);
+            }
+            settle(ctx);
+            assert!(inner.codex_grants.borrow().is_empty(), "stop: {stop}");
+            assert!(inner.codex_permissions.borrow().is_empty());
+            let granted = fixture.results().iter().any(|r| r["scope"] == "session");
+            assert!(!granted, "{:?}", fixture.results());
+            assert!(!fixture.seen.borrow().iter().any(|e| {
+                matches!(
+                    e.event,
+                    Event::ApprovalResolved {
+                        decision: Decision::Allow | Decision::AllowForSession
+                    }
+                )
+            }));
+            session.shutdown(false);
+        }
+    });
+}
+
 /// Checks that a question, a stop and a turn's end each end a permission request still held.
 #[test]
 fn scripted_a_held_permission_request_ends_with_its_id_or_turn() {

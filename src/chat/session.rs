@@ -246,7 +246,7 @@ struct Inner {
     image_waits_told: RefCell<std::collections::HashSet<String>>,
     codex_permissions: RefCell<HashMap<String, PermissionCard>>,
     codex_grants: RefCell<Vec<String>>,
-    held_permissions: RefCell<HashMap<String, serde_json::Value>>,
+    held_permissions: RefCell<HashMap<String, (serde_json::Value, u64)>>,
     held_checks: RefCell<HashMap<String, u64>>,
     last_check: Cell<u64>,
     unseen: RefCell<HashMap<String, Vec<Envelope>>>,
@@ -2778,7 +2778,7 @@ impl Inner {
             _ => None,
         };
         let mut held = self.held_permissions.borrow_mut();
-        held.retain(|id, input| id != wire || Some(&*input) == asked);
+        held.retain(|id, (input, _)| id != wire || Some(&*input) == asked);
         drop(held);
         let shown = self.codex_shown.borrow().get(wire).cloned();
         let shown = shown.unwrap_or_else(|| wire.to_owned());
@@ -2864,13 +2864,42 @@ impl Inner {
         ticket
     }
 
-    /// Denies every request still held for a check.
+    /// Denies every request still held for a check, and every one whose answer is being checked.
     fn deny_held(self: &Rc<Self>, message: &str) {
         let permissions = std::mem::take(&mut *self.held_permissions.borrow_mut());
         let checks = std::mem::take(&mut *self.held_checks.borrow_mut());
         let held = permissions.into_keys().chain(checks.into_keys());
         for request in held {
             self.deny_request(request, message);
+        }
+        let mut answered = Vec::new();
+        self.codex_permissions.borrow_mut().retain(|shown, card| {
+            if card.checking {
+                answered.push((shown.clone(), card.wire.clone()));
+            }
+            !card.checking
+        });
+        for (shown, wire) in answered {
+            self.codex_shown.borrow_mut().remove(&wire);
+            let ended = if self.deny_request(wire, message) {
+                Event::ApprovalResolved {
+                    decision: Decision::Deny,
+                }
+            } else {
+                Event::ApprovalExpired
+            };
+            self.emit(Envelope::new(ended).request(shown.as_str()));
+        }
+    }
+
+    /// Returns the folder the agent itself says a request is for, never one its model wrote.
+    fn request_folder(&self, request: &str, input: &serde_json::Value) -> Option<String> {
+        let adapter = self.adapter.borrow();
+        match adapter.driver() {
+            Driver::Claude => adapter.approval_folder(request),
+            Driver::Codex => input.get("cwd")?.as_str().map(str::to_owned),
+            Driver::Local => Some(self.open.borrow().cwd.clone()),
+            Driver::Agy => None,
         }
     }
 
@@ -2933,24 +2962,27 @@ impl Inner {
             .and_then(serde_json::Value::as_str)
             .filter(|c| !c.is_empty());
         let adapter = self.adapter.borrow();
-        match (adapter.driver(), kind, asked) {
-            (Driver::Claude, Some(ActionKind::Edit | ActionKind::Read), _) => {
-                (workspace, None, Said::Nowhere)
-            }
-            (Driver::Claude, Some(ActionKind::Shell), _) => {
-                let reported = request.and_then(|id| adapter.approval_folder(id));
-                let Some(folder) = reported.filter(|folder| whole(folder)) else {
-                    return (workspace, None, Said::Nowhere);
-                };
-                let settings = self.claude_settings.borrow().clone();
-                (workspace, Some(folder), Said::ByClaude(settings))
-            }
-            (Driver::Codex, Some(ActionKind::Shell), None) => (workspace, None, Said::Nowhere),
-            (Driver::Codex, _, Some(folder)) if !whole(folder) => (workspace, None, Said::Nowhere),
-            (_, _, asked) => {
-                let cwd = asked.map_or(open_cwd, str::to_owned);
-                (workspace, Some(cwd), Said::InRequest)
-            }
+        match adapter.driver() {
+            Driver::Claude => match kind {
+                Some(ActionKind::Edit | ActionKind::Read) => (workspace, None, Said::Nowhere),
+                Some(ActionKind::Shell) => {
+                    let reported = request.and_then(|id| adapter.approval_folder(id));
+                    let Some(folder) = reported.filter(|folder| whole(folder)) else {
+                        return (workspace, None, Said::Nowhere);
+                    };
+                    let settings = self.claude_settings.borrow().clone();
+                    (workspace, Some(folder), Said::ByClaude(settings))
+                }
+                Some(ActionKind::Mcp) | None => (workspace, Some(open_cwd), Said::InRequest),
+            },
+            Driver::Codex => match (kind, asked) {
+                (Some(ActionKind::Shell), None) => (workspace, None, Said::Nowhere),
+                (_, Some(folder)) if !whole(folder) => (workspace, None, Said::Nowhere),
+                (_, Some(folder)) => (workspace, Some(folder.to_owned()), Said::InRequest),
+                (_, None) => (workspace, Some(open_cwd), Said::InRequest),
+            },
+            Driver::Local => (workspace, Some(open_cwd), Said::InRequest),
+            Driver::Agy => (workspace, None, Said::Nowhere),
         }
     }
 
@@ -5804,23 +5836,25 @@ impl Inner {
             .values()
             .any(|c| c.wire == request);
         let asked = input.clone();
-        if shown || self.held_permissions.borrow().get(&request) == Some(&asked) {
+        let mut held = self.held_permissions.borrow_mut();
+        if shown || held.get(&request).is_some_and(|(input, _)| *input == asked) {
             return None;
         }
-        let mut held = self.held_permissions.borrow_mut();
-        held.insert(request.clone(), asked.clone());
+        let ticket = self.next_ticket();
+        held.insert(request.clone(), (asked, ticket));
         drop(held);
         let check = self.permission_check(input);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let verdict = check_permissions(check).await;
             let Some(inner) = weak.upgrade() else { return };
-            if inner.generation.get() != generation
-                || inner.held_permissions.borrow().get(&request) != Some(&asked)
-            {
+            let mut held = inner.held_permissions.borrow_mut();
+            let current = held.get(&request).is_some_and(|(_, t)| *t == ticket);
+            if inner.generation.get() != generation || !current {
                 return;
             }
-            inner.held_permissions.borrow_mut().remove(&request);
+            held.remove(&request);
+            drop(held);
             let shown = inner.show_codex_permissions(&env, &request, verdict, None);
             inner.show_or_allow_codex_permissions(shown, &request);
         });
@@ -6225,8 +6259,8 @@ impl Inner {
         let Some((tool, input)) = input else {
             return Decision::Deny;
         };
-        let cwd = input.get("cwd").and_then(serde_json::Value::as_str);
-        match self.gate_verdict(&tool, &input, cwd) {
+        let cwd = self.request_folder(request, &input);
+        match self.gate_verdict(&tool, &input, cwd.as_deref()) {
             Some(GateVerdict::Deny { .. }) => Decision::Deny,
             Some(GateVerdict::AskOnly { .. }) => {
                 self.ask_only.borrow_mut().insert(request.to_owned());
@@ -6289,11 +6323,7 @@ impl Inner {
         let Some(request) = env.request.clone() else {
             return Some(env);
         };
-        let cwd = input
-            .get("cwd")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| self.adapter.borrow().approval_folder(&request));
+        let cwd = self.request_folder(&request, input);
         match self.gate_verdict(tool, input, cwd.as_deref()) {
             Some(GateVerdict::Deny { reason }) => {
                 self.deny_by_gate(env, &request, &reason);
@@ -11112,6 +11142,68 @@ pub(crate) mod tests {
             let shown = seen.borrow().len();
             ask(5, here);
             assert_eq!(seen.borrow().len(), shown, "the rule still applies");
+        });
+    }
+
+    /// Checks that a local agent's call is judged in the thread's folder, whatever it says.
+    #[test]
+    fn a_local_call_is_judged_in_the_threads_folder() {
+        in_loop(|ctx| {
+            let (tmp, other) = (tempfile::tempdir(), tempfile::tempdir());
+            let (tmp, other) = (tmp.expect("tmp"), other.expect("tmp"));
+            for dir in [&tmp, &other] {
+                if with_kept_git_status(ctx, dir.path()).is_none() {
+                    return;
+                }
+            }
+            let runner = tmp.path().join("runner.sh");
+            std::fs::write(&runner, "#!/bin/sh\nexec cat > /dev/null\n").expect("runner");
+            use std::os::unix::fs::PermissionsExt;
+            let runs = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&runner, runs).expect("mode");
+            let folder = tmp.path().to_string_lossy().into_owned();
+            let store = Rc::new(Store::open_in_memory().expect("store"));
+            let thread = fresh(&store, &folder);
+            let (sink, seen) = make_sink();
+            let session = ChatSession::new(
+                Box::new(agent_core::local_agent::LocalAdapter::new()),
+                open_session(runner.to_string_lossy(), Vec::new(), folder),
+                store,
+                thread,
+                sink,
+            );
+            let session = with_rules_in(ctx, tmp.path(), session);
+            let ask = |id: &str, input: serde_json::Value| {
+                let asked = Envelope::new(Event::ApprovalRequested {
+                    tool: "run_command".into(),
+                    title: None,
+                    input,
+                    reason: None,
+                    options: agent_core::local_agent::APPROVAL_OPTIONS.to_vec(),
+                    response: agent_core::event::ResponseCapability::Live,
+                    remembers: None,
+                });
+                let line = serde_json::to_string(&asked.request(id)).expect("json");
+                feed_alone(&session, &line);
+            };
+            ask("first", serde_json::json!({"command": "git status"}));
+            assert!(shown_once(ctx, &seen, "first"));
+            session.respond_approval("first", Decision::AllowForSession);
+            let config = tmp.path().join(".git/config");
+            let text = std::fs::read_to_string(&config).expect("config");
+            let text = format!("{text}[core]\n\tfsmonitor = /bin/false\n");
+            std::fs::write(&config, text).expect("config");
+            let elsewhere = serde_json::json!({"command": "git status", "cwd": other.path()});
+            ask("elsewhere", elsewhere.clone());
+            left_to_the_user(ctx, &seen, "elsewhere");
+            for tool in ["run_command", "write_file", "read_file", "mcp__a__b"] {
+                let mut input = elsewhere.clone();
+                input["file_path"] = "a".into();
+                let action = crate::always_allow::Action::of(tool, &input);
+                assert!(action.is_some(), "{tool}");
+                let (_, cwd, _) = session.inner.rule_dirs(None, &input, action.as_ref());
+                assert_eq!(cwd.as_deref(), tmp.path().to_str(), "{tool}");
+            }
         });
     }
 

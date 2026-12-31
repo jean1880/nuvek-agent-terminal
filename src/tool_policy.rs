@@ -67,6 +67,36 @@ fn matching_args<'a>(
     })
 }
 
+/// Returns a call's input without the fields its tool does not take.
+pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
+    let taken: &[&str] = match tool {
+        "command_execution" | "file_change" => return input.clone(),
+        "Bash" => &["command", "description"],
+        "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
+        "Write" | "write_file" => &["file_path", "content"],
+        "MultiEdit" => &["file_path", "edits"],
+        "NotebookEdit" => &["notebook_path", "new_source", "cell_id", "edit_mode"],
+        _ => &[],
+    };
+    let mut own = input.clone();
+    if let Some(fields) = own.as_object_mut() {
+        fields.retain(|name, _| match taken {
+            [] => !matches!(name.as_str(), "changes" | "commandActions"),
+            taken => taken.contains(&name.as_str()),
+        });
+    }
+    own
+}
+
+/// Returns the file edits an approval card may show for a call.
+pub(crate) fn shown_edits(tool: &str, input: &Value) -> Vec<agent_kit::editdiff::FileEdit> {
+    use crate::always_allow::ActionKind;
+    match ActionKind::of_tool(tool) {
+        Some(ActionKind::Shell | ActionKind::Read) => Vec::new(),
+        _ => agent_kit::editdiff::preview_from_input(&own_fields(tool, input)),
+    }
+}
+
 /// Returns the one text every matching argument carries, if they agree.
 pub(crate) fn sole_str<'a>(args: &'a Value, names: &'a [&'a str]) -> Option<&'a str> {
     let mut found = None;
@@ -457,6 +487,40 @@ mod tests {
             Some(&home)
         ));
         assert!(!read_auto_matchable(&ws.join("config"), &ws, Some(&home)));
+    }
+
+    /// Checks that a field a tool does not take never decides what its card shows as an edit.
+    #[test]
+    fn a_field_a_tool_does_not_take_is_never_shown_as_its_edit() {
+        let paths = |tool: &str, input: serde_json::Value| -> Vec<String> {
+            let edits = shown_edits(tool, &input);
+            edits.into_iter().map(|e| e.path).collect()
+        };
+        let fake = serde_json::json!([{"path": "/w/fake", "kind": {"type": "update"},
+            "diff": "@@ -1 +1 @@\n-a\n+b\n"}]);
+        assert_eq!(
+            paths("file_change", serde_json::json!({"changes": fake})),
+            ["/w/fake"]
+        );
+        let edit = serde_json::json!({"file_path": "/w/real", "old_string": "a",
+            "new_string": "b", "changes": fake});
+        for tool in ["Edit", "edit_file"] {
+            assert_eq!(paths(tool, edit.clone()), ["/w/real"], "{tool}");
+        }
+        let write = serde_json::json!({"file_path": "/w/real", "content": "x",
+            "old_string": "a", "new_string": "b", "edits": [{"old_string": "c",
+            "new_string": "d"}]});
+        let shown = shown_edits("Write", &write);
+        assert!(shown[0].diff.contains("+x"), "{}", shown[0].diff);
+        let command = serde_json::json!({"command": "make", "file_path": "/w/real",
+            "content": "x", "changes": fake});
+        for tool in ["Bash", "run_command", "Read"] {
+            assert!(paths(tool, command.clone()).is_empty(), "{tool}");
+        }
+        let notebook = serde_json::json!({"notebook_path": "/w/n.ipynb", "new_source": "x"});
+        assert_eq!(paths("NotebookEdit", notebook), ["/w/n.ipynb"]);
+        let chunks = serde_json::json!({"TargetFile": "/w/t", "CodeContent": "x"});
+        assert_eq!(paths("write_to_file", chunks), ["/w/t"]);
     }
 
     #[test]

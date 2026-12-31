@@ -1290,7 +1290,8 @@ Architectural mandates, standards, and workflows for this codebase.
   on a worker thread, once per request (`HiddenCheck`). The session holds the request,
   unanswered and unshown, until the result is in (`hold_for_check`); one that ended, was
   replaced or belongs to a stopped turn or agent is dropped, and a gate without a result for
-  that very command asks. A Stop on any card and every turn end deny what is still held, and a
+  that very command asks. A Stop on any card and every turn end deny what is still held and any
+  Codex permission whose Allow is still being checked, and a
   request that takes over an id first expires the card shown for it, under the id that card is
   shown by, and drops what is held for it (`expire_replaced`). An address counts as each thing
   the user's `insteadOf` and `pushInsteadOf` can make of it (`Check::leads_far`). A user's
@@ -1299,7 +1300,11 @@ Architectural mandates, standards, and workflows for this codebase.
   or stand in one of Git LFS's own lines (`driver_text_ok`, `LFS_DRIVERS`). A `.lfsconfig` in the
   folder or the index asks before a checkout when a
   Git LFS filter is set up; one that only the fetched or chosen commit holds is not seen.
-  A command must run in the folder it is judged in (`Said`). Claude's permission request names
+  A command must run in the folder it is judged in (`Said`). Only the agent itself says which one
+  (`rule_dirs`, `request_folder`, a decision for each driver): a local agent always runs in the
+  thread's folder, and a folder a model wrote into its call counts for nothing. A call with two
+  different command lines matches no rule, and a card shows no edit or folder from a field the
+  tool does not take (`tool_policy::own_fields`). Claude's permission request names
   none, so the adapter has Claude report it before each Bash call (a `PreToolUse` callback,
   `approval_folder`), and every process is started with `KEEPS_FOLDER`, which takes Claude back to
   its folder after each command. Codex names the folder in its request. Without a whole folder no
@@ -1310,8 +1315,9 @@ Architectural mandates, standards, and workflows for this codebase.
   project's are both settings files in every folder from the thread's and the reported one up, and
   in the main checkout of a linked worktree and up, more than Claude itself reads
   (`Folders::above`), and a `--settings` file inside the project. Claude keeps such variables after
-  the block is gone, so the settings are read when the process starts and at each check, and one
-  refusal lasts for the life of that process (`ClaudeSettings`). This keeps the check consistent
+  the block is gone, so the settings are read when the process starts and at each check, and a
+  block that was read counts for the life of that process (`ClaudeSettings`). A file that cannot
+  be read asks until it can be. This keeps the check consistent
   with what a command really gets; it is not a boundary against the project's settings, which can
   already run commands through hooks without a card. `rg` is matched only when
   the file `RIPGREP_CONFIG_PATH` names in the agent's launch environment holds known options

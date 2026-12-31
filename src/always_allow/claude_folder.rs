@@ -46,11 +46,13 @@ impl ClaudeSettings {
             .get_or_init(|| self.note(prove(None, workspace, env, &self.given)));
     }
 
-    /// Keeps the first refusal for the life of the process, and returns what holds now.
+    /// Keeps a refusal for variables that were read, and returns what holds now.
     fn note(&self, found: Proof<()>) -> Proof<()> {
         let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         match found {
-            Err(why) if why.0 != MISSING => *refused = refused.or(Some(why)),
+            Err(why) if why == PROJECT_VARIABLES || why == ROAMS => {
+                *refused = refused.or(Some(why));
+            }
             _ => {}
         }
         refused.map_or(found, Err)
@@ -236,6 +238,37 @@ pub(super) fn prove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that only a block that was read lasts for the life of the process.
+    #[test]
+    fn an_unreadable_file_asks_only_until_it_can_be_read() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("canon");
+        let (ws, home) = (root.join("ws"), root.join("home"));
+        for folder in [&ws, &home] {
+            std::fs::create_dir_all(folder.join(".claude")).expect("dir");
+        }
+        let env = vec![
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            (KEEPS_FOLDER.0.to_owned(), KEEPS_FOLDER.1.to_owned()),
+        ];
+        let file = ws.join(".claude/settings.json");
+        for at_start in [true, false] {
+            let seen = ClaudeSettings::default();
+            let judged = || seen.prove(None, &ws, &env);
+            if !at_start {
+                assert_eq!(judged(), Ok(()));
+            }
+            std::fs::write(&file, "{\"env\":").expect("half");
+            assert_eq!(judged(), Err(UNREADABLE));
+            std::fs::write(&file, "{}").expect("whole");
+            assert_eq!(judged(), Ok(()), "read again");
+            std::fs::write(&file, r#"{"env":{"A":"x"}}"#).expect("block");
+            assert_eq!(judged(), Err(PROJECT_VARIABLES));
+            std::fs::remove_file(&file).expect("clean");
+            assert_eq!(judged(), Err(PROJECT_VARIABLES), "kept");
+        }
+    }
 
     /// Any settings that could move Claude, or that the project uses to set variables, ask.
     #[test]

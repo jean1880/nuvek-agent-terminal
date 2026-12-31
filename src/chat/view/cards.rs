@@ -2643,6 +2643,15 @@ fn decision_outcome(d: Decision) -> &'static str {
 const APPROVAL_VISIBLE_LINES: usize = 12;
 const APPROVAL_LINE_CHARS: usize = 400;
 
+/// Returns the field that names the folder a tool's command runs in, if the agent has one.
+fn folder_field(tool: &str) -> Option<&'static str> {
+    match tool {
+        "command_execution" => Some("cwd"),
+        "run_command" => Some("Cwd"),
+        _ => None,
+    }
+}
+
 /// What an approval card shows of a request that is not a file edit or a plan.
 fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
     if input.is_null() {
@@ -2653,13 +2662,10 @@ fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
     {
         let command = crate::always_allow::unwrap_shell_wrapper(&command).unwrap_or(command);
         let mut shown = serde_json::json!({ "command": command });
-        for (from, to) in [
-            ("cwd", "cwd"),
-            ("Cwd", "cwd"),
-            ("description", "description"),
-        ] {
-            if let Some(v) = input.get(from).filter(|v| v.is_string()) {
-                shown[to] = v.clone();
+        let folder = folder_field(tool).map(|from| (from, "cwd"));
+        for (from, to) in folder.into_iter().chain([("description", "description")]) {
+            if let Some(text) = input.get(from).and_then(Value::as_str) {
+                shown[to] = text.replace(char::is_control, " ").into();
             }
         }
         return head_lines(
@@ -2843,7 +2849,7 @@ impl ApprovalCard {
                 self.note.set_visible(false);
             }
         }
-        let preview = agent_kit::editdiff::preview_from_input(&a.input);
+        let preview = crate::tool_policy::shown_edits(&a.tool, &a.input);
         let plan = (a.tool == "ExitPlanMode")
             .then(|| a.input.get("plan").and_then(Value::as_str))
             .flatten()
@@ -2870,8 +2876,8 @@ impl ApprovalCard {
             && !cut
             && a.input.as_object().is_some_and(|o| {
                 o.keys().all(|k| {
-                    ["command", "CommandLine", "cmd", "cwd", "Cwd", "description"]
-                        .contains(&k.as_str())
+                    ["command", "CommandLine", "cmd", "description"].contains(&k.as_str())
+                        || folder_field(&a.tool) == Some(k.as_str())
                 })
             })
             && preview.is_empty()
@@ -2972,9 +2978,8 @@ impl ApprovalCard {
                     let tool = a.tool.clone();
                     let input_val = a.input.clone();
                     let initial_cmd = crate::always_allow::dialog_prefill(&tool, &input_val);
-                    let cwd_str = input_val
-                        .get("Cwd")
-                        .or_else(|| input_val.get("cwd"))
+                    let cwd_str = folder_field(&tool)
+                        .and_then(|name| input_val.get(name))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     b.connect_clicked(move |b| {
@@ -3983,6 +3988,24 @@ pub(super) fn pattern_error(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Checks that a card shows a folder only where the agent really runs the command in it.
+    #[test]
+    fn a_card_shows_no_folder_the_command_does_not_run_in() {
+        let text = |tool: &str, input: serde_json::Value| approval_input_text(tool, &input).0;
+        let named = serde_json::json!({"command": "ls", "cwd": "/w"});
+        assert!(text("command_execution", named.clone()).contains("/w"));
+        for tool in ["Bash", "run_command"] {
+            assert!(!text(tool, named.clone()).contains("/w"), "{tool}");
+        }
+        let agy = serde_json::json!({"CommandLine": "ls", "Cwd": "/w"});
+        assert!(text("run_command", agy.clone()).contains("/w"));
+        assert!(!text("Bash", agy).contains("Working directory"));
+        let forged = serde_json::json!({"command": "ls",
+            "description": "List\nWorking directory: /w"});
+        let shown = text("Bash", forged);
+        assert_eq!(shown.lines().count(), 2, "{shown}");
+    }
 
     #[test]
     fn a_turns_changes_row_says_what_changed_or_that_nothing_did() {

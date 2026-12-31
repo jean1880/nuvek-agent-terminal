@@ -971,12 +971,6 @@ fn codex_change_path(input: &Value) -> Option<String> {
     }
 }
 
-fn first_str<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| input.get(*k).and_then(Value::as_str))
-        .filter(|s| !s.trim().is_empty())
-}
-
 impl Action {
     pub fn kind(&self) -> ActionKind {
         match self {
@@ -1010,9 +1004,9 @@ impl Action {
         };
         match kind {
             ActionKind::Shell => {
-                first_str(input, &["CommandLine", "command", "cmd"]).map(|c| Self::Shell {
-                    command: c.to_owned(),
-                })
+                let names = ["CommandLine", "command", "cmd"];
+                let command = crate::tool_policy::sole_str(input, &names)?.to_owned();
+                Some(Self::Shell { command })
             }
             ActionKind::Mcp => {
                 if let Some(rest) = tool.strip_prefix("mcp__") {
@@ -3566,6 +3560,22 @@ mod tests {
             Action::of("run_command", &serde_json::json!({"command": "ls"})),
             Some(shell("ls"))
         );
+    }
+
+    /// Checks that a call that names two command lines is judged by neither.
+    #[test]
+    fn a_call_with_two_command_lines_is_no_action() {
+        for tool in ["Bash", "run_command", "command_execution"] {
+            for other in ["CommandLine", "cmd", "COMMAND"] {
+                let mut input = serde_json::json!({"command": "make"});
+                input[other] = "ls".into();
+                assert_eq!(Action::of(tool, &input), None, "{tool} {other}");
+            }
+        }
+        let same = serde_json::json!({"command": "ls", "CommandLine": "ls"});
+        assert_eq!(Action::of("Bash", &same), Some(shell("ls")));
+        let agy = serde_json::json!({"CommandLine": "ls", "Cwd": "/w"});
+        assert_eq!(Action::of("run_command", &agy), Some(shell("ls")));
     }
 
     /// The variables of an app and of an agent it started unchanged.

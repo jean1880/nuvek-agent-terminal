@@ -44,20 +44,20 @@ pub fn from_tool_input(tool: &str, input: &Value) -> Option<AgentCommand> {
 
 /// The agent launch in the input of a call already known to be a shell command.
 pub fn from_command_input(input: &Value) -> Option<AgentCommand> {
-    for key in ["CommandLine", "command", "cmd"] {
-        match input.get(key) {
-            Some(Value::String(s)) if !s.trim().is_empty() => return parse(s),
-            Some(Value::Array(items)) if !items.is_empty() => {
-                let argv: Option<Vec<String>> = items
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                return argv.and_then(|a| parse_argv(&a));
-            }
-            _ => {}
+    let launch = |key: &str| match input.get(key)? {
+        Value::String(line) => parse(line),
+        Value::Array(items) => {
+            let argv: Option<Vec<String>> = items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            parse_argv(&argv?)
         }
-    }
-    None
+        _ => None,
+    };
+    ["CommandLine", "command", "cmd"]
+        .into_iter()
+        .find_map(launch)
 }
 
 fn parse_at(command: &str, depth: usize) -> Option<AgentCommand> {
@@ -787,6 +787,18 @@ fn local_runner(rest: &[String]) -> Option<AgentCommand> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Checks that a launch counts whichever command field of a call holds it.
+    #[test]
+    fn a_launch_is_seen_in_any_command_field() {
+        for input in [
+            json!({"CommandLine": "ls", "command": "claude -p hi"}),
+            json!({"command": "ls", "cmd": "claude -p hi"}),
+            json!({"command": ["ls"], "cmd": ["claude", "-p", "hi"]}),
+        ] {
+            assert!(from_tool_input("Bash", &input).is_some(), "{input}");
+        }
+    }
 
     #[test]
     fn the_apps_own_runner_started_by_hand_is_a_launch() {

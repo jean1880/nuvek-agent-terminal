@@ -3061,12 +3061,10 @@ impl ApprovalCard {
         self.outcome.set_visible(!outcome.is_empty());
         self.buttons.set_sensitive(sensitive);
         set_row_visible(&self.buttons, show_buttons);
-        let remembering = a.options.contains(&Decision::AllowForSession)
-            || a.options.contains(&Decision::AllowAlways);
         match a
             .remembers
             .as_deref()
-            .filter(|_| a.state == ApprovalState::Pending && remembering)
+            .filter(|_| a.state == ApprovalState::Pending)
         {
             Some(text) => {
                 self.remembers.set_text(text);

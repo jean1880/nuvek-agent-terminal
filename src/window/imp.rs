@@ -1709,6 +1709,7 @@ impl ObjectImpl for AgentTerminalWindow {
         self.watch_focus();
         self.report_config_problem();
         self.report_store_failure();
+        self.retract_earlier_exports();
         self.flush_pending_spending_warnings();
         crate::dialogs::close_dialogs_on_outside_click(&*self.obj());
     }

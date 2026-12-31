@@ -1273,6 +1273,10 @@ Architectural mandates, standards, and workflows for this codebase.
   settings are trusted. `rg` is matched only when the file `RIPGREP_CONFIG_PATH` names in the
   agent's launch environment holds known options alone (`rg_settings.rs`); a value a shell
   profile sets is not seen. The check runs before the command, so a change in between is not seen.
+  Other agents do not run it, so no export (`permissions.toml`, Claude, Antigravity, Codex) holds
+  a rule that can start `git` or `rg`, and the first launch removes what earlier versions
+  exported (`always_allow/checked_exports.rs`). A card the check refuses offers neither "Allow
+  for session" nor "Always allow", and its note says why (`always_allow::asks_each_time`).
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its
   view. How many workers run, how many runs are open, how many starts wait and how deep a tree

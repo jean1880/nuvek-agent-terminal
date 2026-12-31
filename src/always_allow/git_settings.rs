@@ -10,6 +10,9 @@ const POINTER_CAP: u64 = 4 << 10;
 const REPOSITORIES_CAP: usize = 64;
 const HOOKS_CAP: usize = 1_000;
 
+pub(super) const RISKY_SETTING: &str = "a setting not known to be harmless";
+pub(super) const RISKY_HOOK: &str = "a hook the command may run";
+
 /// Why a repository is not proved harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unproved(pub &'static str);
@@ -435,7 +438,7 @@ fn check(repo: &Repository, call: &Call, left: &mut usize) -> Proof<()> {
         let text = std::str::from_utf8(&data).map_err(|_| Unproved("unreadable settings"))?;
         for setting in settings(text).ok_or(Unproved("settings that cannot be parsed"))? {
             if !setting_ok(&setting, repo, linked, call.sub == "push") {
-                return Err(Unproved("a setting not known to be harmless"));
+                return Err(Unproved(RISKY_SETTING));
             }
             if setting.section == "extensions"
                 && setting.name == "objectformat"
@@ -487,7 +490,7 @@ fn check_hooks(folder: &Path, sub: &str) -> Proof<()> {
     let runs = |path: &Path| {
         Ok(stat(path)?.is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     };
-    let fired = Unproved("a hook the command may run");
+    let fired = Unproved(RISKY_HOOK);
     if QUIET.contains(&sub) {
         for name in QUIET_HOOKS {
             if runs(&folder.join(name))? {

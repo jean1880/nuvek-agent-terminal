@@ -762,6 +762,9 @@ fn a_git_call_that_cannot_be_resolved_asks() {
     let wrapped = place.keep("env git status", Some("env *"));
     assert!(place.unasked(&wrapped, "env git status", &ws).is_empty());
     assert!(!place.unasked(&wrapped, "env ls", &ws).is_empty());
+    let quoted = place.keep("watch 'git status'", Some("watch *"));
+    assert!(place.unasked(&quoted, "watch 'git status'", &ws).is_empty());
+    assert!(!place.unasked(&quoted, "watch 'ls -l'", &ws).is_empty());
     for (name, value, covered) in [
         ("GIT_DIR", "elsewhere", false),
         ("GIT_SSH_COMMAND", "x", false),

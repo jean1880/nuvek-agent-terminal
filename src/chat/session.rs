@@ -2890,6 +2890,11 @@ impl Inner {
             && action
                 .as_ref()
                 .is_some_and(|a| crate::always_allow::offerable(a, &ctx));
+        let asks = action
+            .as_ref()
+            .filter(|_| offer)
+            .and_then(|a| crate::always_allow::asks_each_time(a, &ctx));
+        let offer = offer && asks.is_none();
         let saved_on = crate::always_allow::saved_rules_enabled();
         let always = offer
             && saved_on
@@ -2902,9 +2907,9 @@ impl Inner {
             Decision::AllowAlways => always,
             _ => true,
         });
-        *remembers = action.as_ref().and_then(|a| {
+        *remembers = asks.map(str::to_owned).or_else(|| {
             crate::tool_policy::card_note(
-                a,
+                action.as_ref()?,
                 &ctx,
                 options.contains(&Decision::AllowForSession),
                 options.contains(&Decision::AllowAlways),
@@ -10552,6 +10557,60 @@ pub(crate) mod tests {
             assert!(!log.contains("acceptEdits"), "{log}");
             assert_eq!(session.inner.state.borrow().mode, Mode::Ask);
             assert!(!has(&seen, |e| matches!(e, Event::ModeChanged { .. })));
+        });
+    }
+
+    /// Checks that a card offers no approval that could not take effect, and says why.
+    #[test]
+    fn a_card_offers_no_approval_that_cannot_take_effect() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(tmp.path())
+                    .args(args)
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            if !git(&["init", "-q"]) {
+                return;
+            }
+            let _policy = crate::always_allow::PolicyGuard::saved_rules(true);
+            let (session, seen) = recording(
+                ctx,
+                tmp.path(),
+                Box::new(agent_core::claude::ClaudeAdapter::new()),
+            );
+            let note = |id: &str| {
+                seen.borrow().iter().find_map(|e| match &e.event {
+                    Event::ApprovalRequested { remembers, .. }
+                        if e.request.as_deref() == Some(id) =>
+                    {
+                        remembers.clone()
+                    }
+                    _ => None,
+                })
+            };
+            let kept = [Decision::AllowForSession, Decision::AllowAlways];
+            feed(&session, &can_use_tool("g1", "git status"));
+            let options = offered(&seen, "g1");
+            assert!(kept.iter().all(|d| options.contains(d)), "{options:?}");
+            assert!(note("g1").is_some_and(|n| n.contains("Always allow")));
+
+            assert!(git(&["config", "core.fsmonitor", "/bin/false"]));
+            feed(&session, &can_use_tool("g2", "git status"));
+            let options = offered(&seen, "g2");
+            assert!(!kept.iter().any(|d| options.contains(d)), "{options:?}");
+            assert!(options.contains(&Decision::Allow) && options.contains(&Decision::Deny));
+            assert_eq!(
+                note("g2").as_deref(),
+                Some(
+                    "This repository's settings or hooks may run a program, so git asks each time."
+                )
+            );
+            feed(&session, &can_use_tool("g3", "touch b.tmp"));
+            assert!(offered(&seen, "g3").contains(&Decision::AllowForSession));
         });
     }
 

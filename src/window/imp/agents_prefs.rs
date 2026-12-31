@@ -618,6 +618,42 @@ impl AgentTerminalWindow {
         )
     }
 
+    /// Removes, once, the git and ripgrep rules an earlier version exported to other agents.
+    pub(super) fn retract_earlier_exports(&self) {
+        let Some(path) =
+            crate::always_allow::path().filter(|p| !crate::always_allow::exports_checked(p))
+        else {
+            return;
+        };
+        let sources = self.permission_sources();
+        let codex_inputs = self.codex_inputs();
+        let obj = self.obj().downgrade();
+        glib::spawn_future_local(async move {
+            let codex = codex_target(codex_inputs).await;
+            Self::rules_job(
+                move || {
+                    crate::always_allow::AlwaysRules::retract_exports(
+                        &path,
+                        None,
+                        &sources,
+                        codex.as_ref().map_err(String::as_str),
+                    )
+                },
+                move |result| match result {
+                    Some(Ok(retracted)) => {
+                        if let (Some(text), Some(obj)) = (retracted.summary(), obj.upgrade()) {
+                            obj.imp().show_toast(&text);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "earlier exports were not checked");
+                    }
+                    None => tracing::warn!("the check of earlier exports did not finish"),
+                },
+            );
+        });
+    }
+
     /// Runs a rules-store `job` on a worker thread.
     fn rules_job<T: Send + 'static>(
         job: impl FnOnce() -> T + Send + 'static,

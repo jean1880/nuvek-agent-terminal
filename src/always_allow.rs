@@ -8,8 +8,11 @@ use agent_core::shell_words::{basename, is_assignment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod checked_exports;
 mod git_settings;
 mod rg_settings;
+
+pub use checked_exports::exports_checked;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
@@ -1073,34 +1076,67 @@ impl<'a> Context<'a> {
     }
 }
 
+const GIT_WRAPPED: &str = "git behind a wrapper";
+const RG_WRAPPED: &str = "ripgrep behind a wrapper";
+
 impl Probe<'_> {
+    /// Proves that the command starts no program its words do not name.
+    fn proof(&self) -> Result<(), git_settings::Unproved> {
+        let Some(argv) = self.argv.as_deref() else {
+            return Ok(());
+        };
+        let first = argv.first().map_or("", |w| basename(w));
+        let (cwd, env) = (self.ctx.cwd, self.ctx.env);
+        let wraps = |program: &str| {
+            WRAPPERS.contains(&first)
+                && argv
+                    .iter()
+                    .skip(1)
+                    .any(|w| checked_exports::names(w, program))
+        };
+        if first == "git" {
+            git_settings::prove(argv, cwd, env)
+        } else if first == "rg" {
+            rg_settings::prove(cwd, env)
+        } else if wraps("rg") && rg_settings::named(argv, env) {
+            Err(git_settings::Unproved(RG_WRAPPED))
+        } else if wraps("git") {
+            Err(git_settings::Unproved(GIT_WRAPPED))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether the command is proved to start no program its words do not name.
     fn runs_nothing_hidden(&self) -> bool {
         *self.settled.get_or_init(|| {
-            let proof = self.argv.as_deref().map_or(Ok(()), |argv| {
-                let first = argv.first().map_or("", |w| basename(w));
-                let (cwd, env) = (self.ctx.cwd, self.ctx.env);
-                let wraps = |program: &str| {
-                    WRAPPERS.contains(&first) && argv.iter().skip(1).any(|w| basename(w) == program)
-                };
-                if first == "git" {
-                    git_settings::prove(argv, cwd, env)
-                } else if first == "rg" {
-                    rg_settings::prove(cwd, env)
-                } else if wraps("rg") && rg_settings::named(argv, env) {
-                    Err(git_settings::Unproved("ripgrep behind a wrapper"))
-                } else if wraps("git") {
-                    Err(git_settings::Unproved("git behind a wrapper"))
-                } else {
-                    Ok(())
-                }
-            });
+            let proof = self.proof();
             if let Err(git_settings::Unproved(why)) = proof {
                 tracing::info!(why, "a kept approval does not cover this command");
             }
             proof.is_ok()
         })
     }
+}
+
+/// Why no kept approval can cover `action`, in a sentence for its card.
+pub fn asks_each_time(action: &Action, ctx: &Context) -> Option<&'static str> {
+    let probe = ctx.probe(action);
+    let git_settings::Unproved(why) = probe.proof().err()?;
+    let program = probe.argv.as_ref()?.first().map(|w| basename(w))?;
+    Some(match (program, why) {
+        (_, GIT_WRAPPED) => {
+            "This command starts git through another program, so it asks each time."
+        }
+        (_, RG_WRAPPED) => {
+            "This command starts ripgrep through another program, so it asks each time."
+        }
+        ("rg", _) => "ripgrep's settings file may run a program, so rg asks each time.",
+        (_, git_settings::RISKY_SETTING | git_settings::RISKY_HOOK) => {
+            "This repository's settings or hooks may run a program, so git asks each time."
+        }
+        _ => "This repository's settings could not be checked, so git asks each time.",
+    })
 }
 
 /// What a rule compares against.
@@ -1928,7 +1964,10 @@ impl AlwaysRules {
         sources: &[PathBuf],
         codex: Option<&CodexTarget>,
     ) -> Exported {
-        let mut exported = Exported::default();
+        let mut exported = Exported {
+            withheld: self.withheld().count(),
+            ..Exported::default()
+        };
         if let Some(home) = home_dir(home) {
             for (path, sync) in self.targets(&home, sources) {
                 if path.exists() {
@@ -2052,7 +2091,9 @@ impl AlwaysRules {
     /// Returns the rules an export may write.
     fn exportable(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter(|r| {
-            r.workspace == "*" && matches!(r.target, Target::Argv { .. } | Target::Mcp { .. })
+            r.workspace == "*"
+                && matches!(r.target, Target::Argv { .. } | Target::Mcp { .. })
+                && !checked_exports::needs_check(r)
         })
     }
 
@@ -2061,13 +2102,8 @@ impl AlwaysRules {
         let mut new_content = content;
         let mut added = 0;
         for r in self.exportable() {
-            let (array, entry) = match &r.target {
-                Target::Argv { argv, prefix } => (
-                    if *prefix { "shell" } else { "shell_exact" },
-                    argv_text(argv),
-                ),
-                Target::Mcp { server, tool } => ("mcp", format!("{server}/{tool}")),
-                Target::Path { .. } | Target::Dir { .. } | Target::LocalMcp { .. } => continue,
+            let Some((array, entry)) = checked_exports::toml_entry(r) else {
+                continue;
             };
             let quoted = toml_string(&entry);
             if entry.is_empty() || new_content.contains(&quoted) {
@@ -2135,25 +2171,11 @@ impl AlwaysRules {
     }
 
     fn sync_claude_settings(&self, path: &Path, write: bool) -> std::io::Result<usize> {
-        self.sync_json_allow(path, write, |r| match &r.target {
-            Target::Argv { argv, prefix } if *prefix => {
-                Some(format!("Bash({}:*)", argv_text(argv)))
-            }
-            Target::Argv { argv, .. } => Some(format!("Bash({})", argv_text(argv))),
-            Target::Mcp { server, tool } => Some(format!("mcp__{server}__{tool}")),
-            Target::Path { .. } | Target::Dir { .. } | Target::LocalMcp { .. } => None,
-        })
+        self.sync_json_allow(path, write, checked_exports::claude_entry)
     }
 
     fn sync_agy_settings(&self, path: &Path, write: bool) -> std::io::Result<usize> {
-        self.sync_json_allow(path, write, |r| match &r.target {
-            Target::Argv { argv, prefix: true } => Some(format!("command({})", argv_text(argv))),
-            Target::Mcp { server, tool } => Some(format!("mcp({server}/{tool})")),
-            Target::Argv { .. }
-            | Target::Path { .. }
-            | Target::Dir { .. }
-            | Target::LocalMcp { .. } => None,
-        })
+        self.sync_json_allow(path, write, checked_exports::agy_entry)
     }
 
     /// Imports one entry.
@@ -2821,17 +2843,25 @@ impl CodexExported {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Exported {
     pub added: usize,
+    pub withheld: usize,
     pub codex: Option<CodexExported>,
 }
 
 impl Exported {
     /// What the export toast says.
     pub fn summary(&self) -> String {
-        let others = match self.added {
+        let mut others = match self.added {
             0 => "Agent configurations are already up to date".to_owned(),
             1 => "Exported 1 global rule to agent configurations".to_owned(),
             n => format!("Exported {n} global rules to agent configurations"),
         };
+        if self.withheld > 0 {
+            others.push_str(&format!(
+                "; kept {} rule{} that can start git or ripgrep here",
+                self.withheld,
+                plural(self.withheld)
+            ));
+        }
         match &self.codex {
             Some(codex) => format!("{others}. {}", codex.summary()),
             None => others,
@@ -2888,6 +2918,7 @@ impl AlwaysRules {
             } else if rule.check(Scope::Always).is_err()
                 || program.contains('/')
                 || has_option_checks(program)
+                || checked_exports::needs_check(rule)
             {
                 plan.unsafe_programs += 1;
             } else if !argv.iter().all(|t| codex_rules::plain_token(t)) {
@@ -3186,7 +3217,9 @@ fn with_store_lock<T>(
 
 pub const EXPORT_WARNING: &str = "Export writes your global rules into permissions.toml and into \
     Claude's and Antigravity's own settings files. There they are standing grants that \
-    agent-terminal does not manage: removing a rule here does not remove it there.";
+    agent-terminal does not manage: removing a rule here does not remove it there. Rules that can \
+    start git or ripgrep are never exported, because only agent-terminal checks what their \
+    settings would run.";
 
 /// Returns `s` as a TOML basic string.
 fn toml_string(s: &str) -> String {
@@ -3407,6 +3440,9 @@ pub fn path() -> Option<PathBuf> {
         std::env::var("HOME").ok().as_deref(),
     )
 }
+
+#[cfg(test)]
+mod checked_exports_tests;
 
 #[cfg(test)]
 mod hidden_program_tests;

@@ -535,6 +535,7 @@ mod tests {
             workspace: &real,
             cwd: None,
             home: None,
+            env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),

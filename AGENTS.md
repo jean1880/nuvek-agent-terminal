@@ -1265,6 +1265,12 @@ Architectural mandates, standards, and workflows for this codebase.
   answer keeps the folder only if it is the one the card showed (`decide_as_shown`), and
   "Always allow" keeps one file. `always_allow::tests::session_edit_keeps_its_folder_and_nothing_more`
   proves each of these.
+- **A kept approval covers no program the command does not name**: a session, Always or typed
+  rule matches a `git` command only when the repository it would use is proved harmless
+  (`always_allow/git_settings.rs`): every setting in its own files is on an allowlist, no hook
+  the command may run is there, and its populated submodules pass too; anything unknown or
+  unreadable asks. Add a key only when it can start no program. The user's global and system
+  settings are trusted. The check runs before the command, so a change in between is not seen.
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its
   view. How many workers run, how many runs are open, how many starts wait and how deep a tree

@@ -8,6 +8,8 @@ use agent_core::shell_words::{basename, is_assignment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod git_settings;
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
 
@@ -951,10 +953,11 @@ pub struct Context<'a> {
     pub workspace: &'a Path,
     pub cwd: Option<&'a str>,
     pub home: Option<&'a Path>,
+    pub env: &'a [(String, String)],
 }
 
 /// One request, prepared once for matching against many rules.
-struct Probe {
+struct Probe<'a> {
     local: bool,
     workspace_key: String,
     cwd_key: Option<String>,
@@ -963,9 +966,11 @@ struct Probe {
     named_path: Option<PathBuf>,
     home: Option<PathBuf>,
     args_contained: bool,
+    ctx: Context<'a>,
+    settled: std::cell::OnceCell<bool>,
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
     fn workspace_key(&self) -> String {
         canonical_or_raw(&self.workspace.to_string_lossy())
     }
@@ -1032,7 +1037,7 @@ impl Context<'_> {
             })
     }
 
-    fn probe(&self, action: &Action) -> Probe {
+    fn probe(&self, action: &Action) -> Probe<'a> {
         let (argv, plain) = match action {
             Action::Shell { command } => {
                 let argv = command_tokens(command);
@@ -1061,7 +1066,33 @@ impl Context<'_> {
             named_path,
             home: self.home.map(Path::to_owned),
             args_contained,
+            ctx: *self,
+            settled: std::cell::OnceCell::new(),
         }
+    }
+}
+
+impl Probe<'_> {
+    /// Whether the command is proved to start no program its words do not name.
+    fn runs_nothing_hidden(&self) -> bool {
+        *self.settled.get_or_init(|| {
+            let proof = self.argv.as_deref().map_or(Ok(()), |argv| {
+                let first = argv.first().map_or("", |w| basename(w));
+                if first == "git" {
+                    git_settings::prove(argv, self.ctx.cwd, self.ctx.env)
+                } else if WRAPPERS.contains(&first)
+                    && argv.iter().skip(1).any(|w| basename(w) == "git")
+                {
+                    Err(git_settings::Unproved("git behind a wrapper"))
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(git_settings::Unproved(why)) = proof {
+                tracing::info!(why, "a kept approval does not cover this command");
+            }
+            proof.is_ok()
+        })
     }
 }
 
@@ -1439,11 +1470,12 @@ impl Rule {
                 } else if self.workspace != "*" && !probe.args_contained {
                     return false;
                 }
-                if *prefix {
+                let named = if *prefix {
                     tokens.starts_with(argv)
                 } else {
                     tokens == argv
-                }
+                };
+                named && probe.runs_nothing_hidden()
             }
             (Target::Path { path }, Action::Edit { .. } | Action::Read { .. }) => {
                 probe.path.as_deref() == Some(Path::new(path))
@@ -3408,6 +3440,7 @@ mod tests {
             workspace,
             cwd,
             home: None,
+            env: &[],
         }
     }
 
@@ -3603,6 +3636,12 @@ mod tests {
         ] {
             rules.add(Rule::new("*", "run_command", p).complete(&c).expect(p));
         }
+        let unresolved = [
+            "git --upload-pack=./evil fetch",
+            "git -ccore.pager=./evil status",
+            "git -C/tmp status",
+            "git --pager=./evil log",
+        ];
         for payload in [
             "git -c core.pager=./evil diff",
             "git -c core.fsmonitor=./evil status",
@@ -3634,7 +3673,7 @@ mod tests {
             let tokens = command_tokens(payload);
             assert_eq!(
                 rules.matches_any(&shell(payload), &c),
-                tokens.is_some(),
+                tokens.is_some() && !unresolved.contains(&payload),
                 "{payload:?}"
             );
             assert!(
@@ -3950,6 +3989,7 @@ mod tests {
                         workspace: Path::new("/w"),
                         cwd: Some("/w"),
                         home: None,
+                        env: &[],
                     };
                     let rule = Rule::from_action(&shell(&format!("echo {i}")), &ctx).expect("rule");
                     AlwaysRules::remember(&path, rule)
@@ -4261,6 +4301,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4301,6 +4342,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4428,6 +4470,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4634,6 +4677,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            env: &[],
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),

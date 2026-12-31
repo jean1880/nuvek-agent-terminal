@@ -8,12 +8,8 @@ use agent_core::delegation::authority::{InheritedAuthority, TaskMode, WorkspaceS
 use agent_core::delegation::{AuthorityEpoch, WorkerId};
 
 use super::*;
-use crate::delegation::seam;
 use crate::delegation::seam::{ApprovalGate, AuthorityParams, GateVerdict, LiveAuthority};
-
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "../delegation/authority.rs"]
-mod authority;
+use crate::delegation::ChildAuthority;
 
 const TOOL: &str = "command_execution";
 
@@ -167,13 +163,14 @@ impl Place {
             workspace: &self.ws,
             cwd: Some(cwd),
             home: None,
+            env: &self.env,
         }
     }
 
     /// The gate of an edit worker leased this workspace.
-    fn worker(&self) -> authority::ChildAuthority {
+    fn worker(&self) -> ChildAuthority {
         let root = WorkerId::parse("w_root0000").expect("id");
-        authority::ChildAuthority::new(AuthorityParams {
+        ChildAuthority::new(AuthorityParams {
             inherited: InheritedAuthority {
                 worker: WorkerId::parse("w_child000").expect("id"),
                 root: root.clone(),
@@ -551,4 +548,249 @@ fn a_kept_git_read_never_trusts_a_plain_folder_laid_out_as_a_repository() {
     let unasked = place.unasked(&kept, "git status", &plain);
     assert!(place.marks("git status", &plain), "the hidden program ran");
     assert!(unasked.is_empty(), "ran with no card: {unasked:?}");
+}
+
+/// Asserts whether a kept `git status` covers one made in `folder`.
+fn assert_status(place: &Place, folder: &Path, covered: bool, why: &str) {
+    let kept = place.keep("git status", Some("git *"));
+    let unasked = place.unasked(&kept, "git status", folder);
+    assert_eq!(!unasked.is_empty(), covered, "{why}: {unasked:?}");
+}
+
+/// The repositories git makes in ordinary use keep their approvals.
+#[test]
+fn ordinary_repositories_keep_their_approvals() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let origin = place.ws.to_string_lossy().into_owned();
+    let below = |name: &str| place.ws.join(name);
+    place.git(&["init", "-q", "fresh"]);
+    assert_status(&place, &below("fresh"), true, "a fresh repository");
+    place.git(&["init", "-q", "--object-format=sha256", "wide"]);
+    std::fs::write(below("wide/a"), "a").expect("file");
+    place.git(&["-C", "wide", "add", "a"]);
+    assert_status(&place, &below("wide"), true, "a SHA-256 repository");
+    place.git(&["clone", "-q", &origin, "clone"]);
+    place.git(&["-C", "clone", "checkout", "-q", "-b", "topic"]);
+    place.git(&["-C", "clone", "branch", "-q", "-u", "origin/main"]);
+    assert_status(&place, &below("clone"), true, "a clone with an upstream");
+    place.git(&["-C", "clone", "worktree", "add", "-q", "../linked"]);
+    assert_status(&place, &below("linked"), true, "a linked worktree");
+    place.git(&["-C", "clone", "sparse-checkout", "set", "none"]);
+    assert_status(&place, &below("clone"), true, "a sparse checkout");
+    place.git(&["clone", "-q", "--bare", &origin, "bare.git"]);
+    place.git(&["-C", "bare.git", "worktree", "add", "-q", "../of-bare"]);
+    assert_status(&place, &below("of-bare"), true, "a worktree of a bare one");
+    place.git(&["init", "-q", "holder"]);
+    let add = [
+        "-C",
+        "holder",
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        &origin,
+        "lib",
+    ];
+    place.git(&add);
+    assert_status(&place, &below("holder"), true, "a plain submodule");
+    assert_status(&place, &below("holder/lib"), true, "inside the submodule");
+    for version in ["3", "4"] {
+        place.git(&["-C", "holder", "update-index", "--index-version", version]);
+        assert_status(&place, &below("holder"), true, "another index version");
+    }
+    std::fs::create_dir_all(place.root.join("ws/clone/deep/er")).expect("dirs");
+    assert_status(&place, &below("clone/deep/er"), true, "a folder inside");
+    let kept = place.keep("git log --oneline", None);
+    for call in ["git log --oneline", "git log -5"] {
+        let kinds = place.unasked(&kept, call, &below("clone"));
+        assert!(kinds.contains(&"session"), "{call}: {kinds:?}");
+    }
+}
+
+/// Wherever git finds its settings, one that is not known asks.
+#[test]
+fn settings_are_checked_wherever_git_finds_them() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let program = place.program_text();
+    let origin = place.ws.to_string_lossy().into_owned();
+    let below = |name: &str| place.ws.join(name);
+    place.git(&["clone", "-q", &origin, "clone"]);
+    place.git(&["-C", "clone", "worktree", "add", "-q", "../linked"]);
+    place.git(&["init", "-q", "holder"]);
+    let allow = "protocol.file.allow=always";
+    place.git(&[
+        "-C",
+        "holder",
+        "-c",
+        allow,
+        "submodule",
+        "--quiet",
+        "add",
+        &origin,
+        "lib",
+    ]);
+    std::fs::write(below("pointer"), "gitdir: clone/.git\n").expect("pointer");
+    let calls = [
+        ("git status", "clone"),
+        ("git status", "linked"),
+        ("git -C clone status", "."),
+        ("git -C . -C clone status", "."),
+        ("git --git-dir=clone/.git --work-tree clone status", "."),
+        ("git --git-dir clone/.git status", "."),
+        ("git --git-dir=pointer status", "."),
+        ("git status", "holder"),
+        ("git -C holder diff", "."),
+        ("git status", "holder/lib"),
+    ];
+    let kept = place.keep("git status", Some("git *"));
+    let asks = |call: &str, folder: &str| place.unasked(&kept, call, &below(folder)).is_empty();
+    for (call, folder) in calls {
+        assert!(!asks(call, folder), "{call} in {folder}: asks when clean");
+    }
+    for inner in ["clone", "holder/lib"] {
+        place.git(&["-C", inner, "config", "core.fsmonitor", &program]);
+    }
+    for (call, folder) in calls {
+        assert!(asks(call, folder), "{call} in {folder}: unasked");
+        assert!(
+            place.marks(call, &below(folder)),
+            "{call} in {folder}: quiet"
+        );
+    }
+    place.git(&["-C", "clone", "config", "--unset", "core.fsmonitor"]);
+    place.git(&["-C", "clone", "config", "extensions.worktreeConfig", "true"]);
+    place.git(&[
+        "-C",
+        "linked",
+        "config",
+        "--worktree",
+        "core.fsmonitor",
+        &program,
+    ]);
+    assert!(asks("git status", "linked"), "a worktree's own settings");
+    assert!(!asks("git status", "clone"), "the other worktree has none");
+}
+
+/// Anything not on the list of harmless settings asks.
+#[test]
+fn a_setting_not_known_to_be_harmless_asks() {
+    if !installed("git") {
+        return;
+    }
+    for (key, value, covered) in [
+        ("include.path", "more", false),
+        ("includeIf.gitdir:/.path", "more", false),
+        ("made.up", "x", false),
+        ("alias.x", "!x", false),
+        ("core.hooksPath", "tools", false),
+        ("core.worktree", "../../elsewhere", false),
+        ("filter.lfs.process", "git-lfs filter-process", false),
+        ("remote.o.url", "ext::sh -c x", false),
+        ("remote.o.uploadpack", "x", false),
+        ("remote.o.promisor", "true", false),
+        ("branch.main.remote", "ext::sh -c x", false),
+        ("submodule.x.update", "!x", false),
+        ("core.fsmonitor", "true", false),
+        ("core.fsmonitor", "false", true),
+        ("core.worktree", "..", true),
+        ("remote.o.url", "git@example.com:a/b.git", true),
+        ("branch.main.remote", "o", true),
+        ("user.email", "a@example.com", true),
+    ] {
+        let place = Place::repository();
+        place.config(key, value);
+        assert_status(&place, &place.ws, covered, key);
+    }
+}
+
+/// A hook asks only for a command that may run it, and so does a half-done rebase.
+#[test]
+fn a_hook_asks_only_for_commands_that_may_run_it() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let kept = place.keep("git status", Some("git *"));
+    let asks = |call: &str| place.unasked(&kept, call, &place.ws).is_empty();
+    for call in ["git status", "git commit -m x", "git push o main"] {
+        assert!(!asks(call), "{call}: only samples");
+    }
+    let hooks = place.ws.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks");
+    std::fs::copy(place.program(), hooks.join("pre-commit")).expect("hook");
+    assert!(asks("git commit -m x"));
+    assert!(!asks("git status"));
+    std::fs::set_permissions(
+        hooks.join("pre-commit"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("mode");
+    assert!(!asks("git commit -m x"), "git skips one that cannot run");
+    std::fs::create_dir(place.ws.join(".git/rebase-merge")).expect("rebase");
+    assert!(asks("git rebase --continue"));
+    place.config("remote.o.url", "../other");
+    assert!(asks("git push o main"), "a push to a folder runs its hooks");
+    assert!(!asks("git status"));
+}
+
+/// What cannot be resolved asks: other options, variables, wrappers and folders.
+#[test]
+fn a_git_call_that_cannot_be_resolved_asks() {
+    if !installed("git") {
+        return;
+    }
+    let mut place = Place::repository();
+    let kept = place.keep("git status", Some("git *"));
+    let ws = place.ws.clone();
+    for call in [
+        "git --bare status",
+        "git --config-env=core.pager=X log",
+        "git -c include.path=more status",
+        "git --git-dir=missing status",
+        "git diff --submodule=log",
+        "git ls-files --recurse-submodules",
+    ] {
+        assert!(place.unasked(&kept, call, &ws).is_empty(), "{call}");
+    }
+    let wrapped = place.keep("env git status", Some("env *"));
+    assert!(place.unasked(&wrapped, "env git status", &ws).is_empty());
+    assert!(!place.unasked(&wrapped, "env ls", &ws).is_empty());
+    for (name, value, covered) in [
+        ("GIT_DIR", "elsewhere", false),
+        ("GIT_SSH_COMMAND", "x", false),
+        ("GIT_PAGER", "x", false),
+        ("GIT_PAGER", "cat", true),
+        ("GIT_AUTHOR_NAME", "x", true),
+        ("PAGER", "x", true),
+    ] {
+        place.env = vec![(name.into(), value.into())];
+        let unasked = place.unasked(&kept, "git status", &ws);
+        assert_eq!(!unasked.is_empty(), covered, "{name}={value}");
+    }
+}
+
+/// Prints what one check costs on this project's own repository.
+#[test]
+#[ignore = "a measurement"]
+fn measure_the_check_on_this_repository() {
+    let here = env!("CARGO_MANIFEST_DIR");
+    for command in ["git status", "git log"] {
+        let argv = command_tokens(command).expect("argv");
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            let _ = std::hint::black_box(git_settings::prove(&argv, Some(here), &[]));
+        }
+        println!(
+            "{command}: {:?} a check, {:?}",
+            start.elapsed() / 200,
+            git_settings::prove(&argv, Some(here), &[])
+        );
+    }
 }

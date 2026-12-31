@@ -3292,6 +3292,7 @@ pub(super) mod tests {
                 workspace: std::path::Path::new("/w"),
                 cwd: Some("/w"),
                 home: None,
+                env: &[],
             };
             let rule = Rule::new("*", "Bash", "ls -la")
                 .and_then(|r| r.complete(&c))

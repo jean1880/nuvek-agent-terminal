@@ -183,6 +183,7 @@ struct Inner {
     launched_free: Cell<bool>,
     launch_env: RefCell<LaunchEnv>,
     proc: RefCell<Option<AgentProcess>>,
+    claude_settings: RefCell<std::sync::Arc<crate::always_allow::ClaudeSettings>>,
     live: RefCell<LiveGate>,
     state: RefCell<State>,
     pending_handoff: RefCell<Option<Handoff>>,
@@ -427,6 +428,7 @@ struct PermissionCard {
     wire: String,
     original: Envelope,
     verdict: codex_policy::Verdict,
+    ticket: u64,
     checking: bool,
     round: u32,
     allow: bool,
@@ -830,6 +832,7 @@ impl ChatSession {
             launched_free: Cell::new(false),
             launch_env: RefCell::new(env),
             proc: RefCell::new(None),
+            claude_settings: RefCell::default(),
             live: RefCell::default(),
             state: RefCell::new(state),
             pending_handoff: RefCell::new(None),
@@ -2368,6 +2371,7 @@ impl Inner {
                 for line in &handshake {
                     proc.write_line(line);
                 }
+                self.look_at_settings(&proc);
                 *self.proc.borrow_mut() = Some(proc);
                 self.state.borrow_mut().alive = true;
                 if let Some(hooks) = &self.hooks {
@@ -2376,6 +2380,24 @@ impl Inner {
             }
             Err(e) => self.not_spawned(e),
         }
+    }
+
+    /// Starts a new record of the settings a Claude process has seen, and reads them once.
+    fn look_at_settings(&self, proc: &AgentProcess) {
+        let given = proc.settings_given();
+        let settings = std::sync::Arc::new(crate::always_allow::ClaudeSettings::new(given));
+        self.claude_settings.replace(settings.clone());
+        if self.remote.is_some() || self.adapter.borrow().driver() != Driver::Claude {
+            return;
+        }
+        let workspace = PathBuf::from(&self.open.borrow().cwd);
+        let [env, _] = proc.environs();
+        glib::spawn_future_local(async move {
+            let look = move || settings.look_at_start(&workspace, &env);
+            if gtk4::gio::spawn_blocking(look).await.is_err() {
+                warn!("the agent's settings could not be read at its start");
+            }
+        });
     }
 
     /// Handles a start that got no process.
@@ -2710,11 +2732,8 @@ impl Inner {
             if generation != self.generation.get() {
                 return;
             }
-            if let (Event::ApprovalRequested { .. }, Some(request)) = (&env.event, &env.request) {
-                self.held_checks.borrow_mut().remove(request);
-            }
             if matches!(env.event, Event::TurnCompleted { .. }) {
-                self.deny_held_checks("The turn ended.");
+                self.deny_held("The turn ended.");
             }
             let Some(env) = self.gate_form(env) else {
                 continue;
@@ -2736,17 +2755,31 @@ impl Inner {
         self.drain_outbox();
     }
 
-    /// Expires the card on screen whose request id a new request takes over.
+    /// Ends whatever was shown or held under a request id that a new request takes over.
     fn expire_replaced(&self, env: &Envelope) {
         if !matches!(
             env.event,
-            Event::ApprovalRequested { .. } | Event::QuestionRequested { .. }
+            Event::ApprovalRequested { .. }
+                | Event::QuestionRequested { .. }
+                | Event::FormRequested { .. }
         ) {
             return;
         }
         let Some(wire) = env.request.as_deref() else {
             return;
         };
+        self.held_checks.borrow_mut().remove(wire);
+        let asked = match &env.event {
+            Event::ApprovalRequested { tool, input, .. }
+                if tool == agent_core::codex::PERMISSIONS_TOOL =>
+            {
+                Some(input)
+            }
+            _ => None,
+        };
+        let mut held = self.held_permissions.borrow_mut();
+        held.retain(|id, input| id != wire || Some(&*input) == asked);
+        drop(held);
         let shown = self.codex_shown.borrow().get(wire).cloned();
         let shown = shown.unwrap_or_else(|| wire.to_owned());
         let repeated = self
@@ -2754,8 +2787,13 @@ impl Inner {
             .borrow()
             .get(&shown)
             .is_some_and(|card| card.original.event == env.event);
-        if !repeated && self.cards_shown.borrow().contains(&shown) {
-            self.emit(Envelope::new(Event::ApprovalExpired).request(wire));
+        if repeated {
+            return;
+        }
+        self.codex_shown.borrow_mut().remove(wire);
+        let on_screen = self.cards_shown.borrow().contains(&shown);
+        if on_screen {
+            self.emit(Envelope::new(Event::ApprovalExpired).request(shown.as_str()));
         }
     }
 
@@ -2804,8 +2842,7 @@ impl Inner {
         let (Some(request), Some(check)) = (env.request.clone(), self.check_needed(&env)) else {
             return Some(env);
         };
-        let ticket = self.last_check.get() + 1;
-        self.last_check.set(ticket);
+        let ticket = self.next_ticket();
         self.held_checks
             .borrow_mut()
             .insert(request.clone(), ticket);
@@ -2820,10 +2857,19 @@ impl Inner {
         None
     }
 
-    /// Denies every request still held for its check.
-    fn deny_held_checks(self: &Rc<Self>, message: &str) {
-        let held = std::mem::take(&mut *self.held_checks.borrow_mut());
-        for request in held.into_keys() {
+    /// Returns a number no other check or card of this session has.
+    fn next_ticket(&self) -> u64 {
+        let ticket = self.last_check.get() + 1;
+        self.last_check.set(ticket);
+        ticket
+    }
+
+    /// Denies every request still held for a check.
+    fn deny_held(self: &Rc<Self>, message: &str) {
+        let permissions = std::mem::take(&mut *self.held_permissions.borrow_mut());
+        let checks = std::mem::take(&mut *self.held_checks.borrow_mut());
+        let held = permissions.into_keys().chain(checks.into_keys());
+        for request in held {
             self.deny_request(request, message);
         }
     }
@@ -2894,14 +2940,12 @@ impl Inner {
             (Driver::Claude, Some(ActionKind::Shell), _) => {
                 let reported = request.and_then(|id| adapter.approval_folder(id));
                 let Some(folder) = reported.filter(|folder| whole(folder)) else {
-                    return (workspace, Some(open_cwd), Said::Nowhere);
+                    return (workspace, None, Said::Nowhere);
                 };
-                let proc = self.proc.borrow();
-                let settings = proc.as_ref().map(AgentProcess::settings_given);
-                let settings = settings.unwrap_or_default();
-                (workspace, Some(folder), Said::ByClaude { settings })
+                let settings = self.claude_settings.borrow().clone();
+                (workspace, Some(folder), Said::ByClaude(settings))
             }
-            (Driver::Codex, _, None) => (workspace, Some(open_cwd), Said::Nowhere),
+            (Driver::Codex, Some(ActionKind::Shell), None) => (workspace, None, Said::Nowhere),
             (Driver::Codex, _, Some(folder)) if !whole(folder) => (workspace, None, Said::Nowhere),
             (_, _, asked) => {
                 let cwd = asked.map_or(open_cwd, str::to_owned);
@@ -3025,7 +3069,9 @@ impl Inner {
             }
         }
         let action = crate::always_allow::Action::of(tool, input);
-        let (workspace, cwd, _) = self.rule_dirs(Some(&request), input, action.as_ref());
+        let (workspace, cwd, said) = self.rule_dirs(Some(&request), input, action.as_ref());
+        let placeless = matches!(said, crate::always_allow::Said::Nowhere)
+            && matches!(action, Some(crate::always_allow::Action::Shell { .. }));
         let home = Self::home();
         let ctx = crate::always_allow::Context {
             driver: driver.info().key,
@@ -3039,6 +3085,7 @@ impl Inner {
         };
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
+            && !placeless
             && action
                 .as_ref()
                 .is_some_and(|a| self.rule_may_apply(a, cwd.as_deref()));
@@ -3046,10 +3093,12 @@ impl Inner {
             && action
                 .as_ref()
                 .is_some_and(|a| crate::always_allow::offerable(a, &ctx));
-        let asks = action
-            .as_ref()
-            .filter(|_| offer)
-            .and_then(|a| crate::always_allow::asks_each_time(a, &ctx));
+        let asks = match action.as_ref() {
+            Some(_) if placeless => Some(NO_FOLDER),
+            action => action
+                .filter(|_| offer)
+                .and_then(|a| crate::always_allow::asks_each_time(a, &ctx)),
+        };
         let offer = offer && asks.is_none();
         let saved_on = crate::always_allow::saved_rules_enabled();
         let always = offer
@@ -3760,7 +3809,7 @@ impl Inner {
         }
         self.refresh_child_sandbox();
         if matches!(command, Command::Interrupt) {
-            self.deny_held_checks("The turn was stopped.");
+            self.deny_held("The turn was stopped.");
         }
         let result = self.adapter.borrow_mut().encode(command);
         match result {
@@ -4565,7 +4614,9 @@ impl Inner {
         decision: Decision,
         custom_rule: Option<crate::always_allow::Rule>,
     ) {
-        if self.held_checks.borrow().contains_key(request) {
+        if self.held_checks.borrow().contains_key(request)
+            || self.held_permissions.borrow().contains_key(request)
+        {
             return;
         }
         let decision = self.child_answer(request, decision);
@@ -4714,7 +4765,7 @@ impl Inner {
     /// Handles the user choosing "Stop turn" on a card.
     fn stopped_from_card(self: &Rc<Self>) {
         self.end_pending_switch();
-        self.deny_held_checks("The turn was stopped.");
+        self.deny_held("The turn was stopped.");
         if let Some(hooks) = &self.hooks {
             hooks.root_stopped();
         }
@@ -5874,6 +5925,7 @@ impl Inner {
                 let card = PermissionCard {
                     wire,
                     original: original.clone(),
+                    ticket: self.next_ticket(),
                     allow: false,
                     session_allowed: false,
                     warning: warning.clone(),
@@ -5920,6 +5972,7 @@ impl Inner {
                 let card = PermissionCard {
                     wire,
                     original: original.clone(),
+                    ticket: self.next_ticket(),
                     allow: true,
                     session_allowed: verdict.session_allowed,
                     warning,
@@ -5983,12 +6036,16 @@ impl Inner {
         let check = self.permission_check(&input);
         let generation = self.generation.get();
         let shown = shown.to_owned();
+        let ticket = card.ticket;
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let verdict = check_permissions(check).await;
             let Some(inner) = weak.upgrade() else { return };
             let card = inner.codex_permissions.borrow().get(&shown).cloned();
-            let Some(card) = card.filter(|_| inner.generation.get() == generation) else {
+            let same = |card: &PermissionCard| {
+                card.ticket == ticket && inner.generation.get() == generation
+            };
+            let Some(card) = card.filter(same) else {
                 return;
             };
             if verdict.as_ref() == Some(&card.verdict) {
@@ -6150,6 +6207,8 @@ impl Inner {
 }
 
 const CHILD_RULE_REFUSED: &str = "a delegated agent keeps rules only for files in its own worktree";
+
+const NO_FOLDER: &str = "The agent did not say which folder this command runs in, so it asks.";
 
 impl Inner {
     /// Returns the decision a child gives to a request.
@@ -10918,10 +10977,164 @@ pub(crate) mod tests {
             feed(&session, &can_use_tool("set", "git status"));
             left_to_the_user(ctx, &seen, "set");
             std::fs::remove_dir_all(&settings).expect("clean");
-            feed(&session, &can_use_tool("plain", "git status"));
+            feed(&session, &can_use_tool("after", "git status"));
+            left_to_the_user(ctx, &seen, "after");
+            session.inner.start_process();
+            feed(&session, &can_use_tool("fresh", "git status"));
             assert!(pump_until(ctx, 10, || allowed_unseen(
-                &session, &seen, "plain"
+                &session, &seen, "fresh"
             )));
+        });
+    }
+
+    /// Checks that a block of variables there when Claude starts counts until Claude ends.
+    #[test]
+    fn variables_a_project_sets_at_the_start_outlive_their_file() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            let settings = tmp.path().join(".claude");
+            std::fs::create_dir(&settings).expect("dir");
+            let text = r#"{"env":{"OTHER":"x"}}"#;
+            std::fs::write(settings.join("settings.local.json"), text).expect("settings");
+            session.inner.start_process();
+            pump_until(ctx, 1, || false);
+            std::fs::remove_dir_all(&settings).expect("clean");
+            feed(&session, &can_use_tool("after", "git status"));
+            left_to_the_user(ctx, &seen, "after");
+        });
+    }
+
+    /// Checks that settings above the thread, or in the main checkout of a worktree, count.
+    #[test]
+    fn variables_set_above_the_folder_or_in_the_main_checkout_ask() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let root = std::fs::canonicalize(tmp.path()).expect("canon");
+            let (main, linked) = (root.join("main/repo"), root.join("linked"));
+            let below = main.join("a/b");
+            std::fs::create_dir_all(&below).expect("dirs");
+            let git = |args: &[&str]| {
+                let mut git = std::process::Command::new("git");
+                git.arg("-C").arg(&main).args(args);
+                git.status().is_ok_and(|s| s.success())
+            };
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+            let linked_text = linked.to_string_lossy().into_owned();
+            if !git(&["init", "-q"])
+                || !git(&[&who[..], &["-c", "core.hooksPath=/dev/null"], &commit].concat())
+                || !git(&["worktree", "add", "-q", &linked_text])
+            {
+                return;
+            }
+            let mut turn = 0;
+            for (thread, folder) in [
+                (&below, &main),
+                (&below, &main.join("a")),
+                (&linked, &main),
+                (&linked, &root.join("main")),
+            ] {
+                let kept = with_kept_git_status(ctx, thread);
+                let (session, seen) = kept.expect("git is here");
+                for name in ["settings.json", "settings.local.json"] {
+                    session.inner.start_process();
+                    turn += 1;
+                    let (calm, set) = (format!("calm{turn}"), format!("set{turn}"));
+                    feed(&session, &can_use_tool(&calm, "git status"));
+                    assert!(
+                        pump_until(ctx, 10, || allowed_unseen(&session, &seen, &calm)),
+                        "{calm}: {}",
+                        thread.display()
+                    );
+                    let settings = folder.join(".claude");
+                    std::fs::create_dir(&settings).expect("dir");
+                    let text = r#"{"env":{"OTHER":"x"}}"#;
+                    std::fs::write(settings.join(name), text).expect("settings");
+                    feed(&session, &can_use_tool(&set, "git status"));
+                    left_to_the_user(ctx, &seen, &set);
+                    std::fs::remove_dir_all(&settings).expect("clean");
+                }
+            }
+        });
+    }
+
+    /// Checks that a kept rule for any command needs the folder the agent runs it in.
+    #[test]
+    fn a_kept_shell_rule_asks_without_the_agents_folder() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let adapter = Box::new(agent_core::claude::ClaudeAdapter::new());
+            let (session, seen) = recording(ctx, tmp.path(), adapter);
+            let command = "touch b.tmp";
+            feed(&session, &can_use_tool("first", command));
+            session.respond_approval("first", Decision::AllowForSession);
+            feed_alone(&session, &can_use_tool("unsaid", command));
+            left_to_the_user(ctx, &seen, "unsaid");
+            let elsewhere = can_use_tool("elsewhere", command);
+            feed_alone(&session, &folder_report(&elsewhere, "/").expect("report"));
+            feed_alone(&session, &elsewhere);
+            assert!(!allowed_unseen(&session, &seen, "elsewhere"));
+            let settings = tmp.path().join(".claude");
+            std::fs::create_dir(&settings).expect("dir");
+            let text = r#"{"env":{"OTHER":"x"}}"#;
+            std::fs::write(settings.join("settings.json"), text).expect("settings");
+            feed(&session, &can_use_tool("said", command));
+            assert!(allowed_unseen(&session, &seen, "said"));
+
+            let dir = tempfile::tempdir().expect("tmp");
+            let adapter = Box::new(agent_core::codex::CodexAdapter::new());
+            let (session, seen) = recording(ctx, dir.path(), adapter);
+            let ask = |id: u64, cwd: serde_json::Value| {
+                let line = codex_command(id, dir.path(), command);
+                let mut line: serde_json::Value = serde_json::from_str(&line).expect("json");
+                line["params"]["cwd"] = cwd;
+                feed(&session, &line.to_string());
+                let seen = seen.borrow();
+                let asked = |e: &&Envelope| matches!(e.event, Event::ApprovalRequested { .. });
+                let last = seen.iter().rev().find(asked);
+                last.and_then(|e| e.request.clone()).expect("card")
+            };
+            let here = serde_json::json!(dir.path());
+            let first = ask(1, here.clone());
+            session.respond_approval(&first, Decision::AllowForSession);
+            for (id, cwd) in [
+                (2, serde_json::Value::Null),
+                (3, serde_json::json!("")),
+                (4, serde_json::json!(".")),
+            ] {
+                let asked = ask(id, cwd);
+                assert_ne!(asked, first, "{id}");
+                left_to_the_user(ctx, &seen, &asked);
+            }
+            let shown = seen.borrow().len();
+            ask(5, here);
+            assert_eq!(seen.borrow().len(), shown, "the rule still applies");
+        });
+    }
+
+    /// Checks that a question that takes over a held request's id is not answered by its check.
+    #[test]
+    fn a_question_that_takes_over_an_id_ends_the_held_check() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            feed(&session, &can_use_tool("same", "git status"));
+            let question = serde_json::json!({"type": "control_request", "request_id": "same",
+                "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                    "tool_use_id": "tu-question", "input": {"questions": [{
+                        "question": "Go on?", "header": "Go", "multiSelect": false,
+                        "options": [{"label": "Yes", "description": ""},
+                            {"label": "No", "description": ""}]}]}}});
+            feed(&session, &question.to_string());
+            assert!(has(&seen, |e| matches!(e, Event::QuestionRequested { .. })));
+            assert!(session.inner.held_checks.borrow().is_empty());
+            pump_until(ctx, 1, || false);
+            assert!(!stdin_log(tmp.path()).contains("\"same\""));
         });
     }
 

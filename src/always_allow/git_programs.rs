@@ -106,6 +106,12 @@ const STRATEGIES: &[&str] = &["ort", "recursive", "resolve", "octopus", "ours", 
 
 const DRIVERS: &[&str] = &["text", "binary", "union"];
 
+const LFS_DRIVERS: &[&str] = &[
+    "git-lfs clean %f",
+    "git-lfs smudge %f",
+    "git-lfs smudge --skip %f",
+];
+
 const REPOSITORY_TEXT: &[&str] = &["%f", "%P", "%S", "%X", "%Y"];
 
 /// The folders an agent may write, and where the programs of its calls are found.
@@ -146,19 +152,18 @@ pub(super) fn rebases_plainly(value: &str) -> bool {
     switches(value) || matches!(value, "merges" | "m")
 }
 
-/// Whether git's own text for a driver, such as a file name, can only be a whole argument.
+/// Whether git's own text for a driver, such as a file name, can only be a plain argument.
 fn driver_text_ok(value: &str) -> bool {
     let holds = |word: &str| REPOSITORY_TEXT.iter().any(|text| word.contains(text));
-    if !holds(value) {
+    if !holds(value) || LFS_DRIVERS.contains(&value) {
         return true;
     }
-    let (mut before, mut ended) = ("", false);
+    let mut ended = false;
     for word in value.split(' ').filter(|word| !word.is_empty()) {
-        if holds(word) && !ended && !word.contains('=') && !before.starts_with('-') {
+        if holds(word) && !ended {
             return false;
         }
         ended |= word == "--";
-        before = word;
     }
     !value.contains(['\'', '"'])
 }

@@ -19,7 +19,7 @@ mod rg_settings;
 mod user_keys;
 
 pub use checked_exports::{exports_reviewed, keep_earlier_exports, review_earlier_exports};
-pub use claude_folder::Said;
+pub use claude_folder::{ClaudeSettings, Said};
 pub use hidden_check::{Checked, Hidden, HiddenCheck};
 
 pub const SCHEMA_VERSION: u32 = 1;

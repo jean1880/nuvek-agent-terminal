@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use super::git_settings::{Proof, Unproved};
 use super::{
-    basename, claude_folder, command_tokens, git_probe, git_settings, rg_settings, Action, Context,
-    Said,
+    basename, command_tokens, git_probe, git_settings, rg_settings, Action, Context, Said,
 };
 
 /// What is known about the programs a command may start without naming them.
@@ -97,8 +96,8 @@ impl HiddenCheck {
         match &self.said {
             Said::Nowhere => Err(Unproved("a folder the agent did not say")),
             Said::InRequest => Ok(()),
-            Said::ByClaude { settings } => {
-                claude_folder::prove(self.cwd.as_deref(), &self.workspace, &self.env, settings)
+            Said::ByClaude(settings) => {
+                settings.prove(self.cwd.as_deref(), &self.workspace, &self.env)
             }
         }
     }

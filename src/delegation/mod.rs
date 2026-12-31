@@ -12,7 +12,7 @@ mod child;
 mod deferred;
 mod ipc;
 mod launch;
-mod managed;
+pub(crate) mod managed;
 mod ops;
 mod publish;
 mod readback;

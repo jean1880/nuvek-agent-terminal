@@ -496,7 +496,7 @@ pub(super) fn trusted_file(path: &Path) -> Proof<PathBuf> {
 }
 
 /// Returns what is at `path` itself, or `None` when nothing is.
-fn there(path: &Path) -> Proof<Option<Metadata>> {
+pub(super) fn there(path: &Path) -> Proof<Option<Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
@@ -531,7 +531,7 @@ pub(super) fn read(path: &Path, cap: u64) -> Proof<Option<Vec<u8>>> {
 }
 
 /// Reads a one-line file that names a path relative to its own folder.
-fn path_in(file: &Path, prefix: &[u8]) -> Proof<Option<PathBuf>> {
+pub(super) fn path_in(file: &Path, prefix: &[u8]) -> Proof<Option<PathBuf>> {
     let Some(data) = read(file, POINTER_CAP)? else {
         return Ok(None);
     };

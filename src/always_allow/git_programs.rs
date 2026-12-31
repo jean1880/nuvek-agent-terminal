@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::git_probe::Setting;
 use super::git_settings::{is_far, trusted_file, Proof, Unproved, UNTRUSTED_GIT};
-use super::{basename, launches, simple_command_tokens, RUNNERS};
+use super::{basename, launches, simple_command_tokens, user_keys, RUNNERS};
 
 pub(super) type Variables = [(String, String)];
 
@@ -49,7 +49,7 @@ const COMPARED_STARTS: &[&str] = &["LD_", "DYLD_", "GLIBC_", "BASH_FUNC_", "PERL
 
 const NAMING_A_PROGRAM: &[&str] = &["PAGER", "EDITOR", "VISUAL", "SSH_ASKPASS"];
 
-const USED_UNNAMED: &[&str] = &["sh", "ssh", "less", "vi", "gpg"];
+const USED_UNNAMED: &[&str] = &["sh", "ssh", "less", "vi", "gpg", "gpgsm", "ssh-keygen"];
 
 const PROGRAM_KEYS: &[&str] = &[
     "editor",
@@ -92,6 +92,9 @@ const FILE_KEYS: &[&str] = &[
     "sslkey",
     "sslcainfo",
     "sslcapath",
+    "proxysslcert",
+    "proxysslkey",
+    "proxysslcainfo",
 ];
 
 const SWITCH: &[&str] = &["true", "false", "yes", "no", "on", "off", "1", "0", ""];
@@ -101,6 +104,7 @@ pub(super) struct Reach {
     path: Vec<PathBuf>,
     home: Option<PathBuf>,
     ours: Vec<PathBuf>,
+    named: Vec<String>,
 }
 
 /// Returns the value of the variable `name`.
@@ -117,7 +121,10 @@ fn alike(env: &Variables, own: &Variables) -> bool {
     env.iter()
         .chain(own)
         .filter(|(name, _)| compared(name))
-        .all(|(name, _)| variable(env, name) == variable(own, name))
+        .all(|(name, value)| {
+            variable(env, name) == variable(own, name)
+                && !value.contains(char::REPLACEMENT_CHARACTER)
+        })
 }
 
 /// Whether a value switches something on or off and names nothing.
@@ -125,12 +132,25 @@ fn switches(value: &str) -> bool {
     SWITCH.contains(&value.to_ascii_lowercase().as_str())
 }
 
+/// Whether a `rebase` setting has a pull open no editor.
+pub(super) fn rebases_plainly(value: &str) -> bool {
+    switches(value) || matches!(value, "merges" | "m")
+}
+
 impl Reach {
-    /// Reads where programs come from for a call with `env` in `workspace`, or refuses it.
+    /// Reads where programs come from for a git call with `env` in `workspace`, or refuses it.
     pub fn new(env: &Variables, own: &Variables, workspace: &Path) -> Proof<Self> {
         if !alike(env, own) {
             return Err(OTHER_VARIABLE);
         }
+        let mut reach = Self::searching(env, workspace)?;
+        let named = NAMING_A_PROGRAM.iter().filter_map(|n| variable(env, n));
+        reach.named = named.filter(|v| !v.is_empty()).map(str::to_owned).collect();
+        Ok(reach)
+    }
+
+    /// Reads where programs come from for any call with `env` in `workspace`.
+    pub fn searching(env: &Variables, workspace: &Path) -> Proof<Self> {
         let path = variable(env, "PATH").ok_or(ODD_PATH)?;
         let path: Vec<PathBuf> = std::env::split_paths(path).collect();
         if !path.iter().all(|folder| folder.is_absolute()) {
@@ -141,20 +161,39 @@ impl Reach {
             path,
             home: home.filter(|home| home.is_absolute()),
             ours: Vec::new(),
+            named: Vec::new(),
         };
         reach.add(workspace);
-        let named = NAMING_A_PROGRAM.iter().filter_map(|n| variable(env, n));
-        for value in named.filter(|value| !value.is_empty()) {
-            if !reach.command_ok(value, &[workspace]) {
-                return Err(OWN_PROGRAM);
-            }
+        Ok(reach)
+    }
+
+    /// Refuses a search path that leads into a project, once every project folder is added.
+    pub fn judge_path(&self) -> Proof<()> {
+        if self.path.iter().any(|folder| self.inside(folder)) {
+            return Err(OWN_PROGRAM);
+        }
+        Ok(())
+    }
+
+    /// Judges every program the variables lead git to, once every project folder is added.
+    pub fn judge(&self) -> Proof<()> {
+        self.judge_path()?;
+        if !self.named.iter().all(|value| self.pager_ok(value)) {
+            return Err(OWN_PROGRAM);
         }
         for name in USED_UNNAMED {
-            if reach.find(name)?.is_some_and(|file| reach.inside(&file)) {
+            if self.find(name)?.is_some_and(|file| self.inside(&file)) {
                 return Err(OWN_PROGRAM);
             }
         }
-        Ok(reach)
+        Ok(())
+    }
+
+    /// Whether `folder` is the user's home folder or holds it.
+    pub fn holds_home(&self, folder: &Path) -> bool {
+        let home = self.home.as_deref();
+        home.and_then(|home| std::fs::canonicalize(home).ok())
+            .is_some_and(|home| home.starts_with(folder))
     }
 
     /// Counts `folder` among those an agent may write.
@@ -231,8 +270,13 @@ impl Reach {
         !self.inside(&file)
     }
 
-    /// Whether the command line `value`, started in one of `folders`, runs nothing of the project.
-    fn command_ok(&self, value: &str, folders: &[&Path]) -> bool {
+    /// Whether each command of a plain pipe `value` runs nothing of the project.
+    fn pager_ok(&self, value: &str) -> bool {
+        value.split('|').all(|part| self.command_ok(part.trim()))
+    }
+
+    /// Whether the command line `value` runs nothing of the project.
+    fn command_ok(&self, value: &str) -> bool {
         let home = self.home.as_ref().map(|home| home.to_string_lossy());
         let whole = |word: &str| match (word.strip_prefix("~/"), &home) {
             (Some(rest), Some(home)) => format!("{home}/{rest}"),
@@ -256,12 +300,15 @@ impl Reach {
             && (!runs || name == "ssh")
             && rest.iter().all(|word| {
                 let option = name == "ssh" && word.to_ascii_lowercase().contains("command");
-                !option && self.word_ok(word, folders)
+                !option && self.word_ok(word)
             })
     }
 
-    /// Whether an argument names no file of the project.
-    fn word_ok(&self, word: &str, folders: &[&Path]) -> bool {
+    /// Whether an argument names no file of the project and holds no command.
+    fn word_ok(&self, word: &str) -> bool {
+        if word.starts_with('+') || word.contains(char::is_whitespace) {
+            return false;
+        }
         if let Some(at) = word.find('/') {
             let (before, path) = word.split_at(at);
             let short = before.len() == 2 && before.starts_with('-');
@@ -275,7 +322,8 @@ impl Reach {
             && names.into_iter().flatten().all(|name| {
                 let is_dir = |m: std::fs::Metadata| m.is_dir();
                 name.is_empty()
-                    || folders
+                    || self
+                        .ours
                         .iter()
                         .all(|folder| match std::fs::metadata(folder.join(name)) {
                             Ok(meta) => is_dir(meta),
@@ -285,59 +333,74 @@ impl Reach {
     }
 
     /// Whether a credential helper runs nothing of the project.
-    fn helper_ok(&self, value: &str, folders: &[&Path]) -> bool {
+    fn helper_ok(&self, value: &str) -> bool {
         if let Some(line) = value.strip_prefix('!') {
-            return self.command_ok(line, folders);
+            return self.command_ok(line);
         }
         if value.is_empty() || value.starts_with(['/', '~']) {
-            return value.is_empty() || self.command_ok(value, folders);
+            return value.is_empty() || self.command_ok(value);
         }
         let words = simple_command_tokens(value).unwrap_or_default();
         words.split_first().is_some_and(|(name, rest)| {
             let found = self.find(&format!("git-credential-{name}"));
             !name.contains('/')
                 && found.is_ok_and(|file| file.is_none_or(|file| !self.inside(&file)))
-                && rest.iter().all(|word| self.word_ok(word, folders))
+                && rest.iter().all(|word| self.word_ok(word))
         })
     }
 
-    /// Whether a value of an unlisted setting is written as a file of the project.
-    fn names_our_file(&self, value: &str, folders: &[&Path]) -> bool {
+    /// Whether a value is written as a file of the project.
+    fn names_our_file(&self, value: &str) -> bool {
         value.split_whitespace().any(|word| {
             let climbs = ["./", "../"].iter().any(|start| word.starts_with(start));
             let ours = || {
-                let mut places = folders.iter().map(|folder| folder.join(word));
-                places.any(|file| file.is_file() && self.inside(&file))
+                let mut places = self.ours.iter().map(|folder| folder.join(word));
+                places.any(|file| match std::fs::metadata(&file) {
+                    Ok(_) => self.inside(&file),
+                    Err(e) => !matches!(
+                        e.kind(),
+                        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+                    ),
+                })
             };
             climbs || (word.contains('/') && ours())
         })
     }
 
     /// Whether one of the user's own settings has a call of `sub` run or read nothing of the project.
-    pub fn setting_ok(&self, setting: &Setting, sub: &str, folders: &[&Path]) -> bool {
+    pub fn setting_ok(&self, setting: &Setting, sub: &str) -> bool {
         let value = setting.value.unwrap_or("true");
         let (section, subsection, name) = setting.parts();
+        if !user_keys::known(setting) {
+            return false;
+        }
         match (section, subsection, name) {
+            (section, ..) if user_keys::unused(section) => true,
             ("alias", None, name) => name != sub,
             ("alias", Some(name), _) => name != sub,
             ("include", None, "path") | ("includeif", Some(_), "path") => {
                 self.file_ok(value, setting.file.and_then(Path::parent))
             }
-            ("credential", _, "helper") => self.helper_ok(value, folders),
+            ("credential", _, "helper") => self.helper_ok(value),
             ("submodule", Some(_), "update") => value
                 .strip_prefix('!')
-                .is_none_or(|line| self.command_ok(line, folders)),
+                .is_none_or(|line| self.command_ok(line)),
             ("url", Some(base), "insteadof" | "pushinsteadof") => is_far(base),
-            ("pager", ..) | ("core", None, "fsmonitor") => {
-                switches(value) || self.command_ok(value, folders)
+            ("protocol", Some("http" | "https" | "ssh" | "git"), "allow") => true,
+            ("protocol", _, "allow") => matches!(value, "never" | "user"),
+            ("pull", None, "rebase") | ("branch", Some(_), "rebase") => rebases_plainly(value),
+            ("safe", None, "directory") | ("maintenance", None, "repo") => true,
+            ("pager", ..) => switches(value) || self.pager_ok(value),
+            ("core" | "delta", _, "pager") | ("interactive", None, "difffilter") => {
+                value.is_empty() || self.pager_ok(value)
             }
+            ("core", None, "fsmonitor") => switches(value) || self.command_ok(value),
             ("trace2", ..) if switches(value) => true,
             (_, _, name) if FILE_KEYS.contains(&name) => self.file_ok(value, None),
-            ("difftool" | "mergetool" | "guitool", ..) => true,
             (_, _, name) if PROGRAM_KEYS.contains(&name) => {
-                value.is_empty() || self.command_ok(value, folders)
+                value.is_empty() || self.command_ok(value)
             }
-            _ => !self.names_our_file(value, folders),
+            _ => !self.names_our_file(value),
         }
     }
 }
@@ -389,7 +452,7 @@ mod tests {
                 key,
                 value: Some(value),
             };
-            self.reach.setting_ok(&setting, "status", &[&self.project])
+            self.reach.setting_ok(&setting, "status")
         }
     }
 
@@ -490,6 +553,48 @@ mod tests {
         }
     }
 
+    /// A value that leads to a folder of the project, or nowhere that can be read, asks.
+    #[test]
+    fn a_value_that_cannot_be_followed_asks() {
+        let beside = Beside::new();
+        let round = beside.project.join("round");
+        std::os::unix::fs::symlink(&round, &round).expect("link");
+        let folder = beside.project.join("bin").to_string_lossy().into_owned();
+        for value in [folder.as_str(), "round/x"] {
+            assert!(!beside.judged("user.signingkey", value), "{value}");
+        }
+        let long = format!("ssh-rsa {}/b", "A".repeat(300));
+        for value in ["ssh-ed25519 AAAA/b", long.as_str()] {
+            assert!(beside.judged("user.signingkey", value), "{value}");
+        }
+    }
+
+    /// A pager may be a plain pipe of programs that are all outside the project.
+    #[test]
+    fn every_program_of_a_piped_pager_is_judged() {
+        let beside = Beside::new();
+        for value in ["cat | less -RFX", "~/tool|cat -u | cat"] {
+            assert!(beside.judged("core.pager", value), "{value}");
+            assert!(beside.judged("pager.log", value), "{value}");
+            assert!(!beside.judged("core.editor", value), "{value}");
+        }
+        for value in [
+            "cat | ./run",
+            "planted | less",
+            "cat | sh",
+            "cat || cat",
+            "cat |",
+            "cat | less; cat",
+            "cat | less > x",
+            "cat | less '+!run'",
+            "less '+!run'",
+            "cat --pager='sh run'",
+            "cat | less $X",
+        ] {
+            assert!(!beside.judged("core.pager", value), "{value}");
+        }
+    }
+
     /// A variable that decides what git loads must be the app's own, and name nothing of the project.
     #[test]
     fn variables_that_change_what_git_loads_are_the_apps_own() {
@@ -499,7 +604,9 @@ mod tests {
             ("HOME".to_owned(), home.to_string_lossy().into_owned()),
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
         ];
-        let read = |env: &Variables, own: &Variables| Reach::new(env, own, &beside.project).is_ok();
+        let read = |env: &Variables, own: &Variables| {
+            Reach::new(env, own, &beside.project).is_ok_and(|reach| reach.judge().is_ok())
+        };
         assert!(read(&own, &own));
         let with = |name: &str, value: &str| {
             let mut env = own.clone();

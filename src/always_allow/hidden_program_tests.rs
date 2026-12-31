@@ -978,6 +978,7 @@ fn a_fetch_checks_the_modules_a_repository_keeps() {
     ]);
     for (folder, key) in [
         ("holder", "remote.origin.url"),
+        ("holder", "submodule.lib/one.url"),
         ("holder/lib/one", "remote.origin.url"),
     ] {
         place.git(&["-C", folder, "config", key, "https://example.com/a.git"]);
@@ -1218,6 +1219,32 @@ fn a_kept_rg_asks_unless_its_settings_file_is_harmless() {
         assert_eq!(!unasked.is_empty(), covered, "{value:?}");
         assert!(place.unasked(&wrapped, "env rg one a.txt", &ws).is_empty());
     }
+}
+
+/// A search path that leads into the project may supply another `rg`, so it asks.
+#[test]
+fn a_kept_rg_asks_when_the_project_is_on_the_search_path() {
+    let mut place = Place::repository();
+    let ws = place.ws.clone();
+    let kept = place.keep("rg one a.txt", Some("rg *"));
+    assert!(!place.unasked(&kept, "rg one a.txt", &ws).is_empty());
+    std::fs::create_dir_all(ws.join("bin")).expect("bin");
+    std::fs::create_dir_all(ws.join("sub")).expect("sub");
+    let path = std::env::var("PATH").expect("path");
+    let ours = ws.join("bin").to_string_lossy().into_owned();
+    for first in [ours.as_str(), "bin", ""] {
+        place.set_for_all("PATH", &format!("{first}:{path}"));
+        assert!(
+            place.unasked(&kept, "rg one a.txt", &ws).is_empty(),
+            "{first}"
+        );
+    }
+    place.set_for_all("PATH", &format!("{ours}:{path}"));
+    place.ws = ws.join("sub");
+    place.write("a.txt", "one\n");
+    let inner = place.ws.clone();
+    let unasked = place.unasked(&kept, "rg one a.txt", &inner);
+    assert!(unasked.is_empty(), "a repository around the workspace");
 }
 
 /// Every form that names another program, file or repository asks, however it is written.
@@ -1461,6 +1488,7 @@ fn daily_git_commands_match_in_every_ordinary_repository() {
     for folder in ["clone", "holder", "holder/lib"] {
         place.git(&["-C", folder, "remote", "set-url", "origin", far]);
     }
+    place.git(&["-C", "holder", "config", "submodule.lib.url", far]);
     let kept = place.keep("git status", Some("git *"));
     let transfers = [
         "fetch",

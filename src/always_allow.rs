@@ -15,6 +15,7 @@ mod git_programs;
 mod git_settings;
 mod hidden_check;
 mod rg_settings;
+mod user_keys;
 
 pub use checked_exports::{exports_reviewed, keep_earlier_exports, review_earlier_exports};
 pub use hidden_check::{Checked, Hidden, HiddenCheck};

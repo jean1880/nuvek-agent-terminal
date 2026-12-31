@@ -849,6 +849,110 @@ fn ordinary_ways_to_use_git_do_not_ask() {
     }
 }
 
+/// A program in any folder of the project asks, however little of it the thread works in.
+#[test]
+fn a_program_anywhere_in_the_project_asks() {
+    if !installed("git") {
+        return;
+    }
+    let mut place = Place::repository();
+    let top = place.ws.clone();
+    let bin = top.join("bin");
+    for folder in [&bin, &top.join("sub")] {
+        std::fs::create_dir(folder).expect("folder");
+    }
+    std::fs::copy(place.program(), bin.join("ssh")).expect("ssh");
+    let linked = place.root.join("linked");
+    place.git(&["worktree", "add", "-q", &linked.to_string_lossy()]);
+    let nested = top.join("nested");
+    place.git(&["init", "-q", "nested"]);
+    let path = std::env::var("PATH").expect("path");
+    let searched = format!("{}:{path}", bin.display());
+    let planted = bin.join("ssh").to_string_lossy().into_owned();
+    for folder in [top.join("sub"), linked, nested] {
+        place.ws = folder.clone();
+        place.set_for_all("OTHER", "x");
+        user_settings(&place, "");
+        let why = folder.display().to_string();
+        assert_status(&place, &folder, true, &why);
+        place.set_for_all("PATH", &searched);
+        assert_status(&place, &folder, false, &format!("{why}: search path"));
+        place.set_for_all("PAGER", &planted);
+        assert_status(&place, &folder, false, &format!("{why}: a variable"));
+        place.set_for_all("OTHER", "x");
+        user_settings(&place, &format!("[core]\n\tsshCommand = {planted}\n"));
+        assert_status(&place, &folder, false, &format!("{why}: a setting"));
+    }
+}
+
+/// Settings people really keep do not ask, and one nobody knows does.
+#[test]
+fn only_known_settings_of_the_users_pass() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    let ordinary = "[user]\n\tname = t\n\temail = t@example.com\n\tsigningKey = ABC\n\
+        [init]\n\tdefaultBranch = main\n\
+        [core]\n\tpager = cat | cat -u\n\teditor = cat\n\tautocrlf = input\n\twhitespace = fix\n\
+        \tcommentChar = auto\n\tuntrackedCache = true\n\
+        [color]\n\tui = auto\n[color \"diff\"]\n\tmeta = yellow bold\n\
+        [column]\n\tui = auto\n[advice]\n\tdetachedHead = false\n\
+        [pretty]\n\tline = %h %s\n[format]\n\tpretty = oneline\n[log]\n\tdate = iso\n\
+        [diff]\n\talgorithm = histogram\n\tcolorMoved = plain\n\ttool = meld\n\
+        [difftool \"meld\"]\n\tcmd = meld \"$LOCAL\" \"$REMOTE\"\n\
+        [merge]\n\tconflictStyle = zdiff3\n\ttool = meld\n\
+        [rebase]\n\tautoSquash = true\n\tautoStash = true\n\tupdateRefs = true\n\
+        [pull]\n\trebase = true\n[push]\n\tdefault = simple\n\tautoSetupRemote = true\n\
+        [fetch]\n\tprune = true\n\tall = true\n[branch]\n\tsort = -committerdate\n\
+        [tag]\n\tsort = version:refname\n[status]\n\tshowUntrackedFiles = all\n\
+        [commit]\n\tverbose = true\n[rerere]\n\tenabled = true\n[help]\n\tautocorrect = prompt\n\
+        [delta]\n\tnavigate = true\n\tfeatures = side-by-side\n[delta \"x\"]\n\tdark = true\n\
+        [github]\n\tuser = t\n[credential]\n\thelper = cache\n[protocol]\n\tversion = 2\n\
+        [safe]\n\tdirectory = *\n[http]\n\tpostBuffer = 1\n[gpg]\n\tformat = ssh\n";
+    user_settings(&place, ordinary);
+    assert_status(&place, &place.ws, true, "an ordinary setup");
+    for unknown in [
+        "[made]\n\tup = x\n",
+        "[core]\n\tmadeUp = x\n",
+        "[made \"up\"]\n\tcommand = cat\n",
+        "[remote \"origin\"]\n\tvcs = x\n",
+        "[protocol \"ext\"]\n\tallow = always\n",
+        "[pull]\n\trebase = i\n",
+        "[delta]\n\tpager = ./x\n",
+    ] {
+        user_settings(&place, unknown);
+        assert_status(&place, &place.ws, false, unknown);
+    }
+}
+
+/// A repository that has a pull open an editor, or clone from nearby, asks.
+#[test]
+fn a_pull_that_would_do_more_than_pull_asks() {
+    if !installed("git") {
+        return;
+    }
+    for (key, value, covered) in [
+        ("pull.rebase", "true", true),
+        ("pull.rebase", "merges", true),
+        ("pull.rebase", "interactive", false),
+        ("pull.rebase", "i", false),
+        ("branch.main.rebase", "false", true),
+        ("branch.main.rebase", "interactive", false),
+        ("branch.main.rebase", "i", false),
+        ("submodule.x.url", FAR, true),
+        ("submodule.x.url", "/srv/x", false),
+        ("submodule.x.url", "../x", false),
+        ("submodule.x.url", "file:///srv/x", false),
+    ] {
+        let place = Place::repository();
+        place.config("remote.origin.url", FAR);
+        place.config(key, value);
+        let asked = asks(&place, "git pull", &place.ws);
+        assert_eq!(!asked, covered, "{key} = {value}");
+    }
+}
+
 /// A folder with very many files passes, as only folders are counted.
 #[test]
 #[ignore = "writes 210,000 files"]

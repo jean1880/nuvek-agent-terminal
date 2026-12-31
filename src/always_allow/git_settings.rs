@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 
 use super::git_calls::Call;
 use super::git_probe::{self, Git, Setting};
-use super::git_programs::{Reach, Variables};
+use super::git_programs::{rebases_plainly, Reach, Variables};
+use super::user_keys;
 
 const SETTINGS_CAP: u64 = 1 << 20;
 const POINTER_CAP: u64 = 4 << 10;
 const REPOSITORIES_CAP: usize = 64;
 const ENTRIES_CAP: usize = 200_000;
 const LINKS_CAP: usize = 40;
+const PROJECTS_CAP: usize = 1000;
 const MODULES_DEPTH: usize = 8;
 
 pub(super) const RISKY_SETTING: &str = "a setting not known to be harmless";
@@ -102,7 +104,6 @@ const SETTINGS: &[&str] = &[
     "push.default",
     "push.autosetupremote",
     "push.followtags",
-    "pull.rebase",
     "pull.ff",
     "fetch.prune",
     "fetch.prunetags",
@@ -165,7 +166,6 @@ const SETTINGS: &[&str] = &[
     "remote.*.skipfetchall",
     "remote.*.gh-resolved",
     "branch.*.merge",
-    "branch.*.rebase",
     "branch.*.description",
     "branch.*.vscode-merge-base",
     "branch.*.gh-merge-base",
@@ -268,9 +268,92 @@ impl Budget {
 struct Check<'a> {
     git: Git<'a>,
     reach: Reach,
-    start: PathBuf,
     call: &'a Call<'a>,
     budget: Budget,
+    users: Vec<UserSetting>,
+}
+
+/// A global or system setting, kept until every folder of the project is known.
+#[derive(PartialEq)]
+struct UserSetting {
+    file: PathBuf,
+    key: String,
+    value: Option<String>,
+}
+
+/// Returns the nearest folder on the way to `path` that exists, with links followed.
+fn nearest(path: &Path) -> Proof<PathBuf> {
+    let mut parts = path.ancestors();
+    loop {
+        match resolve(parts.next().unwrap_or(Path::new("/")), true) {
+            Err(Unproved(MISSING)) => {}
+            found => return found,
+        }
+    }
+}
+
+/// Adds each folder of the projects around `folder`: work trees, git folders and outer projects.
+fn add_projects(reach: &mut Reach, folder: &Path) -> Proof<()> {
+    reach.add(folder);
+    let mut left = vec![nearest(folder)?];
+    let (mut seen, mut listed) = (Vec::new(), Vec::new());
+    while let Some(folder) = left.pop() {
+        if seen.contains(&folder) {
+            continue;
+        }
+        if seen.len() >= PROJECTS_CAP {
+            return Err(Unproved("too many repositories"));
+        }
+        let mut nearer: Option<PathBuf> = None;
+        for here in folder.ancestors() {
+            let dot = here.join(".git");
+            let Some(meta) = there(&dot)? else {
+                continue;
+            };
+            let apart = nearer.as_ref().is_some_and(|dir| !dir.starts_with(here));
+            if apart && reach.holds_home(here) {
+                continue;
+            }
+            let git_dir = if meta.is_dir() {
+                dot
+            } else {
+                path_in(&dot, b"gitdir: ")?.ok_or(NO_REPOSITORY)?
+            };
+            let common =
+                path_in(&git_dir.join("commondir"), b"")?.unwrap_or_else(|| git_dir.clone());
+            for ours in [here, &git_dir, &common] {
+                reach.add(ours);
+            }
+            let kept_in = git_dir.ancestors().chain(common.ancestors());
+            let outer = kept_in.filter(|part| part.file_name().is_some_and(|n| n == ".git"));
+            left.extend(outer.filter_map(|dot| dot.parent().map(Path::to_owned)));
+            nearer.get_or_insert(git_dir);
+            if listed.contains(&common) {
+                continue;
+            }
+            for entry in entries(&common.join("worktrees"))?.into_iter().flatten() {
+                let entry = entry.map_err(|_| UNLISTED)?.path();
+                let line = read(&entry.join("gitdir"), POINTER_CAP)?.ok_or(NO_REPOSITORY)?;
+                let line = line.strip_suffix(b"\n").unwrap_or(&line);
+                let dot = entry.join(OsStr::from_bytes(line));
+                let linked = dot.parent().ok_or(NO_REPOSITORY)?;
+                reach.add(linked);
+                left.push(nearest(linked)?);
+            }
+            listed.push(common);
+        }
+        seen.push(folder);
+    }
+    Ok(())
+}
+
+/// Proves that no folder of a project is searched for the programs of a call made in `cwd`.
+pub(super) fn prove_path(cwd: Option<&str>, workspace: &Path, env: &Variables) -> Proof<()> {
+    let mut reach = Reach::searching(env, workspace)?;
+    for folder in std::iter::once(workspace).chain(cwd.map(Path::new)) {
+        add_projects(&mut reach, folder)?;
+    }
+    reach.judge_path()
 }
 
 /// Proves that no setting or hook of the repository `argv` uses names a program of the project.
@@ -284,42 +367,41 @@ pub(super) fn prove(
     if !env.iter().all(|(name, value)| variable_ok(name, value)) {
         return Err(Unproved("a GIT_ variable"));
     }
-    let reach = Reach::new(env, own, workspace)?;
+    let mut reach = Reach::new(env, own, workspace)?;
     let program = reach.git(argv.first().map_or("", String::as_str))?;
-    if argv.len() == 2 && argv[1] == "--version" {
-        return Ok(());
-    }
     let cwd = cwd.map(Path::new).filter(|c| c.is_absolute());
+    for folder in std::iter::once(workspace).chain(cwd) {
+        add_projects(&mut reach, folder)?;
+    }
+    if argv.len() == 2 && argv[1] == "--version" {
+        return reach.judge();
+    }
     let cwd = cwd.ok_or(Unproved("no working folder"))?;
     let call = Call::read(argv, cwd)?;
     let git = Git::new(program, cwd, env)?;
-    let mut parts = call.dir.ancestors();
-    let start = loop {
-        match resolve(parts.next().unwrap_or(Path::new("/")), true) {
-            Err(Unproved(MISSING)) => {}
-            found => break found?,
-        }
-    };
+    add_projects(&mut reach, &call.dir)?;
+    let start = nearest(&call.dir)?;
     let mut check = Check {
         git,
         reach,
-        start: start.clone(),
         call: &call,
         budget: Budget {
             repositories: REPOSITORIES_CAP,
             entries: ENTRIES_CAP,
         },
+        users: Vec::new(),
     };
     for here in start.ancestors() {
         if there(&here.join(".git"))?.is_some() {
             let found = check.repository_at(here, &start)?;
-            return check.repository(&found, call.remote, true);
+            check.repository(&found, call.remote, true)?;
+            break;
         }
         if laid_out(here)? {
             return Err(Unproved("a folder laid out as a repository"));
         }
     }
-    Ok(())
+    check.judge()
 }
 
 /// Whether an environment variable leaves git's own behaviour alone.
@@ -538,9 +620,7 @@ impl Check<'_> {
                 return Err(none);
             }
         }
-        for ours in [folder, &git_dir, &common] {
-            self.reach.add(ours);
-        }
+        add_projects(&mut self.reach, folder)?;
         Ok(Repository {
             git_dir,
             common,
@@ -637,18 +717,20 @@ impl Check<'_> {
         let settings = git_probe::settings(&list)?;
         for setting in settings.iter().filter(|s| !s.asked_with()) {
             let file = setting.file.filter(|file| file.is_absolute());
-            let own = !matches!(setting.scope, "global" | "system")
-                || file.is_none_or(|file| self.reach.inside(file));
-            let ok = if own {
-                setting_ok(setting)
-            } else {
-                let top = repo.work_tree.as_deref().unwrap_or(&repo.git_dir);
-                let folders = [top, &self.start, &repo.git_dir];
-                self.reach.setting_ok(setting, self.call.sub, &folders)
-            };
-            if !ok {
-                return Err(Unproved(RISKY_SETTING));
+            let users = file.filter(|_| matches!(setting.scope, "global" | "system"));
+            if let Some(file) = users {
+                let kept = UserSetting {
+                    file: file.to_owned(),
+                    key: setting.key.to_owned(),
+                    value: setting.value.map(str::to_owned),
+                };
+                if !self.users.contains(&kept) {
+                    self.users.push(kept);
+                }
+            } else if !setting_ok(setting) {
+                return Err(risky(setting));
             }
+            let own = users.is_none();
             own_settings |= own;
             placed |= own && setting.key == "core.worktree";
             let value = setting.value.unwrap_or("true");
@@ -677,6 +759,28 @@ impl Check<'_> {
             self.check_remotes(repo, remote, &settings)?;
         }
         Ok(effects)
+    }
+
+    /// Judges every program and file the user's setup names, once every project folder is known.
+    fn judge(&self) -> Proof<()> {
+        self.reach.judge()?;
+        for kept in &self.users {
+            let setting = Setting {
+                scope: "global",
+                file: Some(&kept.file),
+                key: &kept.key,
+                value: kept.value.as_deref(),
+            };
+            let ok = if self.reach.inside(&kept.file) {
+                setting_ok(&setting)
+            } else {
+                self.reach.setting_ok(&setting, self.call.sub)
+            };
+            if !ok {
+                return Err(risky(&setting));
+            }
+        }
+        Ok(())
     }
 
     /// Checks that a transfer reaches only remotes git knows by name, each of them far.
@@ -719,6 +823,9 @@ impl Check<'_> {
                         return Err(Unproved(RISKY_REMOTE));
                     }
                     *addresses += usize::from(key == "url");
+                }
+                ("submodule", Some(_), "url") if !is_far(value) => {
+                    return Err(Unproved(RISKY_REMOTE));
                 }
                 ("remote", None, "pushdefault") if remote.is_none() => wanted.push(value),
                 ("branch", Some(name), key @ ("remote" | "pushremote")) => {
@@ -870,6 +977,13 @@ impl Check<'_> {
     }
 }
 
+/// Refuses a setting and logs its key.
+fn risky(setting: &Setting) -> Unproved {
+    let key = user_keys::shown(setting);
+    tracing::info!(key, "a setting makes git ask each time");
+    Unproved(RISKY_SETTING)
+}
+
 /// Whether a setting is one that can start no program.
 fn setting_ok(setting: &Setting) -> bool {
     let (section, subsection, name) = setting.parts();
@@ -879,6 +993,9 @@ fn setting_ok(setting: &Setting) -> bool {
     };
     if SETTINGS.contains(&key.as_str()) {
         return true;
+    }
+    if matches!(key.as_str(), "pull.rebase" | "branch.*.rebase") {
+        return rebases_plainly(setting.value.unwrap_or("true"));
     }
     let Some(value) = setting.value else {
         return false;

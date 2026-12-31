@@ -70,7 +70,8 @@ impl HiddenCheck {
         let proof = if git_probe::was_slow(self.folder()) {
             Err(git_probe::SLOW_REPOSITORY)
         } else if self.argv.first().is_some_and(|w| basename(w) == "rg") {
-            rg_settings::prove(cwd, &self.env)
+            git_settings::prove_path(cwd, &self.workspace, &self.env)
+                .and_then(|()| rg_settings::prove(cwd, &self.env))
         } else {
             git_settings::prove(&self.argv, cwd, &self.workspace, &self.env, &self.own)
         };

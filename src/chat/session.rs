@@ -2696,6 +2696,13 @@ impl Inner {
             if generation != self.generation.get() {
                 return;
             }
+            if let (Event::ApprovalRequested { .. }, Some(request)) = (&env.event, &env.request) {
+                self.held_checks.borrow_mut().remove(request);
+            }
+            if matches!(env.event, Event::TurnCompleted { state, .. } if state != TurnState::Completed)
+            {
+                self.deny_held_checks("The turn ended.");
+            }
             let Some(env) = self.gate_form(env) else {
                 continue;
             };
@@ -2747,10 +2754,10 @@ impl Inner {
         let action = crate::always_allow::Action::of(tool, input)?;
         let (workspace, cwd) = self.rule_dirs(input, Some(&action));
         crate::always_allow::HiddenCheck::needed(&action, &workspace, cwd.as_deref(), || {
-            [
-                crate::agent_home::child_env(&self.launch_env.borrow()),
-                crate::codex_home::process_env(),
-            ]
+            let proc = self.proc.borrow();
+            proc.as_ref()
+                .map(AgentProcess::environs)
+                .unwrap_or_default()
         })
     }
 
@@ -2773,6 +2780,14 @@ impl Inner {
             }
         });
         None
+    }
+
+    /// Denies every request still held for its check.
+    fn deny_held_checks(self: &Rc<Self>, message: &str) {
+        let held = std::mem::take(&mut *self.held_checks.borrow_mut());
+        for request in held.into_keys() {
+            self.deny_request(request, message);
+        }
     }
 
     /// Judges a held request with its check, unless the request ended or was replaced.
@@ -3690,6 +3705,9 @@ impl Inner {
             return true;
         }
         self.refresh_child_sandbox();
+        if matches!(command, Command::Interrupt) {
+            self.deny_held_checks("The turn was stopped.");
+        }
         let result = self.adapter.borrow_mut().encode(command);
         match result {
             Ok(actions) => {
@@ -10767,6 +10785,150 @@ pub(crate) mod tests {
                 shown_once(ctx, &seen, "changed"),
                 "judged as things are now"
             );
+        });
+    }
+
+    /// Checks that a new request ends the check of an older one with the same id.
+    #[test]
+    fn a_reused_request_id_never_takes_an_older_result() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            feed(&session, &can_use_tool("same", "git status"));
+            feed(&session, &can_use_tool("same", "touch b.tmp"));
+            assert_eq!(cards(&seen, "same"), 1);
+            assert!(!session.inner.held_checks.borrow().contains_key("same"));
+            pump_until(ctx, 1, || false);
+            assert_eq!(cards(&seen, "same"), 1);
+            assert_eq!(resolution(&seen, "same"), None);
+            assert!(!stdin_log(tmp.path()).contains("\"same\""));
+        });
+    }
+
+    /// Checks that Stop denies a request that still waits for its check.
+    #[test]
+    fn stop_ends_a_held_check_at_once() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            feed(&session, &can_use_tool("held", "git status"));
+            session.inner.command(Command::Interrupt);
+            assert!(!session.has_open_approval());
+            pump_until(ctx, 1, || false);
+            assert!(!allowed_unseen(&session, &seen, "held"));
+            assert_eq!(cards(&seen, "held"), 0);
+            let log = stdin_log(tmp.path());
+            let answer = log.lines().find(|line| line.contains("\"held\""));
+            assert!(
+                answer.is_some_and(|line| line.contains("\"deny\"")),
+                "{log}"
+            );
+        });
+    }
+
+    /// Checks that the check sees the variables the agent's process was really started with.
+    #[test]
+    fn a_check_uses_the_running_agents_own_variables() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            let bin = tmp.path().join("bin");
+            std::fs::create_dir(&bin).expect("bin");
+            let path = std::env::var("PATH").expect("path");
+            let planted = LaunchEnv {
+                env: vec![("PATH".into(), format!("{}:{path}", bin.display()))],
+                unset: Vec::new(),
+            };
+            let store = Rc::new(Store::open_in_memory().expect("store"));
+            let thread = fresh(&store, &tmp.path().to_string_lossy());
+            let (sink, shown) = make_sink();
+            let other = ChatSession::with_env(
+                Box::new(agent_core::claude::ClaudeAdapter::new()),
+                scripted(tmp.path(), "cat > /dev/null"),
+                store,
+                thread,
+                sink,
+                planted,
+            );
+            assert!(pump_until(ctx, 10, || other.inner.state.borrow().alive));
+            *other.inner.launch_env.borrow_mut() = LaunchEnv::default();
+            feed(&other, &can_use_tool("planted", "git status"));
+            assert!(shown_once(ctx, &shown, "planted"));
+            assert!(!offered(&shown, "planted").contains(&Decision::AllowForSession));
+
+            session.inner.launch_env.borrow_mut().env =
+                vec![("PATH".into(), "not/started/with".into())];
+            feed(&session, &can_use_tool("same", "git status"));
+            assert!(pump_until(ctx, 10, || allowed_unseen(
+                &session, &seen, "same"
+            )));
+        });
+    }
+
+    fn codex_command(id: u64, dir: &Path, command: &str) -> String {
+        serde_json::json!({"id": id, "method": "item/commandExecution/requestApproval",
+            "params": {"itemId": format!("i{id}"), "command": command, "cwd": dir,
+                "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"]}})
+        .to_string()
+    }
+
+    /// Checks that Codex requests wait, end and are judged like any other agent's.
+    #[test]
+    fn a_codex_request_waits_for_its_check_too() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            if with_kept_git_status(ctx, tmp.path()).is_none() {
+                return;
+            }
+            let adapter = Box::new(agent_core::codex::CodexAdapter::new());
+            let (session, seen) = recording(ctx, tmp.path(), adapter);
+            let ask =
+                |id: u64, command: &str| feed(&session, &codex_command(id, tmp.path(), command));
+            let held = || {
+                let held = session.inner.held_checks.borrow();
+                held.keys().next().cloned().expect("held")
+            };
+            ask(1, "git status");
+            let first = held();
+            assert!(shown_once(ctx, &seen, &first));
+            session.respond_approval(&first, Decision::AllowForSession);
+            assert_eq!(resolution(&seen, &first), Some(Decision::AllowForSession));
+
+            ask(2, "git status");
+            let kept = held();
+            assert!(!allowed_unseen(&session, &seen, &kept));
+            assert!(pump_until(ctx, 10, || allowed_unseen(
+                &session, &seen, &kept
+            )));
+
+            ask(3, "git status");
+            let ended = held();
+            feed(
+                &session,
+                r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"interrupted"}}}"#,
+            );
+            assert!(!session.has_open_approval());
+            ask(4, "git status");
+            let stopped = held();
+            session.inner.command(Command::Interrupt);
+            assert!(!session.has_open_approval());
+            pump_until(ctx, 1, || false);
+            for request in [&ended, &stopped] {
+                assert!(!allowed_unseen(&session, &seen, request), "{request}");
+                assert_eq!(cards(&seen, request), 0, "{request}");
+            }
+
+            ask(5, "git status");
+            let revoked = held();
+            session.inner.session_rules.borrow_mut().rules.clear();
+            assert!(shown_once(ctx, &seen, &revoked), "the rule is gone");
+            assert_eq!(resolution(&seen, &revoked), None);
         });
     }
 

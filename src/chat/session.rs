@@ -246,6 +246,8 @@ struct Inner {
     codex_permissions: RefCell<HashMap<String, PermissionCard>>,
     codex_grants: RefCell<Vec<String>>,
     held_permissions: RefCell<HashSet<String>>,
+    held_checks: RefCell<HashMap<String, u64>>,
+    last_check: Cell<u64>,
     unseen: RefCell<HashMap<String, Vec<Envelope>>>,
     #[cfg(test)]
     answered_unseen: RefCell<Vec<Envelope>>,
@@ -883,6 +885,8 @@ impl ChatSession {
             codex_permissions: RefCell::new(HashMap::new()),
             codex_grants: RefCell::new(Vec::new()),
             held_permissions: RefCell::new(HashSet::new()),
+            held_checks: RefCell::default(),
+            last_check: Cell::new(0),
             unseen: RefCell::default(),
             #[cfg(test)]
             answered_unseen: RefCell::default(),
@@ -1700,6 +1704,7 @@ impl Inner {
                     self.pending_rules.borrow_mut().remove(req);
                     self.codex_permissions.borrow_mut().remove(req);
                     self.held_permissions.borrow_mut().remove(req);
+                    self.held_checks.borrow_mut().remove(req);
                     self.open_approvals.borrow_mut().retain(|r| r != req);
                     self.approval_inputs.borrow_mut().remove(req);
                     self.ask_only.borrow_mut().remove(req);
@@ -2700,27 +2705,104 @@ impl Inner {
             let Some(env) = self.gate_child_approval(env) else {
                 continue;
             };
-            let (env, auto) = self.gate_approval(env);
-            if auto {
-                let answered = self.answer_before_shown(env.clone(), |inner, request| {
-                    inner.respond_approval(request, Decision::Allow);
-                });
-                if !answered {
-                    self.arm_approval_deadline(&env);
-                }
-            } else {
-                let lost_resume = self.is_lost_codex_resume(&env);
-                self.emit(env.clone());
-                if lost_resume {
-                    self.hand_off_to_fresh_codex_thread();
-                }
-                self.arm_approval_deadline(&env);
-            }
+            let Some(env) = self.hold_for_check(generation, env) else {
+                continue;
+            };
+            self.pass_on(env, None);
             if generation != self.generation.get() {
                 return;
             }
         }
         self.drain_outbox();
+    }
+
+    /// Shows an envelope, or answers its request when the app's own gate allows it.
+    fn pass_on(self: &Rc<Self>, env: Envelope, checked: Option<&crate::always_allow::Checked>) {
+        let (env, auto) = self.gate_approval(env, checked);
+        if auto {
+            let answered = self.answer_before_shown(env.clone(), |inner, request| {
+                inner.respond_approval(request, Decision::Allow);
+            });
+            if !answered {
+                self.arm_approval_deadline(&env);
+            }
+        } else {
+            let lost_resume = self.is_lost_codex_resume(&env);
+            self.emit(env.clone());
+            if lost_resume {
+                self.hand_off_to_fresh_codex_thread();
+            }
+            self.arm_approval_deadline(&env);
+        }
+    }
+
+    /// Returns the check an approval request needs before the gate can judge it.
+    fn check_needed(&self, env: &Envelope) -> Option<crate::always_allow::HiddenCheck> {
+        if self.remote.is_some() || self.adapter.borrow().driver() == Driver::Agy {
+            return None;
+        }
+        let Event::ApprovalRequested { tool, input, .. } = &env.event else {
+            return None;
+        };
+        let action = crate::always_allow::Action::of(tool, input)?;
+        let (workspace, cwd) = self.rule_dirs(input, Some(&action));
+        crate::always_allow::HiddenCheck::needed(&action, &workspace, cwd.as_deref(), || {
+            [
+                crate::agent_home::child_env(&self.launch_env.borrow()),
+                crate::codex_home::process_env(),
+            ]
+        })
+    }
+
+    /// Holds a git or ripgrep request, unanswered, while a worker thread checks it.
+    fn hold_for_check(self: &Rc<Self>, generation: u64, env: Envelope) -> Option<Envelope> {
+        let (Some(request), Some(check)) = (env.request.clone(), self.check_needed(&env)) else {
+            return Some(env);
+        };
+        let ticket = self.last_check.get() + 1;
+        self.last_check.set(ticket);
+        self.held_checks
+            .borrow_mut()
+            .insert(request.clone(), ticket);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let wait = crate::always_allow::HiddenCheck::WAIT;
+            let checked = check.in_background(wait).await;
+            if let Some(inner) = weak.upgrade() {
+                inner.finish_check(generation, (&request, ticket), env, &checked);
+            }
+        });
+        None
+    }
+
+    /// Judges a held request with its check, unless the request ended or was replaced.
+    fn finish_check(
+        self: &Rc<Self>,
+        generation: u64,
+        (request, ticket): (&str, u64),
+        env: Envelope,
+        checked: &crate::always_allow::Checked,
+    ) {
+        if self.generation.get() != generation
+            || self.held_checks.borrow().get(request) != Some(&ticket)
+        {
+            return;
+        }
+        self.held_checks.borrow_mut().remove(request);
+        let gone = {
+            let adapter = self.adapter.borrow();
+            adapter.driver() != Driver::Codex
+                && !adapter.pending_request_ids().iter().any(|r| r == request)
+        };
+        if gone {
+            return;
+        }
+        if let Some(env) = self.gate_child_approval(env) {
+            self.pass_on(env, Some(checked));
+        }
+        if self.generation.get() == generation {
+            self.drain_outbox();
+        }
     }
 
     /// Returns the user's home directory.
@@ -2823,7 +2905,11 @@ impl Inner {
     }
 
     /// Applies the app's approval gate to an approval envelope.
-    fn gate_approval(&self, mut env: Envelope) -> (Envelope, bool) {
+    fn gate_approval(
+        &self,
+        mut env: Envelope,
+        checked: Option<&crate::always_allow::Checked>,
+    ) -> (Envelope, bool) {
         let driver = self.adapter.borrow().driver();
         if driver == Driver::Agy {
             return (env, false);
@@ -2873,15 +2959,15 @@ impl Inner {
         let action = crate::always_allow::Action::of(tool, input);
         let (workspace, cwd) = self.rule_dirs(input, action.as_ref());
         let home = Self::home();
-        let variables = crate::agent_home::child_env(&self.launch_env.borrow());
-        let own = crate::codex_home::process_env();
         let ctx = crate::always_allow::Context {
             driver: driver.info().key,
             workspace: &workspace,
             cwd: cwd.as_deref(),
             home: home.as_deref(),
-            env: &variables,
-            own_env: &own,
+            hidden: checked.map_or(
+                crate::always_allow::Hidden::Unchecked,
+                crate::always_allow::Hidden::Checked,
+            ),
         };
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
@@ -3102,8 +3188,7 @@ impl Inner {
             workspace: &workspace,
             cwd: pending.and_then(|(_, cwd, _)| cwd.as_deref()),
             home: home.as_deref(),
-            env: &[],
-            own_env: &[],
+            hidden: crate::always_allow::Hidden::Unchecked,
         };
         let scope = if decision == Decision::AllowAlways {
             crate::always_allow::Scope::Always
@@ -3412,6 +3497,7 @@ impl Inner {
         self.local_mcp_proposals.borrow_mut().clear();
         self.codex_permissions.borrow_mut().clear();
         self.held_permissions.borrow_mut().clear();
+        self.held_checks.borrow_mut().clear();
         self.codex_grants.borrow_mut().clear();
         self.codex_grant_paths.borrow_mut().clear();
         self.codex_turn_grant_paths.borrow_mut().clear();
@@ -6968,8 +7054,7 @@ pub(crate) mod tests {
                         workspace: Path::new("/work"),
                         cwd: None,
                         home: None,
-                        env: &[],
-                        own_env: &[],
+                        hidden: crate::always_allow::Hidden::Unchecked,
                     },
                 )
                 .unwrap();
@@ -6985,7 +7070,7 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .feed(&serde_json::to_string(&frame).unwrap());
                 assert!(
-                    session.inner.gate_approval(frame).1,
+                    session.inner.gate_approval(frame, None).1,
                     "same session after Stop"
                 );
                 let other = fresh(&store, "/work");
@@ -7003,7 +7088,7 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .feed(&serde_json::to_string(&frame).unwrap());
                 assert_eq!(
-                    next.inner.gate_approval(frame).1,
+                    next.inner.gate_approval(frame, None).1,
                     decision == Decision::AllowAlways
                 );
                 for definition in [false, true] {
@@ -7019,7 +7104,7 @@ pub(crate) mod tests {
                         .adapter
                         .borrow_mut()
                         .feed(&serde_json::to_string(&frame).unwrap());
-                    assert!(!next.inner.gate_approval(frame).1);
+                    assert!(!next.inner.gate_approval(frame, None).1);
                 }
             });
         }
@@ -7059,8 +7144,7 @@ pub(crate) mod tests {
                         workspace: Path::new("/work"),
                         cwd: None,
                         home: None,
-                        env: &[],
-                        own_env: &[],
+                        hidden: crate::always_allow::Hidden::Unchecked,
                     },
                 )
                 .unwrap();
@@ -7142,7 +7226,7 @@ pub(crate) mod tests {
                 remembers: None,
             })
             .request("r1");
-            let (rejected, auto) = session.inner.gate_approval(frame.clone());
+            let (rejected, auto) = session.inner.gate_approval(frame.clone(), None);
             assert!(!auto);
             assert!(
                 matches!(rejected.event, Event::ApprovalRequested {options,..} if options == [Decision::Deny])
@@ -7152,14 +7236,14 @@ pub(crate) mod tests {
                 .adapter
                 .borrow_mut()
                 .feed(&serde_json::to_string(&frame).unwrap());
-            let (accepted, auto) = session.inner.gate_approval(frame.clone());
+            let (accepted, auto) = session.inner.gate_approval(frame.clone(), None);
             assert!(!auto);
             assert!(
                 matches!(accepted.event, Event::ApprovalRequested {options,..} if options.contains(&Decision::AllowForSession))
             );
             session.inner.adapter.borrow_mut().on_exit(Some(1));
             assert!(
-                matches!(session.inner.gate_approval(frame).0.event, Event::ApprovalRequested {options,..} if options == [Decision::Deny])
+                matches!(session.inner.gate_approval(frame, None).0.event, Event::ApprovalRequested {options,..} if options == [Decision::Deny])
             );
         });
     }
@@ -10599,12 +10683,14 @@ pub(crate) mod tests {
             };
             let kept = [Decision::AllowForSession, Decision::AllowAlways];
             feed(&session, &can_use_tool("g1", "git status"));
+            assert!(shown_once(ctx, &seen, "g1"));
             let options = offered(&seen, "g1");
             assert!(kept.iter().all(|d| options.contains(d)), "{options:?}");
             assert!(note("g1").is_some_and(|n| n.contains("Always allow")));
 
             assert!(git(&["config", "core.fsmonitor", "/bin/false"]));
             feed(&session, &can_use_tool("g2", "git status"));
+            assert!(shown_once(ctx, &seen, "g2"));
             let options = offered(&seen, "g2");
             assert!(!kept.iter().any(|d| options.contains(d)), "{options:?}");
             assert!(options.contains(&Decision::Allow) && options.contains(&Decision::Deny));
@@ -10616,6 +10702,103 @@ pub(crate) mod tests {
             );
             feed(&session, &can_use_tool("g3", "touch b.tmp"));
             assert!(offered(&seen, "g3").contains(&Decision::AllowForSession));
+        });
+    }
+
+    fn cards(seen: &Seen, id: &str) -> usize {
+        seen.borrow()
+            .iter()
+            .filter(|e| matches!(e.event, Event::ApprovalRequested { .. }))
+            .filter(|e| e.request.as_deref() == Some(id))
+            .count()
+    }
+
+    /// Runs the loop until a request's card is shown, and returns whether it was shown once.
+    fn shown_once(ctx: &glib::MainContext, seen: &Seen, id: &str) -> bool {
+        pump_until(ctx, 10, || cards(seen, id) > 0) && cards(seen, id) == 1
+    }
+
+    /// Returns a session in a new repository where `git status` is allowed for the session.
+    fn with_kept_git_status(
+        ctx: &glib::MainContext,
+        dir: &Path,
+    ) -> Option<(Rc<ChatSession>, Seen)> {
+        let made = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return None;
+        }
+        let adapter = Box::new(agent_core::claude::ClaudeAdapter::new());
+        let (session, seen) = recording(ctx, dir, adapter);
+        feed(&session, &can_use_tool("first", "git status"));
+        assert!(shown_once(ctx, &seen, "first"));
+        session.respond_approval("first", Decision::AllowForSession);
+        Some((session, seen))
+    }
+
+    /// Checks that a request is neither shown nor answered while its check runs.
+    #[test]
+    fn a_request_waits_unanswered_for_its_check() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            feed(&session, &can_use_tool("kept", "git status"));
+            assert!(
+                !allowed_unseen(&session, &seen, "kept"),
+                "answered too soon"
+            );
+            assert_eq!(cards(&seen, "kept"), 0);
+            assert!(session.has_open_approval());
+            feed(&session, &can_use_tool("other", "touch b.tmp"));
+            assert_eq!(cards(&seen, "other"), 1, "other requests do not wait");
+            assert!(pump_until(ctx, 10, || allowed_unseen(
+                &session, &seen, "kept"
+            )));
+
+            feed(&session, &can_use_tool("changed", "git status"));
+            session.inner.session_rules.borrow_mut().rules.clear();
+            assert!(
+                shown_once(ctx, &seen, "changed"),
+                "judged as things are now"
+            );
+        });
+    }
+
+    /// Checks that a check that ends after its request answers and shows nothing.
+    #[test]
+    fn a_check_never_outlives_its_request() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let Some((session, seen)) = with_kept_git_status(ctx, tmp.path()) else {
+                return;
+            };
+            let cancel = |id: &str| {
+                let line = serde_json::json!({"type": "control_cancel_request", "request_id": id});
+                feed(&session, &line.to_string());
+            };
+            let answered = |id: &str| allowed_unseen(&session, &seen, id);
+            feed(&session, &can_use_tool("ended", "git status"));
+            cancel("ended");
+            feed(&session, &can_use_tool("reused", "git status"));
+            cancel("reused");
+            feed(&session, &can_use_tool("reused", "git log"));
+            assert!(shown_once(ctx, &seen, "reused"));
+            assert!(!answered("ended") && !answered("reused"));
+            assert_eq!(cards(&seen, "ended"), 0);
+
+            feed(&session, &can_use_tool("stopped", "git status"));
+            session.shutdown(false);
+            pump_until(ctx, 1, || false);
+            assert!(!answered("stopped"));
+            assert_eq!(cards(&seen, "stopped"), 0);
+            assert!(!session.has_open_approval());
+            assert!(!stdin_log(tmp.path()).contains("\"stopped\""));
         });
     }
 
@@ -11548,8 +11731,7 @@ pub(crate) mod tests {
                 workspace: &workspace,
                 cwd: Some(&cwd),
                 home: None,
-                env: &[],
-                own_env: &[],
+                hidden: crate::always_allow::Hidden::Unchecked,
             };
             let touch = crate::always_allow::Action::Shell {
                 command: "touch b.tmp".into(),

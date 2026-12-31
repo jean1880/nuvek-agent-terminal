@@ -28,8 +28,7 @@ fn global(pattern: &str) -> Rule {
         workspace: Path::new("/ws"),
         cwd: Some("/ws"),
         home: None,
-        env: &[],
-        own_env: &[],
+        hidden: Hidden::Unchecked,
     };
     Rule::new("*", "run_command", pattern)
         .and_then(|rule| rule.complete(&ctx))

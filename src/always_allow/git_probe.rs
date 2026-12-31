@@ -24,6 +24,7 @@ const PASSED_ON: &[&str] = &[
 ];
 
 const NO_ANSWER: Unproved = Unproved("git gave no answer");
+pub(super) const SLOW_REPOSITORY: Unproved = Unproved("a repository that is slow to read");
 
 static SLOW: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
 
@@ -35,7 +36,7 @@ pub(super) fn note_slow(folder: &Path) {
 }
 
 /// Whether a check in `folder` took too long a short while ago.
-fn was_slow(folder: &Path) -> bool {
+pub(super) fn was_slow(folder: &Path) -> bool {
     let slow = SLOW.lock().unwrap_or_else(PoisonError::into_inner);
     slow.iter()
         .any(|(at, since)| at == folder && since.elapsed() < SLOW_FOR)
@@ -95,7 +96,7 @@ impl<'a> Git<'a> {
     /// Prepares questions to `program`, at most one second in all, for a call made in `folder`.
     pub fn new(program: PathBuf, folder: &Path, env: &'a [(String, String)]) -> Proof<Self> {
         if was_slow(folder) {
-            return Err(Unproved("a repository that is slow to read"));
+            return Err(SLOW_REPOSITORY);
         }
         Ok(Self {
             program,

@@ -236,7 +236,7 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
             Decision::Cancel,
         ];
         for tool in ["Bash", "Edit", "mcp__server__tool"] {
-            let (shown, auto) = session.inner.gate_approval(card(tool, every.clone()));
+            let (shown, auto) = session.inner.gate_approval(card(tool, every.clone()), None);
             assert_eq!(
                 options_of(&shown),
                 [Decision::Allow, Decision::Deny],
@@ -245,7 +245,7 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
             assert!(!auto, "{tool}: nothing answers a remote card but the user");
             let before = session.inner.state.borrow().mode;
             session.inner.state.borrow_mut().mode = Mode::Bypass;
-            let (shown, auto) = session.inner.gate_approval(card(tool, every.clone()));
+            let (shown, auto) = session.inner.gate_approval(card(tool, every.clone()), None);
             session.inner.state.borrow_mut().mode = before;
             assert!(!auto, "{tool}: Bypass answers no remote card");
             assert_eq!(options_of(&shown), [Decision::Allow, Decision::Deny]);
@@ -270,7 +270,7 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
             .inner
             .hold_codex_permissions(generation, permission)
             .expect("shown at once, never checked on this disk");
-        let (shown, auto) = session.inner.gate_approval(held);
+        let (shown, auto) = session.inner.gate_approval(held, None);
         assert_eq!(options_of(&shown), [Decision::Deny]);
         assert!(!auto);
     });
@@ -364,7 +364,7 @@ fn dangerous_permissive_mode_is_refused_for_a_live_remote_agent() {
         assert!(!log.borrow().iter().any(is_set_mode_bypass));
         let (_, auto) = session
             .inner
-            .gate_approval(card("Bash", vec![Decision::Allow]));
+            .gate_approval(card("Bash", vec![Decision::Allow]), None);
         assert!(!auto, "no card is auto-answered");
         assert_eq!(runs(tmp.path()), 1);
         session.shutdown(false);
@@ -582,7 +582,7 @@ fn an_allow_for_a_remote_codex_permission_request_is_answered_deny() {
             .inner
             .hold_codex_permissions(generation, permission)
             .expect("shown");
-        session.inner.gate_approval(shown);
+        session.inner.gate_approval(shown, None);
         log.borrow_mut().clear();
         ChatBackend::respond_approval(&*session, "r1", Decision::Allow);
         let answers: Vec<Decision> = log

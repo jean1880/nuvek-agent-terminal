@@ -193,8 +193,7 @@ impl Place {
             workspace: &self.ws,
             cwd: Some(cwd),
             home: None,
-            env: &self.env,
-            own_env: &self.own,
+            hidden: super::Hidden::Unchecked,
         }
     }
 
@@ -237,8 +236,14 @@ impl Place {
     /// The kinds of kept approval that let `command` run in `cwd` with no card.
     pub fn unasked(&self, kept: &Kept, command: &str, cwd: &Path) -> Vec<&'static str> {
         let cwd = cwd.to_string_lossy().into_owned();
-        let ctx = self.ctx(&cwd);
         let action = shell(command);
+        let variables = || [self.env.clone(), self.own.clone()];
+        let check = HiddenCheck::needed(&action, &self.ws, Some(&cwd), variables);
+        let checked = check.map(HiddenCheck::run);
+        let mut ctx = self.ctx(&cwd);
+        if let Some(checked) = &checked {
+            ctx.hidden = super::Hidden::Checked(checked);
+        }
         let session = kept.session.matches_session(&action, &ctx);
         let always = saved_allow(&kept.saved, &action, &ctx).expect("saved rules");
         let worker = self.worker();
@@ -1094,6 +1099,63 @@ fn daily_commands_keep_their_approvals() {
     let script = ["awk", "{print $1}", "a.txt"].map(str::to_owned);
     assert!(!checked_exports::may_launch(&script));
     assert!(checked_exports::argv_needs_check(&script, false));
+}
+
+/// A check that gives no result in time asks, and so does the next one at once.
+#[test]
+fn a_check_without_a_result_in_time_asks() {
+    let place = Place::repository();
+    let cwd = place.ws.to_string_lossy().into_owned();
+    let action = shell("git status");
+    let found = |wait: u64| {
+        let variables = || [place.env.clone(), place.own.clone()];
+        let check = HiddenCheck::needed(&action, &place.ws, Some(&cwd), variables);
+        let start = std::time::Instant::now();
+        let mut checked = None;
+        crate::testutil::in_loop(|ctx| {
+            let wait = std::time::Duration::from_millis(wait);
+            checked = Some(ctx.block_on(check.expect("needs a check").in_background(wait)));
+        });
+        let checked = checked.expect("a result");
+        let mut ctx = place.ctx(&cwd);
+        ctx.hidden = super::Hidden::Checked(&checked);
+        (asks_each_time(&action, &ctx).is_some(), start.elapsed())
+    };
+    assert!(!found(5000).0);
+
+    let never = place.root.join("never");
+    let made = Command::new("mkfifo").arg(&never).status();
+    assert!(made.expect("mkfifo").success());
+    let include = format!("[include]\n\tpath = {}\n", never.display());
+    std::fs::write(place.root.join("home/.gitconfig"), include).expect("settings");
+    let (asks, took) = found(100);
+    assert!(asks);
+    assert!(took < std::time::Duration::from_millis(700), "{took:?}");
+    let (asks, took) = found(5000);
+    assert!(asks);
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+}
+
+/// A check answers only for the command and the folder it was made for.
+#[test]
+fn a_check_answers_for_no_other_command() {
+    let place = Place::repository();
+    let cwd = place.ws.to_string_lossy().into_owned();
+    let variables = || [place.env.clone(), place.own.clone()];
+    let check = HiddenCheck::needed(&shell("git status"), &place.ws, Some(&cwd), variables);
+    let checked = check.expect("needs a check").run();
+    let asks = |command: &str, cwd: &str, hidden| {
+        let ctx = Context {
+            hidden,
+            ..place.ctx(cwd)
+        };
+        asks_each_time(&shell(command), &ctx).is_some()
+    };
+    let made = super::Hidden::Checked(&checked);
+    assert!(!asks("git status", &cwd, made));
+    assert!(asks("git log", &cwd, made));
+    assert!(asks("git status", &place.root.to_string_lossy(), made));
+    assert!(asks("git status", &cwd, super::Hidden::Unchecked));
 }
 
 /// Prints what one check costs on this project's own repository.

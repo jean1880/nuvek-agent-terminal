@@ -50,6 +50,7 @@ impl ChatSession {
         !self.inner.open_approvals.borrow().is_empty()
             || !self.inner.codex_permissions.borrow().is_empty()
             || !self.inner.held_permissions.borrow().is_empty()
+            || !self.inner.held_checks.borrow().is_empty()
     }
 
     /// Returns and clears every schedule id interrupted by Stop.

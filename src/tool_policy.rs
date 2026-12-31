@@ -535,8 +535,7 @@ mod tests {
             workspace: &real,
             cwd: None,
             home: None,
-            env: &[],
-            own_env: &[],
+            hidden: crate::always_allow::Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),

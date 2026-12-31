@@ -13,9 +13,11 @@ mod git_calls;
 mod git_probe;
 mod git_programs;
 mod git_settings;
+mod hidden_check;
 mod rg_settings;
 
 pub use checked_exports::{exports_reviewed, keep_earlier_exports, review_earlier_exports};
+pub use hidden_check::{Checked, Hidden, HiddenCheck};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
@@ -1047,8 +1049,7 @@ pub struct Context<'a> {
     pub workspace: &'a Path,
     pub cwd: Option<&'a str>,
     pub home: Option<&'a Path>,
-    pub env: &'a [(String, String)],
-    pub own_env: &'a [(String, String)],
+    pub hidden: Hidden<'a>,
 }
 
 /// One request, prepared once for matching against many rules.
@@ -1173,10 +1174,8 @@ impl Probe<'_> {
         let Some(argv) = self.argv.as_deref() else {
             return Ok(());
         };
-        let (cwd, env) = (self.ctx.cwd, self.ctx.env);
         match argv.first().map_or("", |w| basename(w)) {
-            "git" => git_settings::prove(argv, cwd, self.ctx.workspace, env, self.ctx.own_env),
-            "rg" => rg_settings::prove(cwd, env),
+            "git" | "rg" => self.ctx.hidden.proof(argv, &self.ctx),
             _ if checked_exports::may_launch(argv) => {
                 Err(git_settings::Unproved("a program behind a launcher"))
             }
@@ -3578,8 +3577,7 @@ mod tests {
             workspace,
             cwd,
             home: None,
-            env: plain_env(),
-            own_env: plain_env(),
+            hidden: Hidden::InPlace(plain_env()),
         }
     }
 
@@ -4137,8 +4135,7 @@ mod tests {
                         workspace: Path::new("/w"),
                         cwd: Some("/w"),
                         home: None,
-                        env: &[],
-                        own_env: &[],
+                        hidden: Hidden::Unchecked,
                     };
                     let rule = Rule::from_action(&shell(&format!("echo {i}")), &ctx).expect("rule");
                     AlwaysRules::remember(&path, rule)
@@ -4450,8 +4447,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
-            env: &[],
-            own_env: &[],
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4492,8 +4488,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
-            env: &[],
-            own_env: &[],
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4621,8 +4616,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
-            env: &[],
-            own_env: &[],
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4829,8 +4823,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
-            env: &[],
-            own_env: &[],
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),

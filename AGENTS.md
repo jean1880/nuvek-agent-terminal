@@ -1282,8 +1282,10 @@ Architectural mandates, standards, and workflows for this codebase.
   back, and a kept submodule may lead nowhere else. Anything unknown, unlistable or unreadable
   asks. Add a key only when it can start no program. The user's global and system settings are
   judged by value (`Reach::setting_ok`): a program, file or include in the project, or a command
-  line that cannot be read plainly, asks. The check runs on the main thread, a
-  few milliseconds each, because the approval gate answers in place. `rg` is matched only when
+  line that cannot be read plainly, asks. The check runs on a worker thread, once per request
+  (`HiddenCheck`). The session holds the request, unanswered and unshown, until the result is in
+  (`hold_for_check`); one that ended, was replaced or belongs to a stopped agent is dropped, and
+  a gate without a result for that very command asks. `rg` is matched only when
   the file `RIPGREP_CONFIG_PATH` names in the agent's launch environment holds known options
   alone (`rg_settings.rs`); a value a shell profile sets is not seen. The check runs before the
   command, so a change in between is not seen. Other agents do not run it, so an export

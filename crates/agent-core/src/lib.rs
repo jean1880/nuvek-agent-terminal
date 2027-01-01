@@ -2,6 +2,7 @@ pub mod a11y_announce;
 pub mod activity;
 pub mod adapter;
 pub mod agent_command;
+pub mod agent_lock;
 pub mod agy;
 pub mod ask_several;
 pub mod attachment;

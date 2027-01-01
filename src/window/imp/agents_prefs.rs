@@ -882,6 +882,25 @@ impl AgentTerminalWindow {
         )
     }
 
+    /// Returns the "Run Claude in a System Lock" row.
+    pub(super) fn agent_lock_row(&self) -> adw::SwitchRow {
+        self.config_switch(
+            "Run Claude in a System Lock",
+            "Experimental, for Claude threads on this computer. The system itself keeps the \
+             agent and its commands from writing anywhere but the project folder and its own \
+             session records, reading your keys and other sign-ins, or connecting to any port but 443, even for a command you \
+             approved. Applies when a thread's agent next starts, and needs bubblewrap. If the \
+             lock cannot start, the thread says why and asks before every command. Still \
+             possible: sending what it reads to any site on port 443, sending UDP, reading \
+             Claude's own sign-in and your other projects, and leaving files in the project that \
+             run later with your rights: look at the changes first. A locked thread has no sub-agents in other apps, no tool servers or plugins of \
+             yours, and cannot commit or push: commit in the Changes panel.",
+            |c| c.agent_lock,
+            SaveWhen::Now(|c, on| c.agent_lock = on),
+            |_, on| crate::chat::session::set_agent_lock_enabled(on),
+        )
+    }
+
     /// The "In-App Approvals and Pattern Matching" preferences group.
     pub(super) fn permissions_group(&self) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
@@ -891,6 +910,9 @@ impl AgentTerminalWindow {
 
         group.add(&self.pattern_approval_row());
         group.add(&self.confirm_rule_row());
+        if cfg!(target_os = "linux") {
+            group.add(&self.agent_lock_row());
+        }
         let obj = self.obj();
 
         let (sources_row, sources_error) = validated_entry(

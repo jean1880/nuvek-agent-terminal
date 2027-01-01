@@ -810,6 +810,7 @@ pub struct TerminalConfig {
     pub suggest_quick_replies: bool,
     #[serde(default = "default_true")]
     pub worker_sandboxed_commands: bool,
+    pub agent_lock: bool,
     pub permission_sources: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_tags_path: Option<String>,
@@ -1032,6 +1033,7 @@ pub fn mirror_quick_replies(on: bool) {
 pub fn mirror_approval_policy(config: &TerminalConfig) {
     crate::always_allow::set_saved_rules_enabled(config.pattern_auto_approval);
     crate::always_allow::set_confirm_rule_modification(config.confirm_rule_modification);
+    crate::chat::session::set_agent_lock_enabled(config.agent_lock);
 }
 
 const fn default_true() -> bool {
@@ -1148,6 +1150,7 @@ impl Default for TerminalConfig {
             confirm_rule_modification: true,
             suggest_quick_replies: true,
             worker_sandboxed_commands: true,
+            agent_lock: false,
             permission_sources: Vec::new(),
             model_tags_path: None,
             user_model_tags_path: None,
@@ -4150,6 +4153,18 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"suggest_quick_replies\": false"), "{text}");
         assert!(!TerminalConfig::load_from(&path).suggest_quick_replies);
+    }
+
+    #[test]
+    fn the_agent_lock_defaults_off_and_round_trips_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, br#"{"scrollback_lines": 5000}"#).unwrap();
+        let mut config = TerminalConfig::load_from(&path);
+        assert!(!config.agent_lock, "an older file has it off");
+        config.agent_lock = true;
+        config.save_to(&path);
+        assert!(TerminalConfig::load_from(&path).agent_lock);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::event::{
 
 const SEEN_CAP: usize = 20_000;
 const FOLDER_HOOK: &str = "agent-terminal-folder";
+const EVERY_COMMAND_TOOL: &str = "Bash|Monitor|PowerShell";
 const FOLDERS_CAP: usize = 1_000;
 
 /// An unanswered `can_use_tool` request.
@@ -42,6 +43,7 @@ pub struct ClaudeAdapter {
     counter: u64,
     init_id: Option<String>,
     init_answered: bool,
+    init_refused: Option<String>,
     session_started: bool,
     model: Option<String>,
     turn_open: bool,
@@ -79,6 +81,7 @@ pub struct ClaudeAdapter {
     mode: Option<Mode>,
     current_effort: std::cell::RefCell<Option<String>>,
     child: bool,
+    asks_every_command: bool,
     last_total_cost: Option<f64>,
     resume_base_pending: std::cell::Cell<bool>,
     api_key_source: Option<String>,
@@ -100,6 +103,7 @@ impl ClaudeAdapter {
             counter: 0,
             init_id: None,
             init_answered: false,
+            init_refused: None,
             session_started: false,
             model: None,
             turn_open: false,
@@ -137,6 +141,7 @@ impl ClaudeAdapter {
             mode: None,
             current_effort: std::cell::RefCell::new(None),
             child: false,
+            asks_every_command: false,
             last_total_cost: None,
             resume_base_pending: std::cell::Cell::new(false),
             api_key_source: None,
@@ -970,9 +975,18 @@ impl ClaudeAdapter {
             }
             self.folders.insert(tool.to_owned(), folder.to_owned());
         }
+        let verdict = if self.asks_every_command {
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": "The system lock could not start for this thread.",
+            }})
+        } else {
+            json!({})
+        };
         let answer = json!({
             "type": "control_response",
-            "response": {"subtype": "success", "request_id": id, "response": {}},
+            "response": {"subtype": "success", "request_id": id, "response": verdict},
         });
         self.outbox
             .actions
@@ -1064,6 +1078,10 @@ impl ClaudeAdapter {
         let body = resp.get("response").cloned();
         let mut out = Vec::new();
 
+        if self.init_id.as_deref() == Some(id) && str_of(resp, "subtype") != Some("success") {
+            let why = str_of(resp, "error").unwrap_or("it gave no reason");
+            self.init_refused = Some(why.to_owned());
+        }
         let mode_set = self.mode_requests.remove(id);
         let model_set = self.model_requests.remove(id);
         if str_of(resp, "subtype") == Some("error") {
@@ -1344,6 +1362,10 @@ impl Adapter for ClaudeAdapter {
         argv
     }
 
+    fn ask_every_command(&mut self, on: bool) {
+        self.asks_every_command = on;
+    }
+
     fn supervise_as_child(&mut self) {
         self.child = true;
     }
@@ -1358,13 +1380,23 @@ impl Adapter for ClaudeAdapter {
         let id = self.next_id("init");
         self.init_id = Some(id.clone());
         self.init_answered = false;
-        let hook = json!({"matcher": "Bash", "hookCallbackIds": [FOLDER_HOOK]});
+        self.init_refused = None;
+        let matcher = if self.asks_every_command {
+            EVERY_COMMAND_TOOL
+        } else {
+            "Bash"
+        };
+        let hook = json!({"matcher": matcher, "hookCallbackIds": [FOLDER_HOOK]});
         let request = json!({"subtype": "initialize", "hooks": {"PreToolUse": [hook]}});
         vec![self.control_line(&id, request)]
     }
 
     fn handshake_answered(&self) -> bool {
         self.init_answered
+    }
+
+    fn handshake_refused(&self) -> Option<String> {
+        self.init_refused.clone()
     }
 
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError> {
@@ -4355,6 +4387,35 @@ mod tests {
     }
 
     #[test]
+    fn asking_every_command_answers_each_hook_with_ask() {
+        let hook = json!({"type": "control_request", "request_id": "h1", "request": {
+            "subtype": "hook_callback", "callback_id": FOLDER_HOOK,
+            "input": {"cwd": "/w", "tool_name": "Bash", "tool_use_id": "t1"}}})
+        .to_string();
+        let answered = |a: &mut ClaudeAdapter| {
+            a.feed(&hook);
+            let actions = a.drain_outbox().actions;
+            let [Action::Write(lines)] = &actions[..] else {
+                panic!("one answer: {actions:?}");
+            };
+            serde_json::from_str::<Value>(&lines[0]).expect("json")["response"]["response"].clone()
+        };
+        let mut a = ClaudeAdapter::new();
+        a.handshake();
+        assert_eq!(answered(&mut a), json!({}));
+        a.ask_every_command(true);
+        let line = a.handshake().remove(0);
+        assert!(line.contains(EVERY_COMMAND_TOOL), "{line}");
+        assert_eq!(
+            answered(&mut a)["hookSpecificOutput"]["permissionDecision"],
+            "ask"
+        );
+        a.ask_every_command(false);
+        assert!(!a.handshake().remove(0).contains(EVERY_COMMAND_TOOL));
+        assert_eq!(answered(&mut a), json!({}));
+    }
+
+    #[test]
     fn only_a_successful_initialize_reply_answers_the_handshake() {
         let reply = |subtype: &str, id: &str| {
             json!({"type": "control_response", "response": {"subtype": subtype, "request_id": id}})
@@ -4368,14 +4429,20 @@ mod tests {
         }
         a.feed(&reply("success", "other-7"));
         assert!(!a.handshake_answered());
+        a.feed(&reply("error", "other-8"));
+        assert_eq!(a.handshake_refused(), None, "another request's error");
         a.feed(&reply("unexpected", "init-1"));
         assert!(!a.handshake_answered(), "an unknown reply is not success");
+        assert!(a.handshake_refused().is_some());
         a.feed(&reply("error", "init-1"));
         assert!(!a.handshake_answered(), "a refused initialize");
+        a.handshake();
+        assert_eq!(a.handshake_refused(), None, "a new process has not refused");
 
         let mut a = ClaudeAdapter::new();
         a.handshake();
         a.feed(&reply("success", "init-1"));
+        assert_eq!(a.handshake_refused(), None);
         assert!(
             a.handshake_answered(),
             "a bare success, with no event of its own"

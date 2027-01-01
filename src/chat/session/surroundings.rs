@@ -6,6 +6,7 @@ use std::time::Duration;
 use gtk4::glib;
 
 use crate::agent_proc::{AgentProcess, ExitWatch, SpawnSpec};
+use crate::always_allow::{Checked, HiddenCheck};
 
 /// Ends once the time it was asked for has passed.
 pub(super) type Wait = Pin<Box<dyn Future<Output = ()>>>;
@@ -54,11 +55,17 @@ pub(super) trait Launcher {
     ) -> Result<Box<dyn AgentLink>, String>;
 }
 
-/// What a session reaches outside itself: its clock and its agents.
+/// Runs the checks a request is held for.
+pub(super) trait Checker {
+    fn check(&self, check: HiddenCheck) -> Pin<Box<dyn Future<Output = Checked>>>;
+}
+
+/// What a session reaches outside itself: its clock, its agents and its checks.
 #[derive(Clone)]
 pub(super) struct Surroundings {
     pub(super) clock: Rc<dyn Clock>,
     pub(super) launcher: Rc<dyn Launcher>,
+    pub(super) checker: Rc<dyn Checker>,
 }
 
 impl Default for Surroundings {
@@ -66,7 +73,17 @@ impl Default for Surroundings {
         Self {
             clock: Rc::new(MainLoopClock),
             launcher: Rc::new(ProcessLauncher),
+            checker: Rc::new(WorkerThreadChecker),
         }
+    }
+}
+
+/// Runs each check on a worker thread, for as long as a request may wait.
+struct WorkerThreadChecker;
+
+impl Checker for WorkerThreadChecker {
+    fn check(&self, check: HiddenCheck) -> Pin<Box<dyn Future<Output = Checked>>> {
+        Box::pin(check.in_background(HiddenCheck::WAIT))
     }
 }
 

@@ -140,7 +140,7 @@ fn is_filled(dir: &Path) -> bool {
 
 impl Reader {
     /// Opens the repository `dir` is in, unless it is kept in a way that cannot be read here.
-    pub fn open(dir: &Path, until: Instant) -> Option<Self> {
+    pub fn open(dir: &Path, until: Instant, user_settings: Option<&Path>) -> Option<Self> {
         let git_dir = git_dir_of(dir)?;
         if !git_dir.join("refs").is_dir() || git_dir.join("reftable").exists() {
             return None;
@@ -159,7 +159,9 @@ impl Reader {
         let own = [&listed[..], &["--list", "-z"]].concat();
         let own = pairs(&reader.ask(&view, &own, &real)?);
         let users = ["config", "--includes", "--list", "-z"];
-        let users = reader.run(&view, &users, &real, false);
+        let mut env = real.to_vec();
+        env.extend(user_settings.map(|file| ("GIT_CONFIG_GLOBAL", file.as_os_str())));
+        let users = reader.run(&view, &users, &env, false);
         let named = |key: &str| own.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         if named("extensions.refstorage").is_some_and(|kind| kind != "files") {
             return None;

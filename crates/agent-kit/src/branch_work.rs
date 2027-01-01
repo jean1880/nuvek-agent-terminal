@@ -15,17 +15,18 @@ struct Repository {
 }
 
 /// Each repository asked about, opened once.
-struct Repositories {
+struct Repositories<'a> {
     until: Instant,
+    user_settings: Option<&'a Path>,
     opened: HashMap<PathBuf, Option<Repository>>,
 }
 
-impl Repositories {
+impl Repositories<'_> {
     /// Returns the repository `dir` is in, unless it cannot be read in time.
     fn of(&mut self, dir: &Path) -> Option<&Repository> {
         if !self.opened.contains_key(dir) {
             let open = || {
-                let reader = Reader::open(dir, self.until)?;
+                let reader = Reader::open(dir, self.until, self.user_settings)?;
                 let tips = reader.tips()?;
                 Some(Repository { reader, tips })
             };
@@ -63,8 +64,14 @@ fn work_on(branch: &TaskBranch, tip: &str, reader: &Reader) -> BranchWork {
 
 /// Notes what git says now of the branches in `work`, leaving unread what it has not answered by `until`.
 pub fn read_branches(work: &mut WorkSince, until: Instant) {
+    read_with(work, until, None);
+}
+
+/// Does what [`read_branches`] does, with the user's git settings in the file given, if one is.
+fn read_with(work: &mut WorkSince, until: Instant, user_settings: Option<&Path>) {
     let mut repositories = Repositories {
         until,
+        user_settings,
         opened: HashMap::new(),
     };
     for queue in &mut work.queues {
@@ -191,11 +198,17 @@ mod tests {
         }
 
         fn read(&self) -> BranchWork {
+            self.read_as(None)
+        }
+
+        /// Reads the worker's branch with the user's settings in `user_settings`, if given.
+        fn read_as(&self, user_settings: Option<&Path>) -> BranchWork {
             let mut work = WorkSince {
                 tasks: vec![task(&self.main, "w", &self.base)],
                 queues: Vec::new(),
             };
-            read_branches(&mut work, Instant::now() + Duration::from_secs(60));
+            let until = Instant::now() + Duration::from_secs(60);
+            read_with(&mut work, until, user_settings);
             assert!(!self.mark().exists(), "a program of the repository ran");
             work.tasks[0].branch.as_ref().expect("branch").work
         }
@@ -332,14 +345,7 @@ mod tests {
         planted.plant(&planted.main, "alias.config");
         planted.write("a.log", "x\n");
         assert_eq!(planted.read(), BranchWork::Uncommitted);
-        let before = std::env::var_os("GIT_CONFIG_GLOBAL");
-        std::env::set_var("GIT_CONFIG_GLOBAL", &users);
-        let read = planted.read();
-        match before {
-            Some(before) => std::env::set_var("GIT_CONFIG_GLOBAL", before),
-            None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
-        }
-        assert_eq!(read, BranchWork::Empty);
+        assert_eq!(planted.read_as(Some(&users)), BranchWork::Empty);
     }
 
     #[test]

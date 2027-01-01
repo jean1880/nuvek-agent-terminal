@@ -21,13 +21,27 @@ for a in "$@"; do
   prev=$a
 done
 list=$(printf '%s\n' "$tools" | tr ',' '\n' | grep -vx '<dropped tool>' | sed 's/.*/"&"/' | paste -sd, -)
+say() { echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":'"$1"'}}'; }
+refuse() { echo '{"type":"control_response","response":{"subtype":"error","request_id":"'"$id"'","error":"'"$1"'"}}'; }
 while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  asked=$(printf '%s' "$line" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p')
   case "$line" in
   *'"<gone request>"'*)
     echo '{"type":"control_response","response":{"subtype":"error","request_id":"'"$id"'","error":"Unsupported control request subtype","error_code":"unsupported_request"}}' ;;
-  *control_request*)
-    echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"account":{"tokenSource":"<token source>"},"models":[{"value":"m","displayName":"M","supportedEffortLevels":["low","high"]}]}}}' ;;
+  *'"initialize"'*) say '{"account":{"tokenSource":"<token source>"},"models":[{"value":"m","displayName":"M","supportedEffortLevels":["low","high"]}]}' ;;
+  *'"mcp_status"'*) say '{"mcpServers":[{"name":"agent_terminal","status":"failed"}]}' ;;
+  *'"mcp_toggle"'*) refuse 'Connection closed' ;;
+  *'"mcp_reconnect"'*) refuse 'Connection closed' ;;
+  *'"get_settings"'*) say '{"effective":{}}' ;;
+  *'"list_models"'*) say '{"models":[{"value":"m"}]}' ;;
+  *'"file_suggestions"'*) say '{"suggestions":[]}' ;;
+  *'"get_context_usage"'*) say '{"totalTokens":1,"maxTokens":2,"categories":[]}' ;;
+  *'"get_usage"'*) say '{"rate_limits":null}' ;;
+  *'"get_task_output"'*) refuse 'get_task_output: no shell or Monitor task with that task_id in this session' ;;
+  *'"set_permission_mode"'*) say '{"mode":"'"$asked"'"}' ;;
+  *'"set_model"'*) say '{"model":"m"}' ;;
+  *'"interrupt"'*) say '{"still_queued":[]}' ;;
   *)
     echo '{"type":"system","subtype":"init","session_id":"s","cwd":"/","model":"m","tools":['"$list"'],"mcp_servers":[{"name":"agent_terminal","status":"failed"}],"permissionMode":"'"$mode"'","claude_code_version":"9.9.9"}' ;;
   esac
@@ -52,8 +66,8 @@ while read -r line; do
   *'"thread/start"'*) echo '{"id":'"$id"',"result":{"thread":{"id":"t"},"model":"m","cwd":"/"}}' ;;
   *'"model/list"'*) echo '{"id":'"$id"',"result":{"data":[{"id":"m","model":"m","displayName":"M","supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low","hidden":false,"isDefault":true}]}}' ;;
   *'"account/read"'*) echo '{"id":'"$id"',"result":{"account":null,"requiresOpenaiAuth":true}}' ;;
-  *'"account/rateLimits/read"'*) echo '{"id":'"$id"',"error":{"code":1,"message":"sign in"}}' ;;
-  *) echo '{"id":'"$id"',"result":{}}' ;;
+  *'"account/rateLimits/read"'*) echo '{"id":'"$id"',"error":{"code":-32600,"message":"codex account authentication required to read rate limits"}}' ;;
+  *) echo '{"id":'"$id"',"result":{"userAgent":"codex"}}' ;;
   esac
 done
 "#;
@@ -174,7 +188,7 @@ fn a_removed_claude_option_and_request_are_named() {
     let report = claude(&[("<gone request>", "get_usage")]);
     assert!(mismatches(&report)
         .iter()
-        .any(|m| m.contains("the request get_usage is gone")));
+        .any(|m| m.contains("the request get_usage is gone or changed")));
 }
 
 #[test]
@@ -287,4 +301,161 @@ fn every_control_of_the_app_is_asked() {
     };
     let asked: Vec<i32> = claude::controls().iter().map(position).collect();
     assert_eq!(asked, (0..9).collect::<Vec<_>>());
+}
+
+/// Returns the reasons a report gives for what it could not check.
+fn unchecked(report: &Report) -> Vec<&str> {
+    report
+        .troubles
+        .iter()
+        .filter_map(|t| match t {
+            Trouble::Unchecked(what) => Some(what.as_str()),
+            Trouble::Mismatch(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_or_changed_answer_to_a_claude_request_is_a_mismatch() {
+    for (request, answer) in [
+        (
+            "mcp_status",
+            r#"{"mcpServers":[{"name":"agent_terminal","status":"failed"}]}"#,
+        ),
+        ("get_settings", r#"{"effective":{}}"#),
+        ("list_models", r#"{"models":[{"value":"m"}]}"#),
+        ("file_suggestions", r#"{"suggestions":[]}"#),
+        (
+            "get_context_usage",
+            r#"{"totalTokens":1,"maxTokens":2,"categories":[]}"#,
+        ),
+        ("get_usage", r#"{"rate_limits":null}"#),
+        ("set_permission_mode", r#"{"mode":"'"$asked"'"}"#),
+        ("set_model", r#"{"model":"m"}"#),
+        ("interrupt", r#"{"still_queued":[]}"#),
+    ] {
+        for other in ["{}", "null", r#"{"renamed":[]}"#] {
+            let report = claude(&[(&format!("say '{answer}'"), &format!("say '{other}'"))]);
+            let wanted = format!("{request} answers in a shape the app does not read: {other}");
+            assert!(mismatches(&report).contains(&wanted.as_str()), "{report:?}");
+            assert_eq!(report.verdict(), Verdict::Mismatch);
+        }
+    }
+}
+
+#[test]
+fn a_claude_refusal_passes_only_when_it_is_listed() {
+    let task = "get_task_output: no shell or Monitor task with that task_id in this session";
+    for (request, refusal) in [
+        ("mcp_toggle", "Connection closed"),
+        ("get_task_output", task),
+    ] {
+        let arm = format!("*'\"{request}\"'*) refuse '{refusal}'");
+        let changed = |answer: &str| claude(&[(&arm, &format!("*'\"{request}\"'*) {answer}"))]);
+        let report = changed("refuse 'Something else went wrong'");
+        assert_eq!(mismatches(&report), Vec::<&str>::new());
+        assert!(unchecked(&report)[0].starts_with(&format!("{request} is refused for a reason")));
+        assert_eq!(report.verdict(), Verdict::Unchecked);
+
+        let report = changed("refuse 'No such control: not found'");
+        assert!(mismatches(&report)[0].contains(&format!("{request} is gone or changed")));
+
+        let report = changed("say '{}'");
+        assert!(unchecked(&report)[0].starts_with(&format!("{request} succeeds where")));
+        assert_eq!(report.verdict(), Verdict::Unchecked);
+    }
+    let report = claude(&[("say '{\"still_queued\":[]}'", "refuse 'No turn is running'")]);
+    assert_eq!(report.verdict(), Verdict::Unchecked);
+}
+
+#[test]
+fn a_codex_answer_that_is_not_the_signed_out_refusal_is_not_a_pass() {
+    let refusal =
+        r#"{"code":-32600,"message":"codex account authentication required to read rate limits"}"#;
+    let limits = format!(r#""error":{refusal}"#);
+    let run = |changes: &[(&str, &str)]| {
+        run(Agent::Codex, CODEX, changes, |dir| {
+            write_schema(dir, |_| true, &json!({}))
+        })
+    };
+    for (answer, verdict) in [
+        (r#""nothing":0"#, Verdict::Mismatch),
+        (r#""result":{}"#, Verdict::Mismatch),
+        (
+            r#""error":{"code":-32601,"message":"Method not found"}"#,
+            Verdict::Mismatch,
+        ),
+        (
+            r#""error":{"code":-32600,"message":"Invalid request: unknown variant"}"#,
+            Verdict::Mismatch,
+        ),
+        (
+            r#""error":{"code":-32600,"message":"try again later"}"#,
+            Verdict::Unchecked,
+        ),
+    ] {
+        let report = run(&[(&limits, answer)]);
+        assert_eq!(report.verdict(), verdict, "{answer} {report:?}");
+    }
+    for (request, answer) in [
+        ("initialize", r#""result":{"userAgent":"codex"}"#),
+        (
+            "config/read",
+            r#""result":{"config":{"mcp_servers":{}},"layers":[]}"#,
+        ),
+        (
+            "account/read",
+            r#""result":{"account":null,"requiresOpenaiAuth":true}"#,
+        ),
+    ] {
+        let report = run(&[(answer, r#""result":{}"#)]);
+        let wanted = format!("{request} answers in a shape the app does not read: {{}}");
+        assert!(mismatches(&report).contains(&wanted.as_str()), "{report:?}");
+    }
+}
+
+#[test]
+fn a_start_that_root_may_not_use_leaves_the_check_unfinished() {
+    for (as_root, verdict) in [(false, Verdict::Fits), (true, Verdict::Unchecked)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = stand_in(dir.path(), &CLAUDE.replace("<token source>", "none"));
+        let program =
+            Program::new(&path, &dir.path().join("home"), Duration::from_secs(20)).expect("home");
+        let mut report = Report::default();
+        claude::check(&program, VERSION, as_root, &mut report);
+        assert_eq!(report.verdict(), verdict, "{report:?}");
+        assert_eq!(mismatches(&report), Vec::<&str>::new());
+    }
+}
+
+/// Returns whether a process still runs.
+fn runs(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
+}
+
+#[test]
+fn ending_a_program_ends_what_it_started() {
+    for body in [
+        "sleep 300 &\necho \"{\\\"pid\\\":\\\"$!\\\"}\"\nwait",
+        "sleep 300 &\necho \"{\\\"pid\\\":\\\"$!\\\"}\"",
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = stand_in(dir.path(), &format!("#!/bin/sh\n{body}\n"));
+        let program =
+            Program::new(&path, &dir.path().join("home"), Duration::from_secs(20)).expect("home");
+        let mut running = program.start(&[]).expect("start");
+        let deadline = running.deadline();
+        let program::Next::Frame(frame) = running.next(deadline) else {
+            panic!("no pid");
+        };
+        let pid = frame["pid"].as_str().expect("pid");
+        assert!(runs(pid));
+        running.stop();
+        let ended = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !runs(pid)
+        });
+        assert!(ended, "the grandchild outlived the program");
+    }
 }

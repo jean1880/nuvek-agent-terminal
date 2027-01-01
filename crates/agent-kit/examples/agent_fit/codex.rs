@@ -2,14 +2,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use agent_core::adapter::{Action, Adapter, Command, Control, Mode, OpenSession};
 use agent_core::attachment::{AttachmentKind, AttachmentRef, Origin, PromptAttachment};
-use agent_core::catalog::parse_codex_models;
 use agent_core::codex::{probe_reads, CodexAdapter};
 use agent_core::delegation::authority::TaskMode;
 use agent_core::delegation::sandbox::SandboxedCommands;
 use agent_core::event::{Decision, Event};
-use agent_core::quota::codex_signed_out;
 use serde_json::{json, Value};
 
+use crate::answers::judge_codex;
 use crate::program::{Next, Program, Running};
 use crate::protocol::{methods_in, Protocol};
 use crate::report::{readable, Report, Trouble};
@@ -384,12 +383,8 @@ fn check_start(program: &Program, start: &Start, report: &mut Report) -> Result<
         };
         if frame.get("method").is_none() {
             let id = frame.get("id").and_then(Value::as_u64);
-            let method = id.and_then(|id| waiting.remove(&id)).unwrap_or_default();
-            if let Some(error) = frame.get("error") {
-                return Err(Trouble::Mismatch(format!(
-                    "{name}: {method} is refused: {}",
-                    readable(&error.to_string())
-                )));
+            if let Some(method) = id.and_then(|id| waiting.remove(&id)) {
+                judge_codex(&method, &frame)?;
             }
         }
         started |= adapter
@@ -417,19 +412,14 @@ fn check_start(program: &Program, start: &Start, report: &mut Report) -> Result<
                 ))
             }
         };
-        let id = frame.get("id").and_then(Value::as_u64);
-        let Some(method) = id.and_then(|id| waiting.remove(&id)) else {
+        if frame.get("method").is_some() {
             continue;
-        };
-        let result = frame.get("result");
-        match method.as_str() {
-            "model/list" if result.is_none_or(|r| parse_codex_models(r).is_empty()) => {
-                report.mismatch("model/list answers with no model the app can read");
+        }
+        let id = frame.get("id").and_then(Value::as_u64);
+        if let Some(method) = id.and_then(|id| waiting.remove(&id)) {
+            if let Err(trouble) = judge_codex(&method, &frame) {
+                report.trouble(trouble);
             }
-            "account/read" if !result.is_some_and(codex_signed_out) => {
-                report.mismatch("account/read does not say that nobody is signed in");
-            }
-            _ => {}
         }
     }
     Ok(())
@@ -441,6 +431,7 @@ pub fn check(program: &Program, report: &mut Report) {
         [
             "Codex: what its notifications carry once a model answers",
             "Codex: an account's plan and its usage windows",
+            "Codex: resuming a thread, which it saves only once it has a turn",
         ]
         .map(str::to_owned),
     );

@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -32,6 +33,7 @@ enum Line {
 /// A started program whose output is being read.
 pub struct Running {
     child: Child,
+    group: Option<libc::pid_t>,
     stdin: Option<ChildStdin>,
     lines: Receiver<Line>,
     errors: Vec<String>,
@@ -116,6 +118,7 @@ impl Program {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .map_err(|e| failed(e.to_string()))?;
         let (to, lines) = channel();
@@ -126,6 +129,7 @@ impl Program {
             read_lines(err, to, Line::Err);
         }
         Ok(Running {
+            group: libc::pid_t::try_from(child.id()).ok(),
             stdin: child.stdin.take(),
             child,
             lines,
@@ -200,17 +204,17 @@ impl Running {
         std::mem::take(&mut self.errors)
     }
 
+    /// Closes the program's input, gives it a moment to end, then kills its group and reaps it.
     fn end(&mut self) {
         self.stdin = None;
         let deadline = Instant::now() + EXIT_WAIT;
-        while matches!(self.child.try_wait(), Ok(None)) {
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                return;
-            }
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(EXIT_POLL);
         }
+        if let Some(group) = self.group.take() {
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        let _ = self.child.wait();
     }
 }
 

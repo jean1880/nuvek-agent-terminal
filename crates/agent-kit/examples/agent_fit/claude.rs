@@ -16,6 +16,7 @@ use agent_core::event::Event;
 use agent_core::quota::claude_signed_out;
 use serde_json::Value;
 
+use crate::answers::judge_claude;
 use crate::program::{Next, Program, Running};
 use crate::report::{readable, Report, Trouble};
 
@@ -171,7 +172,7 @@ fn refusal(frame: &Value) -> Option<String> {
         .then(|| readable(&response.get("error").unwrap_or(&Value::Null).to_string()))
 }
 
-/// Sends one control line and reports a request the program no longer knows.
+/// Sends one control line, reports an answer the app would not expect, and returns whether one came.
 fn ask(
     running: &mut Running,
     adapter: &mut ClaudeAdapter,
@@ -184,18 +185,8 @@ fn ask(
     running.send(line);
     match wait_for(running, adapter, &mut Vec::new(), |f| answers(f, id)) {
         Next::Frame(frame) => {
-            let unknown = frame
-                .pointer("/response/error_code")
-                .and_then(Value::as_str)
-                == Some("unsupported_request");
-            match refusal(&frame) {
-                Some(why) if unknown || why.to_ascii_lowercase().contains("unsupported") => {
-                    report.mismatch(format!("the request {subtype} is gone: {why}"));
-                }
-                _ if subtype == "list_models" && parse_claude_initialize(&frame).is_empty() => {
-                    report.mismatch("list_models answers with no model the app can read");
-                }
-                _ => {}
+            if let Err(trouble) = judge_claude(&sent, &frame) {
+                report.trouble(trouble);
             }
             true
         }
@@ -252,7 +243,7 @@ fn ask_everything(running: &mut Running, adapter: &mut ClaudeAdapter, report: &m
         }
     }
     if report.raised == before {
-        report.pass(format!("{asked} control requests are known"));
+        report.pass(format!("{asked} control requests get the expected answer"));
     }
 }
 
@@ -412,12 +403,12 @@ fn check_start(
 }
 
 /// Returns whether this process runs as root.
-fn is_root() -> bool {
+pub fn is_root() -> bool {
     std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 
 /// Starts Claude in every way the app does and compares each with the adapter.
-pub fn check(program: &Program, version: &str, report: &mut Report) {
+pub fn check(program: &Program, version: &str, as_root: bool, report: &mut Report) {
     report.outside.extend(
         [
             "Claude: everything after a model answers (messages, thinking, tool use, approvals)",
@@ -464,10 +455,11 @@ pub fn check(program: &Program, version: &str, report: &mut Report) {
         return;
     };
     for start in starts(program, &overlay, model) {
-        if start.open.mode == Mode::Bypass && is_root() {
-            report
-                .outside
-                .push(format!("Claude: {}, which root may not use", start.name));
+        if start.open.mode == Mode::Bypass && as_root {
+            report.trouble(Trouble::Unchecked(format!(
+                "{}: Claude refuses it to root, so run the check as another user",
+                start.name
+            )));
             continue;
         }
         let before = report.raised;

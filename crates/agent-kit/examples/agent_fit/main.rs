@@ -1,3 +1,4 @@
+mod answers;
 mod claude;
 mod codex;
 mod program;
@@ -63,7 +64,7 @@ pub fn check(agent: Agent, program: &Program, expected: &str) -> Report {
     }
     report.pass(format!("--version reports {expected}"));
     match agent {
-        Agent::Claude => claude::check(program, expected, &mut report),
+        Agent::Claude => claude::check(program, expected, claude::is_root(), &mut report),
         Agent::Codex => codex::check(program, &mut report),
     }
     report

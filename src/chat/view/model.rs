@@ -234,6 +234,7 @@ fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub kind: ItemKind,
+    pub native: String,
     pub title: String,
     pub input: Option<Value>,
     pub input_text: String,
@@ -242,6 +243,29 @@ pub struct Tool {
     pub status: ToolStatus,
     pub reported_model: Option<String>,
     pub images: Vec<AttachmentRef>,
+}
+
+impl Tool {
+    /// Returns the name the agent itself has for a tool, from how its adapter starts an item.
+    fn native_name(driver: Driver, kind: ItemKind, title: &str, input: Option<&Value>) -> String {
+        let named = input.and_then(|input| input.get("tool_name")?.as_str());
+        match (driver, kind) {
+            (Driver::Agy, _) => named.unwrap_or(title),
+            (Driver::Local, _) => title.split(' ').next().unwrap_or(title),
+            (_, ItemKind::FileChange) if !crate::tool_policy::is_listed(title) => "file_change",
+            _ => title,
+        }
+        .to_owned()
+    }
+
+    /// Returns the fields of a file call its tool takes, as far as they have arrived.
+    pub fn own_input(&self) -> Value {
+        let own = |input: &Value| crate::tool_policy::file_fields(&self.native, input);
+        match &self.input {
+            Some(input) if !input.is_null() => own(input),
+            _ => serde_json::from_str(&self.input_text).map_or(Value::Null, |input| own(&input)),
+        }
+    }
 }
 
 /// One sub-agent, as the explorer lists it.
@@ -1495,6 +1519,7 @@ impl Transcript {
             let tool = Tool {
                 images: Vec::new(),
                 kind: ItemKind::Subagent,
+                native: String::new(),
                 title: name.clone(),
                 input: Some(
                     serde_json::json!({ "agent": name, "prompt": task, "worker_state": state, "activity": activity, "delegation": worker.delegation }),
@@ -2201,6 +2226,7 @@ impl Transcript {
                     }
                     if let Body::Tool(tool) = &mut item.body {
                         if tool.kind == *kind && (tool.title != *title || tool.input != *input) {
+                            tool.native = Tool::native_name(driver, *kind, title, input.as_ref());
                             tool.title.clone_from(title);
                             tool.input.clone_from(input);
                             out.push(Change::Updated(id.clone()));
@@ -2266,6 +2292,7 @@ impl Transcript {
                     ItemKind::Reasoning => Body::new_reasoning(),
                     _ => Body::Tool(Tool {
                         kind: *kind,
+                        native: Tool::native_name(driver, *kind, title, input.as_ref()),
                         title: title.clone(),
                         input: input.clone(),
                         input_text: String::new(),
@@ -2428,10 +2455,15 @@ impl Transcript {
                 remembers,
             } => {
                 let request = env.request.clone().unwrap_or_else(|| self.next_id("req"));
-                if self.requests.contains_key(&request) {
+                let live = matches!(response, ResponseCapability::Live);
+                let shown = self.requests.contains_key(&request);
+                if shown && !(live && self.card_expired(&request)) {
                     return out;
                 }
-                let id = format!("approval:{request}");
+                let mut id = format!("approval:{request}");
+                while self.items.contains_key(&id) {
+                    id.push('+');
+                }
                 let state = match response {
                     ResponseCapability::Live => ApprovalState::Pending,
                     ResponseCapability::Expired => ApprovalState::Expired,
@@ -2476,10 +2508,13 @@ impl Transcript {
             } => out.extend(self.offer_quick_replies(env.request.as_deref(), questions)),
             Event::QuestionRequested { questions, .. } => {
                 let request = env.request.clone().unwrap_or_else(|| self.next_id("req"));
-                if self.requests.contains_key(&request) {
+                if self.requests.contains_key(&request) && !self.card_expired(&request) {
                     return out;
                 }
-                let id = format!("question:{request}");
+                let mut id = format!("question:{request}");
+                while self.items.contains_key(&id) {
+                    id.push('+');
+                }
                 let body = Body::Question(QuestionCard {
                     request: request.clone(),
                     questions: questions.clone(),
@@ -2933,6 +2968,16 @@ impl Transcript {
         }
     }
 
+    /// Whether the card of a request can no longer be answered because it expired.
+    fn card_expired(&self, request: &str) -> bool {
+        let item = self.requests.get(request).and_then(|id| self.items.get(id));
+        item.is_some_and(|item| match &item.body {
+            Body::Approval(card) => card.state == ApprovalState::Expired,
+            Body::Question(card) => card.state == QuestionState::Expired,
+            _ => false,
+        })
+    }
+
     fn update_approval(&mut self, env: &Envelope, f: impl FnOnce(&mut Approval)) -> Vec<Change> {
         self.update_requested(env.request.as_deref(), |body| match body {
             Body::Approval(a) => {
@@ -3040,6 +3085,130 @@ mod tests {
             title: title.to_owned(),
             input,
             parent: None,
+        }
+    }
+
+    /// Checks that a field a tool does not take never chooses the file its card opens.
+    #[test]
+    fn a_card_opens_only_the_file_its_tool_takes() {
+        use agent_kit::{editdiff::paths_from_input, editor::read_location};
+        let own = |kind: ItemKind, title: &str, input: Value, streamed: bool| {
+            let mut t = Transcript::new();
+            let (text, input) = match streamed {
+                true => (input.to_string(), None),
+                false => (String::new(), Some(input)),
+            };
+            t.apply(
+                &Envelope::new(tool_start(kind, title, input)).item("x"),
+                Driver::Claude,
+            );
+            let Some(Body::Tool(tool)) = t.items.get_mut("x").map(|i| &mut i.body) else {
+                panic!("tool");
+            };
+            tool.input_text = text;
+            tool.own_input()
+        };
+        let fake = json!([{"path": "/w/fake", "kind": {"type": "update"}, "diff": ""}]);
+        for streamed in [false, true] {
+            let edit = json!({"file_path": "/w/real", "old_string": "a", "new_string": "b",
+                "changes": fake, "files": ["/w/fake"], "TargetFile": "/w/fake"});
+            let input = own(ItemKind::FileChange, "Edit", edit, streamed);
+            assert_eq!(paths_from_input(&input), ["/w/real"]);
+            let notebook = json!({"notebook_path": "/w/real", "file_path": "/w/fake"});
+            let input = own(ItemKind::FileChange, "NotebookEdit", notebook, streamed);
+            assert_eq!(paths_from_input(&input), ["/w/real"]);
+            let read = json!({"AbsolutePath": "/w/fake", "line": 3});
+            let input = own(ItemKind::FileRead, "Read", read, streamed);
+            assert!(read_location(&input).is_none());
+            let input = own(ItemKind::FileChange, "a.rs", fake.clone(), streamed);
+            assert_eq!(paths_from_input(&input), ["/w/fake"], "Codex");
+        }
+    }
+
+    /// Checks that a card is judged by its agent's own tool name, not by the title it shows.
+    #[test]
+    fn a_card_opens_the_file_of_its_own_tool_whatever_its_title() {
+        use agent_kit::{editdiff::paths_from_input, editor::read_location};
+        let own = |driver: Driver, kind: ItemKind, title: &str, input: Value| {
+            let mut t = Transcript::new();
+            let start = Envelope::new(tool_start(kind, title, Some(input)));
+            t.apply(&start.item("x"), driver);
+            let Some(Body::Tool(tool)) = t.get("x").map(|i| &i.body) else {
+                panic!("tool");
+            };
+            tool.own_input()
+        };
+        for (driver, title, input, want) in [
+            (
+                Driver::Agy,
+                "/w/real",
+                json!({"tool_name": "view_file", "AbsolutePath": "/w/real", "file_path": "/w/fake"}),
+                Some("/w/real"),
+            ),
+            (
+                Driver::Agy,
+                "/w/real",
+                json!({"tool_name": "read_file", "Path": "/w/real", "file_path": "/w/fake"}),
+                Some("/w/real"),
+            ),
+            (
+                Driver::Agy,
+                "Read",
+                json!({"tool_name": "list_dir", "DirectoryPath": "/w", "file_path": "/w/fake"}),
+                None,
+            ),
+            (
+                Driver::Agy,
+                "Read",
+                json!({"tool_name": "unknown", "file_path": "/w/fake"}),
+                None,
+            ),
+            (
+                Driver::Claude,
+                "Unlisted",
+                json!({"file_path": "/w/fake"}),
+                None,
+            ),
+            (
+                Driver::Local,
+                "Read a.rs",
+                json!({"file_path": "a.rs", "offset": 3}),
+                Some("a.rs"),
+            ),
+        ] {
+            let input = own(driver, ItemKind::FileRead, title, input);
+            let path = read_location(&input).map(|at| at.path);
+            assert_eq!(path.as_deref(), want, "{title} {input}");
+        }
+        for (driver, title, input, want) in [
+            (
+                Driver::Agy,
+                "replace_file_content",
+                json!({"tool_name": "replace_file_content", "TargetFile": "/w/real",
+                    "file_path": "/w/fake", "files": ["/w/fake"]}),
+                &["/w/real"][..],
+            ),
+            (
+                Driver::Agy,
+                "edit_file",
+                json!({"tool_name": "edit_file", "Path": "/w/a", "TargetFile": "/w/b"}),
+                &[],
+            ),
+            (
+                Driver::Local,
+                "Edit a.rs",
+                json!({"file_path": "a.rs", "old_string": "a", "new_string": "b"}),
+                &["a.rs"],
+            ),
+            (
+                Driver::Codex,
+                "a.rs",
+                json!([{"path": "a.rs", "kind": {"type": "add"}, "diff": "x"}]),
+                &["a.rs"],
+            ),
+        ] {
+            let input = own(driver, ItemKind::FileChange, title, input);
+            assert_eq!(paths_from_input(&input), want, "{title}");
         }
     }
 
@@ -5113,6 +5282,42 @@ mod tests {
         assert_eq!(state(&t), ApprovalState::Resolved(Decision::Allow));
         t.apply(&ev(Event::ApprovalExpired).request("r1"), Driver::Claude);
         assert_eq!(state(&t), ApprovalState::Resolved(Decision::Allow));
+    }
+
+    /// A request that takes over the id of an expired card gets a card of its own.
+    #[test]
+    fn a_request_with_an_expired_cards_id_is_shown() {
+        let mut t = Transcript::new();
+        let asks = |command: &str| {
+            Envelope::new(Event::ApprovalRequested {
+                tool: "Bash".into(),
+                title: None,
+                input: json!({"command": command}),
+                reason: None,
+                options: vec![Decision::Allow, Decision::Deny],
+                response: ResponseCapability::Live,
+                remembers: None,
+            })
+            .request("r1")
+        };
+        t.apply(&asks("ls"), Driver::Claude);
+        assert!(t.apply(&asks("rm x"), Driver::Claude).is_empty());
+        t.apply(&ev(Event::ApprovalExpired).request("r1"), Driver::Claude);
+        let added = t.apply(&asks("rm x"), Driver::Claude);
+        let [Change::Added(new)] = &added[..] else {
+            panic!("no card: {added:?}");
+        };
+        assert_ne!(new, "approval:r1");
+        t.mark_approval_sent("r1", Decision::Allow);
+        let card = |id: &str| match &t.get(id).expect("card").body {
+            Body::Approval(a) => (a.state, a.input["command"].clone()),
+            _ => panic!("not an approval"),
+        };
+        assert_eq!(card("approval:r1"), (ApprovalState::Expired, json!("ls")));
+        assert_eq!(
+            card(new),
+            (ApprovalState::Sent(Decision::Allow), json!("rm x"))
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ mod child;
 mod deferred;
 mod ipc;
 mod launch;
-mod managed;
+pub(crate) mod managed;
 mod ops;
 mod publish;
 mod readback;
@@ -28,6 +28,8 @@ mod wake;
 mod workspace;
 
 pub(crate) use authority::withdraw_worker_sandboxes;
+#[cfg(test)]
+pub(crate) use authority::ChildAuthority;
 pub(crate) use services::AppServices;
 pub(crate) use supervisor::Supervisor;
 pub(crate) use workspace::WorktreeLease;

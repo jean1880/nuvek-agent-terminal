@@ -18,6 +18,7 @@ struct TestGate {
     verdict: Box<Judge>,
     rules: Cell<bool>,
     log: RefCell<Vec<String>>,
+    folders: RefCell<Vec<Option<String>>>,
     root_bypass: Cell<bool>,
 }
 
@@ -27,6 +28,7 @@ impl TestGate {
             verdict: Box::new(verdict),
             rules: Cell::new(rules),
             log: RefCell::default(),
+            folders: RefCell::default(),
             root_bypass: Cell::new(false),
         })
     }
@@ -37,8 +39,9 @@ impl TestGate {
 }
 
 impl ApprovalGate for TestGate {
-    fn judge(&self, tool: &str, input: &Value, _cwd: Option<&str>) -> GateVerdict {
+    fn judge(&self, tool: &str, input: &Value, cwd: Option<&str>) -> GateVerdict {
         self.log.borrow_mut().push(format!("judge {tool}"));
+        self.folders.borrow_mut().push(cwd.map(str::to_owned));
         (self.verdict)(tool, input)
     }
 
@@ -385,6 +388,22 @@ fn claude_child_running(
 
 fn stdin_has(ctx: &glib::MainContext, dir: &Path, needle: &str) -> bool {
     pump_until(ctx, 10, || stdin_log(dir).contains(needle))
+}
+
+/// Checks that a folder Claude's model writes into a call never decides where it is judged.
+#[test]
+fn a_folder_in_a_claude_call_is_never_where_it_is_judged() {
+    in_loop(|ctx| {
+        let dir = tempfile::tempdir().expect("dir");
+        let gate = TestGate::defer(false);
+        let (session, _) = claude_child(ctx, dir.path(), Mode::Ask, gate.clone());
+        let edit = json!({"type": "control_request", "request_id": "e1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit", "tool_use_id": "tu-e1",
+            "input": {"file_path": "a", "old_string": "a", "new_string": "b", "cwd": "/w"}}});
+        feed(&session, &edit.to_string());
+        session.respond_approval("e1", Decision::Allow);
+        assert_eq!(*gate.folders.borrow(), [None, None]);
+    });
 }
 
 /// A task starts a turn as a stored `DelegatedMessage`.

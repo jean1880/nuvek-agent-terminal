@@ -1265,6 +1265,88 @@ Architectural mandates, standards, and workflows for this codebase.
   answer keeps the folder only if it is the one the card showed (`decide_as_shown`), and
   "Always allow" keeps one file. `always_allow::tests::session_edit_keeps_its_folder_and_nothing_more`
   proves each of these.
+- **A kept approval covers no program the command does not name**: a session, Always or typed
+  rule matches a `git` command only when the repository it would use is proved harmless
+  (`always_allow/git_settings.rs`). Git itself is asked (`git_probe.rs`): which repository it
+  uses (`rev-parse`), its settings (`config --list --show-scope --show-origin`), and its
+  submodules (`ls-files -s`). Only a git the system owns, in folders only root can change, is
+  started (`trusted_file`), with an environment of its own (`PASSED_ON`); any other git asks and
+  is never run. Each variable that changes what git loads or starts must be the app's own
+  (`git_programs.rs`, `COMPARED`). A question starts nothing (`asking_git_starts_nothing_a_repository_names`
+  proves it for each, so add a new one there), and has one second for the whole check; no answer
+  asks, and neither is one that comes with an `error:` or `fatal:` line an answer (older git lists
+  part of an index and ends well). `ls-files` is never asked where git could fetch what is missing
+  (`may_fetch`). Do not read git's files in its place: an odd one is refused instead. Every setting in the
+  repository, or in a file inside it the user's settings take in, is on an allowlist; no hook the
+  command may run is there, and its populated submodules pass too. A call that checks out files
+  (`CHECKS_OUT`), or a fetch where submodules are set up, needs every nested repository in the
+  work tree to pass; too many files asks. A `.git` file must lead to a repository that leads
+  back, and a kept submodule may lead nowhere else. Anything unknown, unlistable or unreadable
+  asks. Add a key only when it can start no program. The user's global and system settings have
+  an allowlist of their own (`user_keys.rs`) and are judged by value (`Reach::setting_ok`): a
+  program, file or include in the project, or a command line that cannot be read plainly, asks.
+  Judge them, the variables and the search path only once every folder of the project is known
+  (`add_projects`, `Check::judge`): work trees, git folders, linked worktrees, outer
+  repositories. The log names the key that made it ask. The variables are those the agent's
+  process was started with (`AgentProcess::environs`), for `git` and `rg` alike. The check runs
+  on a worker thread, once per request (`HiddenCheck`). The session holds the request,
+  unanswered and unshown, until the result is in (`hold_for_check`); one that ended, was
+  replaced or belongs to a stopped turn or agent is dropped, and a gate without a result for
+  that very command asks. A Stop on any card and every turn end deny what is still held and any
+  Codex permission whose Allow is still being checked, and a
+  request that takes over an id first expires the card shown for it, under the id that card is
+  shown by, and drops what is held for it (`expire_replaced`). An address counts as each thing
+  the user's `insteadOf` and `pushInsteadOf` can make of it (`Check::leads_far`). A user's
+  setting that hands the repository's own text to something that reads it as instructions stays
+  off the list (`rebase.instructionFormat`), and a driver's `%f` or `%P` may only follow a `--`,
+  or stand in one of Git LFS's own lines (`driver_text_ok`, `LFS_DRIVERS`). A `.lfsconfig` in the
+  folder or the index asks before a checkout when a
+  Git LFS filter is set up; one that only the fetched or chosen commit holds is not seen.
+  A command must run in the folder it is judged in (`Said`). Only the agent itself says which one
+  (`rule_dirs`, `request_folder`, a decision for each driver): a local agent always runs in the
+  thread's folder, and a folder a model wrote into its call counts for nothing. A call with two
+  different command lines matches no rule, and a card shows no edit or folder from a field the
+  tool does not take (`tool_policy::own_fields`), nor opens a file from one (`Tool::own_input`,
+  by the agent's own tool name, `Tool::native`; a tool without a field list offers no file).
+  The request alone names the tool, only a tool that edits gets an edit preview, and the raw input
+  is hidden only when the card shows all of it (`shown_whole`). Claude's permission request names
+  none, so the adapter has Claude report it before each Bash call (a `PreToolUse` callback,
+  `approval_folder`), and every process is started with `KEEPS_FOLDER`, which takes Claude back to
+  its folder after each command. Codex names the folder in its command
+  requests; one in the arguments of an MCP call counts for nothing. Without a whole folder no
+  kept rule applies to any shell command, and none is offered. For `git` and `rg` a Claude process
+  without that variable, or settings that change it, ask too (`always_allow/claude_folder.rs`):
+  the managed file and its drop-ins, Claude's own folder, and `--settings`. So does any `env`
+  block in the project's `.claude` settings, as Claude hands those variables to its commands. The
+  project's are both settings files in every folder from the thread's and the reported one up, and
+  in the main checkout of a linked worktree and up, more than Claude itself reads
+  (`Folders::above`), and a `--settings` file inside the project. Claude keeps such variables after
+  the block is gone, so the settings are read when the process starts and at each check, and a
+  block that was read counts for the life of that process (`ClaudeSettings`). A file that cannot
+  be read asks until it can be. This keeps the check consistent
+  with what a command really gets; it is not a boundary against the project's settings, which can
+  already run commands through hooks without a card. `rg` is matched only when
+  the file `RIPGREP_CONFIG_PATH` names in the agent's launch environment holds known options
+  alone (`rg_settings.rs`). Known limits: a variable set by a shell start-up file, by the `env`
+  block of the user's own Claude settings, by a hook, or by `shell_environment_policy` in a Codex
+  configuration is not seen, nor one from a project settings file that appears, is loaded and is
+  gone again between two of those reads. The check runs before the
+  command, so a change in between is not seen. Other agents do not run it, so an export
+  (`permissions.toml`, Claude, Antigravity, Codex) holds only rules on an allowlist: plain read
+  programs (`READS`), and a named step of a build tool as an exact command alone (`BUILDERS`, `BUILD_STEPS`,
+  `always_allow/checked_exports.rs`). In the app's own check, behind a launcher (`WRAPPERS`,
+  `SHELLS`) a word with a quote, `\`, `$` or a backtick counts as git or ripgrep, except for a
+  program that takes a script in its own language (`OWN_LANGUAGE`: `awk`, `sed`), where only the
+  names count. A launch cleans the app's own Codex file and asks before it removes earlier
+  entries from files the user also writes, until each has succeeded or the user keeps the
+  entries. Only the subcommands and options in one table match (`always_allow/git_calls.rs`,
+  checked against the installed git; `=` marks one that takes the next word, `?` one that takes
+  only an attached value): a shortened or unlisted option asks, so add one only when it can name
+  no program, no file to write and no other repository. A symbolic or hard link among the files
+  git writes asks, a half-done merge or rebase asks before a transfer or a move of HEAD, and
+  `fetch`, `pull` and `push` need every remote written as an https, ssh or scp-style `[remote]`.
+  A card the check refuses offers neither "Allow for session" nor "Always allow", and its note
+  says why (`always_allow::asks_each_time`).
 - **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
   process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its
   view. How many workers run, how many runs are open, how many starts wait and how deep a tree

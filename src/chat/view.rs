@@ -1865,13 +1865,9 @@ impl Inner {
         let model::Body::Tool(tool) = &item.body else {
             return None;
         };
-        let input = match &tool.input {
-            Some(v) if !v.is_null() => v.clone(),
-            _ => serde_json::from_str(&tool.input_text).unwrap_or(serde_json::Value::Null),
-        };
         Some(DiffAsk {
             item: id.to_owned(),
-            input,
+            input: tool.own_input(),
         })
     }
 
@@ -2555,6 +2551,7 @@ pub(crate) mod tests {
             Body::new_reasoning(),
             Body::Tool(model::Tool {
                 kind: agent_core::event::ItemKind::Command,
+                native: "command_execution".into(),
                 title: "cargo test".into(),
                 input: None,
                 input_text: String::new(),

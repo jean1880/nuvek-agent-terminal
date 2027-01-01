@@ -13,7 +13,7 @@ static NOTICED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static TEST_PATHS: std::cell::RefCell<(PathBuf, PathBuf)> = std::cell::RefCell::new((
+    pub(crate) static TEST_PATHS: std::cell::RefCell<(PathBuf, PathBuf)> = std::cell::RefCell::new((
         PathBuf::from("/nonexistent/agent-terminal-test/managed-settings.json"),
         PathBuf::from("/nonexistent/agent-terminal-test/managed-settings.d"),
     ));
@@ -31,6 +31,35 @@ fn paths() -> (PathBuf, PathBuf) {
             PathBuf::from(agent_core::delegation::sandbox::CLAUDE_MANAGED_SETTINGS_DIR),
         )
     }
+}
+
+/// Lists the settings documents in the managed folder `dir`, in order, or says why it cannot.
+fn drop_ins(dir: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("cannot be read"),
+    };
+    let mut documents = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|_| "cannot be read")?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            documents.push(path);
+            if documents.len() > MAX_DROP_INS {
+                return Err("too many documents");
+            }
+        }
+    }
+    documents.sort();
+    Ok(documents)
+}
+
+/// Lists every file that may hold managed Claude settings, or `None` when that is not known.
+pub(crate) fn claude_managed_files() -> Option<Vec<PathBuf>> {
+    let (file, dir) = paths();
+    let mut files = drop_ins(&dir).ok()?;
+    files.insert(0, file);
+    Some(files)
 }
 
 /// Why the managed settings could loosen a plan worker's read-only sandbox, or `None`.
@@ -55,29 +84,11 @@ pub(super) fn claude_managed_block_at(file: &Path, dir: &Path) -> Option<String>
     if let Some(why) = judge(file) {
         return Some(why);
     }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(format!("{}: cannot be read", label(dir))),
+    let why = match drop_ins(dir) {
+        Ok(documents) => documents.iter().find_map(|path| judge(path))?,
+        Err(why) => return Some(format!("{}: {why}", label(dir))),
     };
-    let mut documents = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return Some(format!("{}: cannot be read", label(dir)));
-        };
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "json") {
-            documents.push(path);
-            if documents.len() > MAX_DROP_INS {
-                return Some(format!("{}: too many documents", label(dir)));
-            }
-        }
-    }
-    documents.sort();
-    documents
-        .iter()
-        .find_map(|path| judge(path))
-        .map(|why| format!("{}/{why}", label(dir)))
+    Some(format!("{}/{why}", label(dir)))
 }
 
 /// Reads the machine's managed settings, keeps the verdict and returns it.

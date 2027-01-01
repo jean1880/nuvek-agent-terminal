@@ -618,6 +618,50 @@ impl AgentTerminalWindow {
         )
     }
 
+    /// Asks, until it is answered, whether to remove rules earlier versions may have exported.
+    pub(super) fn review_earlier_exports(&self) {
+        use crate::always_allow;
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(path) = always_allow::path().filter(|p| !always_allow::exports_reviewed(p)) else {
+            return;
+        };
+        if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let sources = self.permission_sources();
+        let codex_inputs = self.codex_inputs();
+        let obj = self.obj().downgrade();
+        glib::spawn_future_local(async move {
+            let codex = codex_target(codex_inputs).await;
+            let store = path.clone();
+            let find = move || always_allow::review_earlier_exports(&store, codex, None, &sources);
+            let Ok(Some(found)) = gtk4::gio::spawn_blocking(find).await else {
+                return;
+            };
+            let Some(window) = obj.upgrade() else { return };
+            let dialog = earlier_exports_dialog(&found.question());
+            let answer = dialog.choose_future(Some(&window)).await;
+            if answer == "keep" {
+                always_allow::keep_earlier_exports(&path);
+            }
+            if answer != "remove" {
+                return;
+            }
+            match gtk4::gio::spawn_blocking(move || found.remove(&path)).await {
+                Ok(left) if left.is_empty() => window.imp().show_toast("The entries were removed"),
+                Ok(left) => super::present_message(
+                    &window,
+                    "Remove These Entries by Hand",
+                    &format!(
+                        "They could not be removed from these files:\n\n{}",
+                        left.join("\n\n")
+                    ),
+                ),
+                Err(_) => window.imp().show_toast("The removal did not finish"),
+            }
+        });
+    }
+
     /// Runs a rules-store `job` on a worker thread.
     fn rules_job<T: Send + 'static>(
         job: impl FnOnce() -> T + Send + 'static,
@@ -2406,6 +2450,20 @@ fn export_confirmation(warning: &str) -> adw::AlertDialog {
     )
 }
 
+/// The question about entries earlier versions may have exported; closing it is no answer.
+fn earlier_exports_dialog(question: &str) -> adw::AlertDialog {
+    let dialog = confirm_dialog(
+        "Remove earlier exported rules?",
+        question,
+        ("keep", "Keep"),
+        ("remove", "Remove"),
+        adw::ResponseAppearance::Destructive,
+        false,
+    );
+    dialog.set_close_response("later");
+    dialog
+}
+
 const EXPORT_CONFIRMED: &str = "export-confirmed";
 
 /// Export writes standing grants outside agent-terminal.
@@ -3292,6 +3350,7 @@ pub(super) mod tests {
                 workspace: std::path::Path::new("/w"),
                 cwd: Some("/w"),
                 home: None,
+                hidden: crate::always_allow::Hidden::Unchecked,
             };
             let rule = Rule::new("*", "Bash", "ls -la")
                 .and_then(|r| r.complete(&c))

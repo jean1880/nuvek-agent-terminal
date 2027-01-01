@@ -8,6 +8,20 @@ use agent_core::shell_words::{basename, is_assignment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod checked_exports;
+mod claude_folder;
+mod git_calls;
+mod git_probe;
+mod git_programs;
+mod git_settings;
+mod hidden_check;
+mod rg_settings;
+mod user_keys;
+
+pub use checked_exports::{exports_reviewed, keep_earlier_exports, review_earlier_exports};
+pub use claude_folder::{ClaudeSettings, Said};
+pub use hidden_check::{Checked, Hidden, HiddenCheck};
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const FILE_NAME: &str = "approval-rules.json";
 
@@ -192,11 +206,94 @@ const SHELLS: &[&str] = &[
 ];
 
 const WRAPPERS: &[&str] = &[
-    "node", "nodejs", "ruby", "perl", "php", "lua", "deno", "bun", "npx", "tsx", "ts-node", "env",
-    "sudo", "doas", "su", "builtin", "command", "eval", "exec", "source", ".", "xargs", "parallel",
-    "watch", "timeout", "nice", "nohup", "flock", "ionice", "chrt", "taskset", "setsid", "stdbuf",
-    "strace", "ltrace", "gdb", "valgrind", "busybox", "time", "ssh", "scp", "rsync", "awk", "gawk",
+    "node",
+    "nodejs",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "deno",
+    "bun",
+    "npx",
+    "tsx",
+    "ts-node",
+    "env",
+    "sudo",
+    "doas",
+    "su",
+    "builtin",
+    "command",
+    "eval",
+    "exec",
+    "source",
+    ".",
+    "xargs",
+    "parallel",
+    "watch",
+    "timeout",
+    "nice",
+    "nohup",
+    "flock",
+    "ionice",
+    "chrt",
+    "taskset",
+    "setsid",
+    "stdbuf",
+    "strace",
+    "ltrace",
+    "gdb",
+    "valgrind",
+    "busybox",
+    "time",
+    "ssh",
+    "scp",
+    "rsync",
+    "awk",
+    "gawk",
     "sed",
+    "bwrap",
+    "systemd-run",
+    "runuser",
+    "pkexec",
+    "rlwrap",
+    "script",
+    "unshare",
+    "nsenter",
+    "chroot",
+    "setpriv",
+    "python",
+    "python3",
+    "eatmydata",
+    "prlimit",
+    "numactl",
+    "fakeroot",
+    "perf",
+    "lldb",
+    "firejail",
+    "flatpak-spawn",
+    "run0",
+    "mawk",
+    "nawk",
+    "original-awk",
+    "tmux",
+    "screen",
+    "zellij",
+    "luajit",
+    "direnv",
+    "expect",
+    "sshpass",
+    "tclsh",
+    "dbus-run-session",
+    "xvfb-run",
+    "catchsegv",
+    "uvx",
+    "pipx",
+    "mosh",
+    "at",
+    "batch",
+    "entr",
+    "watchexec",
+    "hyperfine",
 ];
 
 const RUNNERS: &[&str] = &[
@@ -271,13 +368,17 @@ const PREFIX_GIT: &[&str] = &[
     "rev-parse",
 ];
 
-/// A program that runs its own arguments as code.
-fn runs_its_arguments(word: &str) -> bool {
-    let name = basename(word);
-    word.contains('/')
-        || name.starts_with("python")
+/// Whether the program `name` can start any other.
+fn launches(name: &str) -> bool {
+    name.starts_with("python")
+        || name.starts_with("pypy")
         || SHELLS.contains(&name)
         || WRAPPERS.contains(&name)
+}
+
+/// A program that runs its own arguments as code.
+fn runs_its_arguments(word: &str) -> bool {
+    word.contains('/') || launches(basename(word))
 }
 
 /// A runner, wrapper, interpreter or path-named program.
@@ -870,12 +971,6 @@ fn codex_change_path(input: &Value) -> Option<String> {
     }
 }
 
-fn first_str<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| input.get(*k).and_then(Value::as_str))
-        .filter(|s| !s.trim().is_empty())
-}
-
 impl Action {
     pub fn kind(&self) -> ActionKind {
         match self {
@@ -909,9 +1004,9 @@ impl Action {
         };
         match kind {
             ActionKind::Shell => {
-                first_str(input, &["CommandLine", "command", "cmd"]).map(|c| Self::Shell {
-                    command: c.to_owned(),
-                })
+                let names = ["CommandLine", "command", "cmd"];
+                let command = crate::tool_policy::sole_str(input, &names)?.to_owned();
+                Some(Self::Shell { command })
             }
             ActionKind::Mcp => {
                 if let Some(rest) = tool.strip_prefix("mcp__") {
@@ -951,10 +1046,11 @@ pub struct Context<'a> {
     pub workspace: &'a Path,
     pub cwd: Option<&'a str>,
     pub home: Option<&'a Path>,
+    pub hidden: Hidden<'a>,
 }
 
 /// One request, prepared once for matching against many rules.
-struct Probe {
+struct Probe<'a> {
     local: bool,
     workspace_key: String,
     cwd_key: Option<String>,
@@ -963,9 +1059,11 @@ struct Probe {
     named_path: Option<PathBuf>,
     home: Option<PathBuf>,
     args_contained: bool,
+    ctx: Context<'a>,
+    settled: std::cell::OnceCell<bool>,
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
     fn workspace_key(&self) -> String {
         canonical_or_raw(&self.workspace.to_string_lossy())
     }
@@ -1032,7 +1130,7 @@ impl Context<'_> {
             })
     }
 
-    fn probe(&self, action: &Action) -> Probe {
+    fn probe(&self, action: &Action) -> Probe<'a> {
         let (argv, plain) = match action {
             Action::Shell { command } => {
                 let argv = command_tokens(command);
@@ -1061,8 +1159,64 @@ impl Context<'_> {
             named_path,
             home: self.home.map(Path::to_owned),
             args_contained,
+            ctx: *self,
+            settled: std::cell::OnceCell::new(),
         }
     }
+}
+
+impl Probe<'_> {
+    /// Proves that the command starts no program its words do not name.
+    fn proof(&self) -> Result<(), git_settings::Unproved> {
+        let Some(argv) = self.argv.as_deref() else {
+            return Ok(());
+        };
+        match argv.first().map_or("", |w| basename(w)) {
+            "git" | "rg" => self.ctx.hidden.proof(argv, &self.ctx),
+            _ if checked_exports::may_launch(argv) => {
+                Err(git_settings::Unproved("a program behind a launcher"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the command is proved to start no program its words do not name.
+    fn runs_nothing_hidden(&self) -> bool {
+        *self.settled.get_or_init(|| {
+            let proof = self.proof();
+            if let Err(git_settings::Unproved(why)) = proof {
+                tracing::info!(why, "a kept approval does not cover this command");
+            }
+            proof.is_ok()
+        })
+    }
+}
+
+/// Why no kept approval can cover `action`, in a sentence for its card.
+pub fn asks_each_time(action: &Action, ctx: &Context) -> Option<&'static str> {
+    let probe = ctx.probe(action);
+    let git_settings::Unproved(why) = probe.proof().err()?;
+    let program = probe.argv.as_ref()?.first().map(|w| basename(w))?;
+    Some(match (program, why) {
+        ("rg", _) => "ripgrep's settings file may run a program, so rg asks each time.",
+        ("git", git_settings::RISKY_SETTING | git_settings::RISKY_HOOK) => {
+            "This repository's settings or hooks may run a program, so git asks each time."
+        }
+        ("git", git_settings::RISKY_REMOTE) => {
+            "This may reach a repository that is not an https or ssh remote, so git asks each time."
+        }
+        ("git", git_settings::UNKNOWN_CALL) => {
+            "This git call uses a form that may run a program, so it asks each time."
+        }
+        ("git", why) if why == git_settings::UNTRUSTED_GIT.0 => {
+            "This git is not the one the system installed for everyone, so it asks each time."
+        }
+        ("git", git_settings::UNDER_WAY) => {
+            "A merge, rebase or similar is half done here, so git asks until it is finished."
+        }
+        ("git", _) => "This repository's settings could not be checked, so git asks each time.",
+        _ => "This command may start git or ripgrep through another program, so it asks each time.",
+    })
 }
 
 /// What a rule compares against.
@@ -1439,11 +1593,12 @@ impl Rule {
                 } else if self.workspace != "*" && !probe.args_contained {
                     return false;
                 }
-                if *prefix {
+                let named = if *prefix {
                     tokens.starts_with(argv)
                 } else {
                     tokens == argv
-                }
+                };
+                named && probe.runs_nothing_hidden()
             }
             (Target::Path { path }, Action::Edit { .. } | Action::Read { .. }) => {
                 probe.path.as_deref() == Some(Path::new(path))
@@ -1889,7 +2044,10 @@ impl AlwaysRules {
         sources: &[PathBuf],
         codex: Option<&CodexTarget>,
     ) -> Exported {
-        let mut exported = Exported::default();
+        let mut exported = Exported {
+            withheld: self.withheld().count(),
+            ..Exported::default()
+        };
         if let Some(home) = home_dir(home) {
             for (path, sync) in self.targets(&home, sources) {
                 if path.exists() {
@@ -2013,7 +2171,9 @@ impl AlwaysRules {
     /// Returns the rules an export may write.
     fn exportable(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter(|r| {
-            r.workspace == "*" && matches!(r.target, Target::Argv { .. } | Target::Mcp { .. })
+            r.workspace == "*"
+                && matches!(r.target, Target::Argv { .. } | Target::Mcp { .. })
+                && !checked_exports::needs_check(r)
         })
     }
 
@@ -2022,13 +2182,8 @@ impl AlwaysRules {
         let mut new_content = content;
         let mut added = 0;
         for r in self.exportable() {
-            let (array, entry) = match &r.target {
-                Target::Argv { argv, prefix } => (
-                    if *prefix { "shell" } else { "shell_exact" },
-                    argv_text(argv),
-                ),
-                Target::Mcp { server, tool } => ("mcp", format!("{server}/{tool}")),
-                Target::Path { .. } | Target::Dir { .. } | Target::LocalMcp { .. } => continue,
+            let Some((array, entry)) = checked_exports::toml_entry(r) else {
+                continue;
             };
             let quoted = toml_string(&entry);
             if entry.is_empty() || new_content.contains(&quoted) {
@@ -2096,25 +2251,11 @@ impl AlwaysRules {
     }
 
     fn sync_claude_settings(&self, path: &Path, write: bool) -> std::io::Result<usize> {
-        self.sync_json_allow(path, write, |r| match &r.target {
-            Target::Argv { argv, prefix } if *prefix => {
-                Some(format!("Bash({}:*)", argv_text(argv)))
-            }
-            Target::Argv { argv, .. } => Some(format!("Bash({})", argv_text(argv))),
-            Target::Mcp { server, tool } => Some(format!("mcp__{server}__{tool}")),
-            Target::Path { .. } | Target::Dir { .. } | Target::LocalMcp { .. } => None,
-        })
+        self.sync_json_allow(path, write, checked_exports::claude_entry)
     }
 
     fn sync_agy_settings(&self, path: &Path, write: bool) -> std::io::Result<usize> {
-        self.sync_json_allow(path, write, |r| match &r.target {
-            Target::Argv { argv, prefix: true } => Some(format!("command({})", argv_text(argv))),
-            Target::Mcp { server, tool } => Some(format!("mcp({server}/{tool})")),
-            Target::Argv { .. }
-            | Target::Path { .. }
-            | Target::Dir { .. }
-            | Target::LocalMcp { .. } => None,
-        })
+        self.sync_json_allow(path, write, checked_exports::agy_entry)
     }
 
     /// Imports one entry.
@@ -2782,17 +2923,25 @@ impl CodexExported {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Exported {
     pub added: usize,
+    pub withheld: usize,
     pub codex: Option<CodexExported>,
 }
 
 impl Exported {
     /// What the export toast says.
     pub fn summary(&self) -> String {
-        let others = match self.added {
+        let mut others = match self.added {
             0 => "Agent configurations are already up to date".to_owned(),
             1 => "Exported 1 global rule to agent configurations".to_owned(),
             n => format!("Exported {n} global rules to agent configurations"),
         };
+        if self.withheld > 0 {
+            others.push_str(&format!(
+                "; kept {} rule{} that may start another program here",
+                self.withheld,
+                plural(self.withheld)
+            ));
+        }
         match &self.codex {
             Some(codex) => format!("{others}. {}", codex.summary()),
             None => others,
@@ -2819,8 +2968,9 @@ pub fn export_warning(codex: Option<(&CodexTarget, &CodexPlan)>) -> String {
          Codex's PATH. Codex runs a matching command without asking and outside its sandbox \
          (cat * lets it read files anywhere). Codex follows these rules outside agent-terminal \
          too, in the Codex CLI. Removing a rule here removes it from that file on the next \
-         export; a running Codex session picks up a change only when it restarts. Exact rules \
-         and rules for programs that can run other programs are never written to Codex",
+         export; a running Codex session picks up a change only when it restarts. Only rules \
+         for plain read commands are written to Codex: never an exact rule, a build or test \
+         command, or any other program that may start another",
         plural(n),
         tilde(&target.export_file())
     );
@@ -2849,6 +2999,7 @@ impl AlwaysRules {
             } else if rule.check(Scope::Always).is_err()
                 || program.contains('/')
                 || has_option_checks(program)
+                || checked_exports::needs_check(rule)
             {
                 plan.unsafe_programs += 1;
             } else if !argv.iter().all(|t| codex_rules::plain_token(t)) {
@@ -3147,7 +3298,10 @@ fn with_store_lock<T>(
 
 pub const EXPORT_WARNING: &str = "Export writes your global rules into permissions.toml and into \
     Claude's and Antigravity's own settings files. There they are standing grants that \
-    agent-terminal does not manage: removing a rule here does not remove it there.";
+    agent-terminal does not manage: removing a rule here does not remove it there. Rules for \
+    plain read commands are exported. A build or test command is exported only as that exact \
+    command, with no other arguments, and not to Antigravity, which cannot hold one. The others \
+    stay here, because only agent-terminal checks what they would start.";
 
 /// Returns `s` as a TOML basic string.
 fn toml_string(s: &str) -> String {
@@ -3370,6 +3524,15 @@ pub fn path() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod checked_exports_tests;
+
+#[cfg(test)]
+mod hidden_program_tests;
+
+#[cfg(test)]
+mod repository_tests;
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3399,12 +3562,35 @@ mod tests {
         );
     }
 
+    /// Checks that a call that names two command lines is judged by neither.
+    #[test]
+    fn a_call_with_two_command_lines_is_no_action() {
+        for tool in ["Bash", "run_command", "command_execution"] {
+            for other in ["CommandLine", "cmd", "COMMAND"] {
+                let mut input = serde_json::json!({"command": "make"});
+                input[other] = "ls".into();
+                assert_eq!(Action::of(tool, &input), None, "{tool} {other}");
+            }
+        }
+        let same = serde_json::json!({"command": "ls", "CommandLine": "ls"});
+        assert_eq!(Action::of("Bash", &same), Some(shell("ls")));
+        let agy = serde_json::json!({"CommandLine": "ls", "Cwd": "/w"});
+        assert_eq!(Action::of("run_command", &agy), Some(shell("ls")));
+    }
+
+    /// The variables of an app and of an agent it started unchanged.
+    fn plain_env() -> &'static [(String, String)] {
+        static ENV: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        ENV.get_or_init(|| vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())])
+    }
+
     fn ctx<'a>(driver: &'a str, workspace: &'a Path, cwd: Option<&'a str>) -> Context<'a> {
         Context {
             driver,
             workspace,
             cwd,
             home: None,
+            hidden: Hidden::InPlace(plain_env()),
         }
     }
 
@@ -3600,6 +3786,20 @@ mod tests {
         ] {
             rules.add(Rule::new("*", "run_command", p).complete(&c).expect(p));
         }
+        let unresolved = [
+            "git --upload-pack=./evil fetch",
+            "git -ccore.pager=./evil status",
+            "git -C/tmp status",
+            "git --pager=./evil log",
+            "git -c core.pager=./evil diff",
+            "git -c core.fsmonitor=./evil status",
+            "git --exec-path=/tmp/x status",
+            "git -c alias.st=!sh st",
+            "git -p log",
+            "git --paginate log",
+            "git grep -O./evil x",
+            "git grep --open-files-in-pager=./evil x",
+        ];
         for payload in [
             "git -c core.pager=./evil diff",
             "git -c core.fsmonitor=./evil status",
@@ -3631,7 +3831,7 @@ mod tests {
             let tokens = command_tokens(payload);
             assert_eq!(
                 rules.matches_any(&shell(payload), &c),
-                tokens.is_some(),
+                tokens.is_some() && !unresolved.contains(&payload),
                 "{payload:?}"
             );
             assert!(
@@ -3744,7 +3944,7 @@ mod tests {
         }
         let git = Rule::new("*", "Bash", "git *").complete(&c).expect("git");
         assert!(git.matches(&shell("git branch -D main"), &c));
-        assert!(git.matches(&shell("git remote set-url origin x"), &c));
+        assert!(!git.matches(&shell("git remote set-url origin x"), &c));
         for ok in [
             "git log -p",
             "git diff -p",
@@ -3760,7 +3960,8 @@ mod tests {
             "git -C /tmp log",
             "git log --output=x",
         ] {
-            assert!(git.matches(&shell(runs), &c), "{runs}");
+            let plain = runs == "git -C /tmp log";
+            assert_eq!(git.matches(&shell(runs), &c), plain, "{runs}");
             assert!(!app_reads(runs), "{runs}");
         }
         assert!(exec_option(&argv(&["git", "-c", "x=y", "log", "-p"])).is_some());
@@ -3827,7 +4028,7 @@ mod tests {
             assert!(!app_reads(runs), "{runs}");
             assert_eq!(
                 rules.iter().any(|r| r.matches(&shell(runs), &c)),
-                command_tokens(runs).is_some(),
+                command_tokens(runs).is_some() && !runs.starts_with("git "),
                 "{runs}"
             );
         }
@@ -3947,6 +4148,7 @@ mod tests {
                         workspace: Path::new("/w"),
                         cwd: Some("/w"),
                         home: None,
+                        hidden: Hidden::Unchecked,
                     };
                     let rule = Rule::from_action(&shell(&format!("echo {i}")), &ctx).expect("rule");
                     AlwaysRules::remember(&path, rule)
@@ -4258,6 +4460,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4298,6 +4501,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4425,6 +4629,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -4631,6 +4836,7 @@ mod tests {
             workspace: &ws,
             cwd: Some(&ws_s),
             home: Some(&home),
+            hidden: Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),
@@ -5329,9 +5535,9 @@ mcp = [
 
         let c = ctx("agy", Path::new("/ws"), Some("/ws"));
         rules.add(
-            Rule::new("*", "run_command", "make test*")
+            Rule::new("*", "run_command", "tail -n1*")
                 .complete(&c)
-                .expect("make"),
+                .expect("tail"),
         );
         rules.add(
             Rule::new("*", "call_mcp_tool", "test-mcp/tool")
@@ -5341,7 +5547,7 @@ mcp = [
 
         assert!(rules.sync_permissions_toml(&toml_path, true).expect("toml") > 0);
         let toml = read(&toml_path);
-        assert!(toml.contains("\"make test\""), "{toml}");
+        assert!(toml.contains("\"tail -n1\""), "{toml}");
         assert!(toml.contains("\"test-mcp/tool\""), "{toml}");
         assert!(
             rules
@@ -5350,16 +5556,16 @@ mcp = [
                 > 0
         );
         let claude = read(&claude_path);
-        assert!(claude.contains("Bash(make test:*)"), "{claude}");
+        assert!(claude.contains("Bash(tail -n1:*)"), "{claude}");
         assert!(claude.contains("mcp__test-mcp__tool"), "{claude}");
         assert!(rules.sync_agy_settings(&agy_path, true).expect("agy") > 0);
         let agy = read(&agy_path);
-        assert!(agy.contains("command(make test)"), "{agy}");
+        assert!(agy.contains("command(tail -n1)"), "{agy}");
         assert!(agy.contains("mcp(test-mcp/tool)"), "{agy}");
         assert_eq!(rules.rules.len(), 6, "export never changes the rules");
         let mut back = AlwaysRules::default();
         let imported = back.import_agy_settings(&agy);
-        assert_eq!(imported.skipped, 0, "make test * comes back as written");
+        assert_eq!(imported.skipped, 0, "tail -n1 * comes back as written");
         assert!(back.rules.iter().any(|r| r.kind == ActionKind::Mcp));
     }
 

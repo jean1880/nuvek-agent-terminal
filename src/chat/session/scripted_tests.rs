@@ -1435,6 +1435,241 @@ fn scripted_a_held_permission_card_never_outlives_its_request() {
     });
 }
 
+/// Checks that a permission request that takes over another's id is the one shown.
+#[test]
+fn scripted_a_replaced_permission_request_is_never_the_one_shown() {
+    in_loop(|ctx| {
+        let fixture = Fixture::new();
+        let session = fixture.session();
+        fixture.prompt(&session, "pending");
+        fixture.wait_pending(ctx);
+        let generation = session.inner.generation.get();
+        let feed = |line: &str| session.inner.on_line(generation, line, false);
+        let first = permission_line(&fixture, 903);
+        let other = first.replace("\"network\":{\"enabled\":true}", "\"fileSystem\":{}");
+        assert_ne!(first, other);
+        feed(&first);
+        feed(&other);
+        settle(ctx);
+        assert_eq!(permission_cards(&fixture), 1);
+        let shows = |text: &str| {
+            let cards = session.inner.codex_permissions.borrow();
+            let mut cards = cards.values();
+            let only = cards.next().filter(|_| cards.next().is_none());
+            only.is_some_and(|card| format!("{:?}", card.original.event).contains(text))
+        };
+        assert!(shows("fileSystem"), "the later request");
+        feed(&first);
+        settle(ctx);
+        assert_eq!(permission_cards(&fixture), 2);
+        assert!(shows("network"), "the card on screen was replaced");
+        session.shutdown(false);
+    });
+}
+
+/// Checks that a card shown again after a new check ends when its request id is reused.
+#[test]
+fn scripted_a_card_shown_again_ends_when_its_request_id_is_reused() {
+    in_loop(|ctx| {
+        let fixture = Fixture::new();
+        let session = fixture.session();
+        fixture.prompt(&session, "pending");
+        fixture.wait_pending(ctx);
+        let generation = session.inner.generation.get();
+        let feed = |line: &str| session.inner.on_line(generation, line, false);
+        let ended = |id: &str| {
+            let seen = fixture.seen.borrow();
+            let of_card = |e: &&Envelope| e.request.as_deref() == Some(id);
+            let mut of_card = seen.iter().filter(of_card);
+            of_card.any(|e| e.event == Event::ApprovalExpired)
+        };
+        let network = permission_line(&fixture, 904);
+        let build = json!({"fileSystem": {"write": [fixture.dir.path().join("build")]}});
+        let writes = network.replace("{\"network\":{\"enabled\":true}}", &build.to_string());
+        assert_ne!(network, writes);
+        feed(&writes);
+        let (first, ..) = fixture.wait_card(ctx);
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), fixture.dir.path().join("build")).expect("link");
+        session.respond_approval(&first, Decision::Allow);
+        fixture.wait(ctx, "the card shown again", || {
+            permission_card(&fixture.seen).is_some_and(|(id, ..)| id != first)
+        });
+        let (again, ..) = permission_card(&fixture.seen).expect("card");
+
+        feed(&network);
+        assert!(ended(&again), "the card on screen was replaced");
+        session.respond_approval(&again, Decision::Allow);
+        session.respond_approval(&first, Decision::Allow);
+        settle(ctx);
+        assert!(fixture.results().is_empty(), "nothing was sent");
+        assert_eq!(permission_cards(&fixture), 3);
+
+        fixture.seen.borrow_mut().clear();
+        feed(&writes);
+        assert!(ended(&first), "the third request took the id over again");
+        session.respond_approval(&first, Decision::Allow);
+        settle(ctx);
+        assert!(fixture.results().is_empty(), "nothing was sent");
+        assert_eq!(permission_cards(&fixture), 1);
+        session.shutdown(false);
+    });
+}
+
+/// Checks that an answer still being checked never reaches a request that took the id over.
+#[test]
+fn scripted_an_answer_under_check_never_reaches_the_next_request() {
+    in_loop(|ctx| {
+        let fixture = Fixture::new();
+        let session = fixture.session();
+        fixture.prompt(&session, "pending");
+        fixture.wait_pending(ctx);
+        let generation = session.inner.generation.get();
+        let feed = |line: &str| session.inner.on_line(generation, line, false);
+        let first = permission_line(&fixture, 905);
+        feed(&first);
+        let (card, ..) = fixture.wait_card(ctx);
+        session.respond_approval(&card, Decision::Allow);
+        let env = session.inner.codex_permissions.borrow()[&card].clone();
+        session.inner.codex_permissions.borrow_mut().remove(&card);
+        let verdict = Some(env.verdict.clone());
+        session
+            .inner
+            .show_codex_permissions(&env.original, &card, verdict, None);
+        settle(ctx);
+        assert!(fixture.results().is_empty(), "nothing was sent");
+        session.shutdown(false);
+    });
+}
+
+/// Checks that a permission check never answers a later request with the same id and input.
+#[test]
+fn scripted_a_permission_check_answers_only_its_own_request() {
+    in_loop(|ctx| {
+        let fixture = Fixture::new();
+        let session = fixture.session();
+        fixture.prompt(&session, "pending");
+        fixture.wait_pending(ctx);
+        let inner = &session.inner;
+        let generation = inner.generation.get();
+        let build = json!({"fileSystem": {"write": [fixture.dir.path().join("build")]}});
+        let line = permission_line(&fixture, 907)
+            .replace("{\"network\":{\"enabled\":true}}", &build.to_string());
+        inner.on_line(generation, &line, false);
+        let (card, options, _) = fixture.wait_card(ctx);
+        assert!(options.contains(&Decision::AllowForSession));
+        let asked = inner.codex_permissions.borrow()[&card].original.clone();
+        let end = || inner.emit(Envelope::new(Event::ApprovalExpired).request(card.as_str()));
+        end();
+        fixture.seen.borrow_mut().clear();
+
+        inner.dispatch_envelopes(generation, vec![asked.clone()]);
+        while ctx.iteration(false) {}
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        end();
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), fixture.dir.path().join("build")).expect("link");
+        inner.dispatch_envelopes(generation, vec![asked]);
+        let (_, options, _) = fixture.wait_card(ctx);
+        assert!(
+            !options.contains(&Decision::AllowForSession),
+            "judged as the disk is now"
+        );
+        session.shutdown(false);
+    });
+}
+
+/// Checks that a stop or a turn's end cancels an Allow that is still being checked.
+#[test]
+fn scripted_a_stop_cancels_an_answer_under_check() {
+    in_loop(|ctx| {
+        for stop in [true, false] {
+            let fixture = Fixture::new();
+            let session = fixture.session();
+            fixture.prompt(&session, "pending");
+            fixture.wait_pending(ctx);
+            let inner = &session.inner;
+            let generation = inner.generation.get();
+            inner.on_line(generation, &permission_line(&fixture, 908), false);
+            let (card, ..) = fixture.wait_card(ctx);
+            session.respond_approval(&card, Decision::AllowForSession);
+            assert!(inner.codex_permissions.borrow()[&card].checking);
+            if stop {
+                inner.command(Command::Interrupt);
+            } else {
+                let ended = Envelope::new(Event::TurnCompleted {
+                    state: TurnState::Completed,
+                    usage: None,
+                    cost_usd: None,
+                    error: None,
+                    model: None,
+                    billing: None,
+                });
+                inner.dispatch_envelopes(generation, vec![ended]);
+            }
+            settle(ctx);
+            assert!(inner.codex_grants.borrow().is_empty(), "stop: {stop}");
+            assert!(inner.codex_permissions.borrow().is_empty());
+            let granted = fixture.results().iter().any(|r| r["scope"] == "session");
+            assert!(!granted, "{:?}", fixture.results());
+            assert!(!fixture.seen.borrow().iter().any(|e| {
+                matches!(
+                    e.event,
+                    Event::ApprovalResolved {
+                        decision: Decision::Allow | Decision::AllowForSession
+                    }
+                )
+            }));
+            session.shutdown(false);
+        }
+    });
+}
+
+/// Checks that a question, a stop and a turn's end each end a permission request still held.
+#[test]
+fn scripted_a_held_permission_request_ends_with_its_id_or_turn() {
+    in_loop(|ctx| {
+        let question = Event::QuestionRequested {
+            questions: Vec::new(),
+            source: agent_core::event::QuestionSource::Agent,
+        };
+        let ended = Envelope::new(Event::TurnCompleted {
+            state: TurnState::Completed,
+            usage: None,
+            cost_usd: None,
+            error: None,
+            model: None,
+            billing: None,
+        });
+        for how in ["question", "stop", "end"] {
+            let fixture = Fixture::new();
+            let session = fixture.session();
+            fixture.prompt(&session, "pending");
+            fixture.wait_pending(ctx);
+            let inner = &session.inner;
+            let generation = inner.generation.get();
+            inner.on_line(generation, &permission_line(&fixture, 906), false);
+            assert_eq!(inner.held_permissions.borrow().len(), 1);
+            let held = inner.held_permissions.borrow().keys().next().cloned();
+            let asked = Envelope {
+                request: held,
+                ..Envelope::new(question.clone())
+            };
+            match how {
+                "question" => inner.dispatch_envelopes(generation, vec![asked]),
+                "stop" => {
+                    inner.command(Command::Interrupt);
+                }
+                _ => inner.dispatch_envelopes(generation, vec![ended.clone()]),
+            }
+            assert!(inner.held_permissions.borrow().is_empty(), "{how}");
+            settle(ctx);
+            assert_eq!(permission_cards(&fixture), 0, "{how}");
+            session.shutdown(false);
+        }
+    });
+}
+
 /// Checks that a request that changed while waiting is shown again, not sent.
 #[test]
 fn scripted_a_request_that_changed_while_waiting_is_shown_again_not_sent() {

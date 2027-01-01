@@ -236,6 +236,10 @@ impl Inner {
                 "a permission is being checked",
             ),
             (
+                !self.held_checks.borrow().is_empty(),
+                "a command is being checked",
+            ),
+            (
                 self.pending_model.borrow().is_some(),
                 "a model change is pending",
             ),
@@ -384,8 +388,14 @@ impl Inner {
             self.open_approvals.borrow_mut().clear();
             return;
         }
-        let held: Vec<String> = self.held_permissions.borrow_mut().drain().collect();
-        for wire in held {
+        let held: Vec<String> = self
+            .held_permissions
+            .borrow_mut()
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        let checks = std::mem::take(&mut *self.held_checks.borrow_mut());
+        for wire in held.into_iter().chain(checks.into_keys()) {
             self.deny_request(wire, message.as_str());
         }
         let open: Vec<String> = self.open_approvals.borrow().clone();

@@ -67,6 +67,100 @@ fn matching_args<'a>(
     })
 }
 
+/// Returns the fields a tool takes, or `None` for one that is not listed.
+fn taken_fields(tool: &str, input: &Value) -> Option<&'static [&'static str]> {
+    let agy = |own: &str| input.get(own).is_some();
+    Some(match tool {
+        "Bash" => &["command", "description"],
+        "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
+        "Write" | "write_file" => &["file_path", "content"],
+        "MultiEdit" => &["file_path", "edits"],
+        "NotebookEdit" => &["notebook_path", "new_source", "cell_id", "edit_mode"],
+        "Read" => &["file_path", "offset", "limit", "pages"],
+        "Grep" => &["pattern", "path", "glob", "type", "output_mode"],
+        "Glob" => &["pattern", "path"],
+        "WebFetch" => &["url", "prompt"],
+        "WebSearch" => &["query", "allowed_domains", "blocked_domains"],
+        "run_command" if agy("CommandLine") => &["CommandLine", "Cwd", "description"],
+        "run_command" => &["command", "timeout_secs", "description"],
+        "view_file" => &["AbsolutePath", "StartLine", "EndLine"],
+        "read_file" if agy("Path") => &["Path", "StartLine", "EndLine"],
+        "read_file" => &["file_path", "offset", "limit"],
+        "edit_file" if !agy("Path") && !agy("TargetFile") => {
+            &["file_path", "old_string", "new_string", "replace_all"]
+        }
+        "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file"
+        | "edit_file"
+        | "sed_file"
+        | "notebook_edit" => &[
+            "TargetFile",
+            "Path",
+            "TargetContent",
+            "ReplacementContent",
+            "ReplacementChunks",
+            "CodeContent",
+            "StartLine",
+            "EndLine",
+        ],
+        "list_dir" if agy("DirectoryPath") => &["DirectoryPath"],
+        "list_dir" => &["path"],
+        "grep_search" => &["SearchPath", "Query", "Includes"],
+        "find_by_name" => &["SearchDirectory", "Pattern"],
+        _ => return None,
+    })
+}
+
+/// Returns whether the fields a tool takes are known.
+pub(crate) fn is_listed(tool: &str) -> bool {
+    taken_fields(tool, &Value::Null).is_some()
+}
+
+/// Returns a call's input without the fields its tool does not take.
+pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
+    if matches!(tool, "command_execution" | "file_change") {
+        return input.clone();
+    }
+    let taken = taken_fields(tool, input);
+    let mut own = input.clone();
+    if let Some(fields) = own.as_object_mut() {
+        fields.retain(|name, _| match taken {
+            None => {
+                !matches!(name.as_str(), "changes" | "commandActions")
+                    && (name != "tool_name" || tool == "call_mcp_tool")
+            }
+            Some(taken) => taken.contains(&name.as_str()),
+        });
+    }
+    own
+}
+
+/// Returns the fields of a call that names one file, or nothing when it names none or several.
+pub(crate) fn file_fields(tool: &str, input: &Value) -> Value {
+    if tool == "file_change" {
+        return input.clone();
+    }
+    let own = own_fields(tool, input);
+    let listed = taken_fields(tool, input).is_some();
+    if listed && sole_str(&own, &TARGET_KEYS).is_some() {
+        own
+    } else {
+        Value::Null
+    }
+}
+
+/// Returns the file edits an approval card may show for a call.
+pub(crate) fn shown_edits(tool: &str, input: &Value) -> Vec<agent_kit::editdiff::FileEdit> {
+    use crate::always_allow::ActionKind;
+    match ActionKind::of_tool(tool) {
+        Some(ActionKind::Edit) => {
+            agent_kit::editdiff::preview_from_input(&file_fields(tool, input))
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Returns the one text every matching argument carries, if they agree.
 pub(crate) fn sole_str<'a>(args: &'a Value, names: &'a [&'a str]) -> Option<&'a str> {
     let mut found = None;
@@ -459,6 +553,48 @@ mod tests {
         assert!(!read_auto_matchable(&ws.join("config"), &ws, Some(&home)));
     }
 
+    /// Checks that a field a tool does not take never decides what its card shows as an edit.
+    #[test]
+    fn a_field_a_tool_does_not_take_is_never_shown_as_its_edit() {
+        let paths = |tool: &str, input: serde_json::Value| -> Vec<String> {
+            let edits = shown_edits(tool, &input);
+            edits.into_iter().map(|e| e.path).collect()
+        };
+        let fake = serde_json::json!([{"path": "/w/fake", "kind": {"type": "update"},
+            "diff": "@@ -1 +1 @@\n-a\n+b\n"}]);
+        assert_eq!(
+            paths("file_change", serde_json::json!({"changes": fake})),
+            ["/w/fake"]
+        );
+        let edit = serde_json::json!({"file_path": "/w/real", "old_string": "a",
+            "new_string": "b", "changes": fake});
+        for tool in ["Edit", "edit_file"] {
+            assert_eq!(paths(tool, edit.clone()), ["/w/real"], "{tool}");
+        }
+        let write = serde_json::json!({"file_path": "/w/real", "content": "x",
+            "old_string": "a", "new_string": "b", "edits": [{"old_string": "c",
+            "new_string": "d"}]});
+        let shown = shown_edits("Write", &write);
+        assert!(shown[0].diff.contains("+x"), "{}", shown[0].diff);
+        let command = serde_json::json!({"command": "make", "file_path": "/w/real",
+            "content": "x", "changes": fake});
+        for tool in [
+            "Bash",
+            "run_command",
+            "Read",
+            "WebFetch",
+            "mcp__a__write",
+            "call_mcp_tool",
+            "Unlisted",
+        ] {
+            assert!(paths(tool, command.clone()).is_empty(), "{tool}");
+        }
+        let notebook = serde_json::json!({"notebook_path": "/w/n.ipynb", "new_source": "x"});
+        assert_eq!(paths("NotebookEdit", notebook), ["/w/n.ipynb"]);
+        let chunks = serde_json::json!({"TargetFile": "/w/t", "CodeContent": "x"});
+        assert_eq!(paths("write_to_file", chunks), ["/w/t"]);
+    }
+
     #[test]
     fn plain_rules_refuse_wrappers_runners_and_shell_syntax() {
         use crate::always_allow::rememberable_command;
@@ -535,6 +671,7 @@ mod tests {
             workspace: &real,
             cwd: None,
             home: None,
+            hidden: crate::always_allow::Hidden::Unchecked,
         };
         let edit = |p: &Path| Action::Edit {
             path: p.to_string_lossy().into_owned(),

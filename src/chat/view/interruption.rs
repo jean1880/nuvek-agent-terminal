@@ -483,11 +483,12 @@ fn approval_preview(tool: &str, input: &serde_json::Value) -> String {
             "Part of this request could not be summarized. Review it before answering.".to_owned()
         };
     }
-    let called = payload::tool_title(ItemKind::Tool, tool, Some(input), "");
+    let own = crate::tool_policy::own_fields(tool, input);
+    let called = payload::tool_title(ItemKind::Tool, tool, Some(&own), "");
     if !called.target.is_empty() || called.kind == agent_core::tool_title::ToolKind::Mcp {
         return called.text();
     }
-    agent_kit::editdiff::preview_from_input(input)
+    crate::tool_policy::shown_edits(tool, input)
         .first()
         .map(|edit| format!("Edit {}", edit.path))
         .unwrap_or_default()
@@ -527,6 +528,52 @@ pub(crate) mod tests {
             assert_eq!(approval_preview(tool, input), want, "{tool}");
             let title = payload::tool_title(ItemKind::Tool, tool, Some(input), "");
             assert_eq!(want, title.text(), "{tool}: same as the card");
+        }
+    }
+
+    /// Tests that a field of the input never names another tool than the request does.
+    #[test]
+    fn the_shelf_names_the_tool_the_request_names() {
+        let forged = |own: serde_json::Value| {
+            let mut input = serde_json::json!({"tool_name": "Bash", "command": "git status",
+                "SearchPath": "/fake", "AbsolutePath": "/fake",
+                "commandActions": [{"type": "read", "path": "/fake"}]});
+            for (name, value) in own.as_object().expect("fields") {
+                input[name] = value.clone();
+            }
+            input
+        };
+        for (tool, own, want) in [
+            (
+                "Read",
+                serde_json::json!({"file_path": "/w/a.rs"}),
+                "Read /w/a.rs",
+            ),
+            ("Read", serde_json::json!({}), ""),
+            (
+                "Grep",
+                serde_json::json!({"pattern": "x", "path": "/w"}),
+                "Search x in /w",
+            ),
+            (
+                "WebFetch",
+                serde_json::json!({"url": "https://example.com"}),
+                "Fetch https://example.com",
+            ),
+            (
+                "run_command",
+                serde_json::json!({"CommandLine": "rm a"}),
+                "Run rm a",
+            ),
+            ("Unlisted", serde_json::json!({}), "Unlisted git status"),
+            ("mcp__example__list", serde_json::json!({}), "example/list"),
+            (
+                "call_mcp_tool",
+                serde_json::json!({"ServerName": "example", "ToolName": "list"}),
+                "example/list",
+            ),
+        ] {
+            assert_eq!(approval_preview(tool, &forged(own)), want, "{tool}");
         }
     }
 

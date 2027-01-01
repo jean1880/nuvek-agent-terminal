@@ -4,6 +4,8 @@ use crate::chat::ChatBackend;
 use agent_core::delegation::mailbox::MessageKind;
 use agent_core::delegation::wake::WakePolicy;
 
+mod wake_rules;
+
 /// Starts a worker of `parent` on `task`, waking it as `wake` says.
 async fn start(
     sup: &Rc<Supervisor>,

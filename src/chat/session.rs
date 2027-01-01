@@ -2860,9 +2860,9 @@ impl Inner {
             .borrow_mut()
             .insert(request.clone(), ticket);
         let weak = Rc::downgrade(self);
+        let check = self.surroundings.checker.check(check);
         glib::spawn_future_local(async move {
-            let wait = crate::always_allow::HiddenCheck::WAIT;
-            let checked = check.in_background(wait).await;
+            let checked = check.await;
             if let Some(inner) = weak.upgrade() {
                 inner.finish_check(generation, (&request, ticket), env, &checked);
             }

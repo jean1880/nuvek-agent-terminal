@@ -1,4 +1,5 @@
-use super::simulator::Step;
+use super::simulator::{is_codex, Step};
+use crate::testutil::seeds::Numbers;
 use serde::{Deserialize, Serialize};
 
 /// One thing that goes wrong, at one step of one of the agent's starts.
@@ -16,6 +17,7 @@ pub(super) enum FaultKind {
     Hang,
     LateAnswer { by_ms: u64 },
     LateReply { by_ms: u64 },
+    SlowCheck { by_ms: u64 },
     Swap,
     StdinStops { closed: bool },
 }
@@ -25,26 +27,10 @@ impl FaultKind {
     pub(super) fn stalls(&self) -> bool {
         match self {
             Self::Hang | Self::StdinStops { .. } | Self::LateAnswer { .. } => true,
-            Self::Exit { .. } | Self::LateReply { .. } | Self::Swap => false,
+            Self::Exit { .. } | Self::LateReply { .. } | Self::SlowCheck { .. } | Self::Swap => {
+                false
+            }
         }
-    }
-}
-
-/// Numbers that follow from a seed alone.
-struct Numbers(u64);
-
-impl Numbers {
-    /// Returns the next number below `end`, which is not zero.
-    fn below(&mut self, end: usize) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((mixed ^ (mixed >> 31)) % end as u64) as usize
-    }
-
-    fn of<T: Copy>(&mut self, choices: &[T]) -> T {
-        choices[self.below(choices.len())]
     }
 }
 
@@ -56,11 +42,11 @@ pub(super) fn chosen(seed: u64, steps: &[Step]) -> Vec<Fault> {
     let prints = |step: usize| matches!(steps.get(step), Some(Step::Print { .. }));
     let printed = places(&prints);
     let pairs = places(&|step| prints(step) && prints(step + 1));
-    let answers = places(&|step| steps[step].expects("control_response"));
+    let answers = places(&|step| steps[step].expects_an_answer());
     let reads = places(&|step| !prints(step));
     let read_until = reads.last().map_or(1, |last| last + 1);
 
-    let mut numbers = Numbers(seed);
+    let mut numbers = Numbers::new(seed);
     let count = 1 + numbers.below(3);
     (0..count)
         .map(|_| {
@@ -68,14 +54,21 @@ pub(super) fn chosen(seed: u64, steps: &[Step]) -> Vec<Fault> {
             let by_ms = numbers.of(&[0, 1, 1_000, 60_000]);
             let (step, kind) = match numbers.below(6) {
                 0 => {
-                    let step = numbers.below(steps.len());
+                    let anywhere = numbers.below(steps.len());
+                    let asking = numbers.of(&answers);
+                    let step = numbers.of(&[anywhere, asking]);
                     let length = steps[step].line().len();
-                    let printed = numbers.of(&[0, 1, 1]) * numbers.below(length + 1);
+                    let part = numbers.below(length + 1);
+                    let printed = numbers.of(&[0, part, part, length]);
                     let code = numbers.of(&[None, Some(0), Some(1)]);
                     (step, FaultKind::Exit { printed, code })
                 }
                 1 => (numbers.below(steps.len()), FaultKind::Hang),
                 2 => (numbers.of(&answers), FaultKind::LateAnswer { by_ms }),
+                3 if is_codex(steps) => {
+                    let by_ms = by_ms.min(1_500);
+                    (numbers.of(&answers), FaultKind::SlowCheck { by_ms })
+                }
                 3 => (numbers.of(&printed), FaultKind::LateReply { by_ms }),
                 4 => (numbers.of(&pairs), FaultKind::Swap),
                 _ => {

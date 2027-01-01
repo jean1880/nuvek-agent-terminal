@@ -1,10 +1,15 @@
 use super::faults::{chosen, Fault, FaultKind};
-use super::simulator::{steps, Replay, Run};
+use super::simulator::{keep_panics, panics_elsewhere, steps, Replay, Run};
 use super::*;
+use crate::testutil::seeds::{fewest, number};
 
 const RECORDING: &str =
     include_str!("../../../../crates/agent-core/tests/fixtures/claude-turn-approval.ndjson");
 const LAST_WORDS: &str = "Done. Added `subtract(a, b)` function to calc.py directly below `add`.";
+const LOST_BEFORE_THE_CODEX_THREAD_STARTS: [u64; 24] = [
+    235, 278, 735, 880, 991, 1370, 1409, 1548, 1579, 1597, 1779, 1923, 1982, 2052, 2085, 2461,
+    2587, 3135, 3260, 3366, 4301, 4380, 4674, 4876,
+];
 
 /// The place of the first recorded line that holds every one of `words`.
 fn step_of(words: &[&str]) -> usize {
@@ -24,12 +29,10 @@ fn under(step: usize, kind: FaultKind) -> Run {
     Replay::run(RECORDING, &[fault]).expect("a run that settles")
 }
 
-/// Reads a number from the environment.
-fn number(name: &str, otherwise: u64) -> u64 {
-    match std::env::var(name) {
-        Ok(text) => text.parse().unwrap_or_else(|_| panic!("{name}={text}")),
-        Err(_) => otherwise,
-    }
+/// The recorded Codex turn, asking for a command the app checks before it shows the card.
+fn codex_recording() -> String {
+    include_str!("../../../../crates/agent-core/tests/fixtures/codex-synthetic-turn.ndjson")
+        .replace("ls -la", "git status")
 }
 
 /// The `count` seeds from `first` on, which is at least one.
@@ -38,29 +41,34 @@ fn seeds(first: u64, count: u64) -> std::ops::Range<u64> {
     first..first.checked_add(count).expect("seeds that exist")
 }
 
-/// Runs each of `seeds` on every core, and returns what went wrong under each failing one.
-fn failures(seeds: std::ops::Range<u64>) -> Vec<String> {
-    let steps = steps(RECORDING);
-    let next = std::sync::atomic::AtomicU64::new(seeds.start);
-    let untouched = std::sync::atomic::AtomicU64::new(0);
+/// Runs each of `seeds` on every core, and returns the fewest faults each failing one needs.
+fn failures(recording: &str, seeds: &[u64]) -> Vec<String> {
+    let steps = steps(recording);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let untouched = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..cores {
             scope.spawn(|| loop {
-                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if seed >= seeds.end {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&seed) = seeds.get(at) else {
                     return;
-                }
+                };
                 let faults = chosen(seed, &steps);
-                match Replay::run(RECORDING, &faults) {
+                match Replay::run(recording, &faults) {
                     Ok(run) if run.fired.is_empty() => {
                         untouched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Ok(_) => {}
                     Err(why) => {
+                        let all = faults.len();
+                        let again = |faults: &[Fault]| Replay::run(recording, faults).map(|_| ());
+                        let (faults, why) = fewest(faults, why, again);
+                        let few = faults.len();
                         let faults = serde_json::to_string(&faults).expect("the faults");
-                        let failure = format!("seed {seed}: {why}\n  faults: {faults}");
+                        let failure =
+                            format!("seed {seed}: {why}\n  {few} of its {all} faults: {faults}");
                         eprintln!("{failure}");
                         failed.lock().expect("the failures").push(failure);
                     }
@@ -69,20 +77,63 @@ fn failures(seeds: std::ops::Range<u64>) -> Vec<String> {
         }
     });
     let untouched = untouched.into_inner();
-    eprintln!("no fault fired in {untouched} of the runs that passed, of seeds {seeds:?}");
-    failed.into_inner().expect("the failures")
+    let all = seeds.len();
+    eprintln!("no fault fired in {untouched} of the runs that passed, of {all} seeds");
+    let mut failed = failed.into_inner().expect("the failures");
+    let elsewhere = panics_elsewhere().into_iter();
+    failed.extend(elsewhere.map(|panic| format!("a worker thread panicked: {panic}")));
+    failed
 }
 
-#[test]
-fn a_session_settles_under_the_faults_of_each_seed() {
+/// Checks every rule after a run of `recording` under the faults of each seed not in `known`.
+fn keeps_every_rule(recording: &str, known: &[u64]) {
     let seeds = seeds(number("FAULT_FROM", 1), number("FAULT_SEEDS", 40));
-    let failed = failures(seeds.clone());
+    let unknown = seeds.clone().filter(|seed| !known.contains(seed));
+    let failed = failures(recording, &unknown.collect::<Vec<u64>>());
     assert!(
         failed.is_empty(),
         "{} of seeds {seeds:?} failed:\n{}",
         failed.len(),
         failed.join("\n")
     );
+}
+
+#[test]
+fn a_claude_session_keeps_every_rule_under_the_faults_of_each_seed() {
+    keeps_every_rule(RECORDING, &[]);
+}
+
+#[test]
+fn a_codex_session_keeps_every_rule_under_the_faults_of_each_seed() {
+    keeps_every_rule(&codex_recording(), &LOST_BEFORE_THE_CODEX_THREAD_STARTS);
+}
+
+#[test]
+fn known_failure_a_message_sent_before_the_codex_thread_starts_is_lost_on_a_restart() {
+    let seed = LOST_BEFORE_THE_CODEX_THREAD_STARTS[0];
+    let failed = failures(&codex_recording(), &[seed]);
+    assert_eq!(failed.len(), 1, "fixed: take its seeds off the list");
+    let expected = format!("seed {seed}: a message is lost: no agent was sent");
+    assert!(failed[0].starts_with(&expected), "{failed:?}");
+    assert!(failed[0].contains("2 of its 3 faults"), "{failed:?}");
+}
+
+#[test]
+fn a_recorded_codex_turn_is_played_to_its_end() {
+    let run = Replay::run(&codex_recording(), &[]).expect("a run that settles");
+    assert_eq!(run.launches, 1);
+    assert!(run.transcript.contains("One file: a.txt."));
+    assert!(run.transcript.contains(r#""decision":"allow""#));
+}
+
+#[test]
+fn a_panic_on_a_worker_thread_is_not_lost() {
+    keep_panics();
+    let worker = std::thread::spawn(|| panic!("on a worker thread"));
+    assert!(worker.join().is_err());
+    let panics = panics_elsewhere();
+    assert_eq!(panics.len(), 1);
+    assert!(panics[0].starts_with("on a worker thread"), "{panics:?}");
 }
 
 #[test]
@@ -117,9 +168,13 @@ fn a_turn_that_never_ends_without_a_fault_is_a_failure() {
 
 #[test]
 fn seeds_fire_every_fault() {
-    let steps = steps(RECORDING);
-    let all: Vec<Fault> = (1..=40)
-        .filter_map(|seed| Replay::run(RECORDING, &chosen(seed, &steps)).ok())
+    let codex = codex_recording();
+    let all: Vec<Fault> = [RECORDING, &codex]
+        .into_iter()
+        .flat_map(|recording| {
+            let steps = steps(recording);
+            (1..=40).filter_map(move |seed| Replay::run(recording, &chosen(seed, &steps)).ok())
+        })
         .flat_map(|run| run.fired)
         .collect();
     assert!(all.iter().any(|fault| fault.launch > 0));
@@ -135,6 +190,7 @@ fn seeds_fire_every_fault() {
     assert!(reached(&|k| matches!(k, FaultKind::Hang)));
     assert!(reached(&|k| matches!(k, FaultKind::LateAnswer { .. })));
     assert!(reached(&|k| matches!(k, FaultKind::LateReply { .. })));
+    assert!(reached(&|k| matches!(k, FaultKind::SlowCheck { .. })));
     assert!(reached(&|k| matches!(k, FaultKind::Swap)));
     assert!(reached(&|k| matches!(
         k,

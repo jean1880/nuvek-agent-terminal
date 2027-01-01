@@ -115,6 +115,12 @@ impl HiddenCheck {
         }
     }
 
+    /// Ends the check without a proof and without reading the disk.
+    #[cfg(test)]
+    pub fn unproved(self) -> Checked {
+        self.found(Err(Unproved("a check that was simulated")))
+    }
+
     fn found(self, proof: Proof<()>) -> Checked {
         Checked {
             argv: self.argv,

@@ -878,6 +878,39 @@ in a terminal instead. The branch and the worktree are always kept: afterwards t
 the command that deletes the branch, for you to run once the worktree is removed, and **Close
 Thread** closes the thread, which offers **Remove** as usual.
 
+#### The merge queue
+
+The merge queue collects finished branches in one branch of yours, and lets in only those whose
+merge passes your tests. Add a branch with **Add to Merge Queue** in a worktree thread's menu or
+in a closed sub-agent's inspector, or with **Queue** in the Changes panel. A branch whose
+worktree has uncommitted changes, or an agent at work, is refused.
+
+The first branch of a project opens **Merge Queue Settings**:
+
+- **Collecting branch**: an existing local branch that is neither the default branch nor checked
+  out anywhere.
+- **Test command**: run with `sh` in a fresh checkout of each merge. It is only ever the one you
+  type here, never one read from the repository.
+- **Time limit**: how many minutes the tests of one branch may run.
+- **Folders the tests may read**: for toolchains or caches in your home folder, which the tests
+  cannot see otherwise.
+
+The tests run in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap),
+without network access: tests that need the network, Git LFS files or submodules will fail.
+Without bubblewrap the queue does not run, and the app says how to install it (`sudo apt install
+bubblewrap`, `sudo dnf install bubblewrap` or `sudo pacman -S bubblewrap`).
+
+**Merge Queue…** in the main menu lists each queue and its branches: waiting, testing, merged, or
+set aside because of a conflict, failed tests or the time limit. Open a row to read the end of its
+output. A branch set aside does not hold up the next one; add it again once it is fixed.
+**Stop** ends the tests that run now, and their branch keeps its place; a stopped queue stays
+stopped, also after a restart, until you press **Start**. Any other queue goes on by itself when
+the app starts again, and no branch is merged twice.
+
+The collecting branch moves only after the tests pass. If you check it out meanwhile, it is left
+alone and the list says so. The queue runs no hooks, and deletes no branch and no worktree of
+yours.
+
 ### Messages from sub-agents
 
 A thread that starts sub-agents is told of them through its inbox: a finished run's final

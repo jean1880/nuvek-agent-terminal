@@ -86,7 +86,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn first_window(app: &adw::Application) -> Option<AgentTerminalWindow> {
+pub(super) fn first_window(app: &adw::Application) -> Option<AgentTerminalWindow> {
     app.active_window()
         .and_then(|w| w.downcast::<AgentTerminalWindow>().ok())
         .or_else(|| {

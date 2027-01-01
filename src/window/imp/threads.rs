@@ -8438,6 +8438,7 @@ impl AgentTerminalWindow {
             ViewAction::MergeWorker(worker) => {
                 self.merge_worker_branch(thread.to_owned(), worker.clone())
             }
+            ViewAction::QueueWorker(worker) => self.queue_worker(worker),
             ViewAction::Schedule {
                 initial,
                 has_images,
@@ -11070,13 +11071,13 @@ pub(super) mod tests {
     }
 
     /// A file store installed as the app's for one test.
-    struct InstalledStore {
-        reader: Rc<Store>,
-        writer: StoreWriter,
+    pub(in super::super) struct InstalledStore {
+        pub reader: Rc<Store>,
+        pub writer: StoreWriter,
     }
 
     impl InstalledStore {
-        fn at(path: std::path::PathBuf) -> Self {
+        pub fn at(path: std::path::PathBuf) -> Self {
             let reader = Rc::new(Store::open(&path).expect("open"));
             let writer = StoreWriter::spawn(&path).expect("writer");
             STORE.with(|s| *s.borrow_mut() = Some(reader.clone()));

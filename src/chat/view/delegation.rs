@@ -853,6 +853,16 @@ impl Inspector {
             "Merge this worker's isolated branch back into the thread's branch",
         ));
         merge_branch.set_visible(false);
+        let queue_branch = gtk4::Button::with_label("Add to Merge Queue");
+        queue_branch.set_tooltip_text(Some(
+            "Merge this worker's branch into the collecting branch once the tests pass",
+        ));
+        for property in ["visible", "sensitive"] {
+            merge_branch
+                .bind_property(property, &queue_branch, property)
+                .sync_create()
+                .build();
+        }
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         actions.append(&entry);
         actions.append(&send);
@@ -860,6 +870,7 @@ impl Inspector {
         controls.append(&cancel);
         controls.append(&close);
         controls.append(&merge_branch);
+        controls.append(&queue_branch);
         panel.add_controls(&history);
         panel.add_controls(&state);
         panel.add_controls(&actions);
@@ -922,11 +933,15 @@ impl Inspector {
                 else { inner.worker_notice("The worker has moved on, or this action is not available now. Pick its latest run in the history list and try again."); }
             });
         }
-        {
+        let into_queue = super::ViewAction::QueueWorker(worker.to_owned());
+        let into_base = super::ViewAction::MergeWorker(worker.to_owned());
+        for (button, action) in [
+            (&inspector.merge_branch, into_base),
+            (&queue_branch, into_queue),
+        ] {
             let weak = Rc::downgrade(inner);
-            let worker_id = worker.to_owned();
             let dlg_w = inspector.panel.dialog().downgrade();
-            inspector.merge_branch.connect_clicked(move |_| {
+            button.connect_clicked(move |_| {
                 if let Some(dialog) = dlg_w.upgrade() {
                     adw::prelude::AdwDialogExt::close(&dialog);
                 }
@@ -935,7 +950,7 @@ impl Inspector {
                     .and_then(|i| i.view())
                     .and_then(|v| v.inner())
                 {
-                    view.emit(super::ViewAction::MergeWorker(worker_id.clone()));
+                    view.emit(action.clone());
                 }
             });
         }

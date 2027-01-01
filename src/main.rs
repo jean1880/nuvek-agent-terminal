@@ -142,6 +142,7 @@ fn main() -> glib::ExitCode {
         load_css();
         window::watch_config_file(app);
         window::start_scheduler(app);
+        window::continue_merge_queues(app);
         diff_tool::sweep_stale();
         agent_proc::sweep_stale_key_files();
 

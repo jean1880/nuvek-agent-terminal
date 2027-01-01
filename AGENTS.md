@@ -302,8 +302,8 @@ Architectural mandates, standards, and workflows for this codebase.
     `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
     upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
     inbox reads through. Schema v15 (`store/schema_v15.rs`) adds `merge_queues` and
-    `merge_queue_entries` (`store/merge_queue.rs`). Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
-    `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
+    `merge_queue_entries` (`store/merge_queue.rs`). Schema v11 adds `threads.pin_rank` and the
+    `thread_tags`, `search_items`, `search_state`, `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
     by the writer when first idle, or when a search asks first through
@@ -475,7 +475,9 @@ Architectural mandates, standards, and workflows for this codebase.
     suffix through the store, requires a completed matching reply, and rechecks it on click),
     `window/imp/merge.rs` (worktree-tab, thread-menu and delegated worker-branch merge previews,
     base-checkout and worktree blockers, Ask Agent / Commit First follow-ups, method choice and
-    result dialogs), `window/imp/ask_several.rs` (Ask Several parallel group creation,
+    result dialogs), `window/merge_queue_model.rs` / `window/imp/merge_queue.rs` (the merge
+    queue's settings dialog, its list, which polls while open and keeps the focus over a redraw,
+    and the runs), `window/imp/ask_several.rs` (Ask Several parallel group creation,
     Compare Group view, participant status/actions and persisted budgeted answer adoption;
     Keep reserves the source through its committed write, and unsent answer withdrawal only
     clears the same fence. Sidebar comparison parents are loaded with summaries, while
@@ -796,11 +798,13 @@ Architectural mandates, standards, and workflows for this codebase.
   `post-index-change` hook, say), or between git's own check and taking `index.lock`. A claim left
   by a crash ends with the next run or `merge_queue::recover`. A conflict, failed or late tests, or
   a commit that cannot be merged sets the branch aside with the last 64 KiB of output, redacted
-  before it is cut, and the queue goes on; a
-  fault of the machine stops the run and leaves the entry waiting. After a stop anywhere,
-  `Store::unfinished_merge_queues` names what to run again, and git, not the store, says what has
-  landed: a tested merge already in the branch is recorded, anything else is merged and tested
-  afresh. `merge_queue::tests` prove these. Nothing in the app starts a queue yet.
+  before it is cut, and the queue goes on; a fault of the machine stops the run and leaves the
+  entry waiting. After a stop anywhere, `Store::unfinished_merge_queues` names what to run again,
+  and git, not the store, says what has landed: a tested merge already in the branch is recorded,
+  anything else is merged and tested afresh. `merge_queue::tests` prove these. The app
+  (`window/imp/merge_queue.rs`) runs each queue on one named thread, at most one per queue,
+  recovers every queue and goes on with the unfinished ones after start-up, and leaves alone a
+  queue the user stopped (`merge_queues.stopped`) until they start it.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

@@ -98,8 +98,7 @@ pub struct MergeEntry {
     pub finished_at: Option<i64>,
 }
 
-const QUEUE_COLUMNS: &str =
-    "id, repo, collecting, test_command, timeout_secs, readable, stopped";
+const QUEUE_COLUMNS: &str = "id, repo, collecting, test_command, timeout_secs, readable, stopped";
 
 const ENTRY_COLUMNS: &str = "id, queue_id, branch, branch_tip, state, before_commit,
     merge_commit, after_commit, test_command, exit_code, output_tail, queued_at,

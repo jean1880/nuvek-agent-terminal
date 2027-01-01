@@ -6,6 +6,7 @@ mod diff_panel;
 mod imp;
 mod loading;
 pub(crate) use loading::demo as loading_demo;
+mod merge_queue_model;
 pub(crate) mod schedule_model;
 pub(crate) mod sidebar_model;
 mod upgrade;
@@ -51,6 +52,11 @@ pub fn watch_config_file(app: &adw::Application) {
 /// Starts the background schedule-check loop.
 pub fn start_scheduler(app: &adw::Application) {
     imp::schedules::start_scheduler(app);
+}
+
+/// Continues the merge queues that the app's last exit interrupted, once a window is open.
+pub fn continue_merge_queues(app: &adw::Application) {
+    imp::merge_queue::continue_after_start(app);
 }
 
 /// Drains the thread store's writer and closes its connection.

@@ -97,6 +97,7 @@ pub enum ViewAction {
     StopQuickReplies,
     ReviewComment(CardComment),
     MergeWorker(String),
+    QueueWorker(String),
     Schedule {
         initial: Option<String>,
         has_images: bool,

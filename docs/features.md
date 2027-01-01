@@ -327,6 +327,10 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   merge that stops part-way. Delegated workers running in isolated worktrees also offer **Merge
   Branch…** from their inspector. The branch is always kept. See
   [Merging back](reference.md#merging-back).
+- **Merge queue**: hand over finished worker branches and go on working. Each is merged into a
+  branch you choose and tested there in a sandbox, one at a time; the ones that conflict or fail
+  are set aside with the end of their output, and the queue goes on. Your default branch and your
+  checkout are never changed. See [The merge queue](reference.md#the-merge-queue).
 
 ### Terminals
 

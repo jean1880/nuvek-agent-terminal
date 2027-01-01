@@ -10,6 +10,7 @@ mod editor_prefs;
 mod environment_review;
 mod fork_compare;
 mod merge;
+pub(super) mod merge_queue;
 mod ownership;
 mod pack_animation;
 mod panel_resize;
@@ -2360,6 +2361,10 @@ impl AgentTerminalWindow {
             debug!("Action: Scheduled Prompts");
             imp.show_schedules_manager();
         });
+        self.add_win_action("merge-queue", |imp| {
+            debug!("Action: Merge Queue");
+            imp.show_merge_queue();
+        });
         self.add_win_action("schedule", |imp| {
             debug!("Action: Schedule Prompt");
             imp.open_active_schedule_dialog();
@@ -3247,6 +3252,7 @@ impl AgentTerminalWindow {
         app.append(Some("Running Agents"), Some("win.agents"));
         app.append(Some("Spending…"), Some("win.spending"));
         app.append(Some("Scheduled Prompts…"), Some("win.schedules"));
+        app.append(Some("Merge Queue…"), Some("win.merge-queue"));
         app.append(Some("Settings"), Some("win.preferences"));
         app.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
         app.append(Some("About Agent Terminal"), Some("win.about"));
@@ -6427,6 +6433,13 @@ impl AgentTerminalWindow {
             }
         });
 
+        let root = panel.root.clone();
+        panel.connect_queue(move |ask| {
+            if let Some(obj) = window_of(&root) {
+                obj.imp().queue_from_panel(&root, ask);
+            }
+        });
+
         let weak_root = panel.root.downgrade();
         panel.connect_review_check(move |asks, done| {
             let place = weak_root.upgrade().and_then(|root| {
@@ -9337,6 +9350,7 @@ mod tests {
                 "win.agents",
                 "win.spending",
                 "win.schedules",
+                "win.merge-queue",
                 "win.preferences",
                 "win.shortcuts",
                 "win.about"

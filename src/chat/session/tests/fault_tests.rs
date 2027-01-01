@@ -32,10 +32,17 @@ fn number(name: &str, otherwise: u64) -> u64 {
     }
 }
 
+/// The `count` seeds from `first` on, which is at least one.
+fn seeds(first: u64, count: u64) -> std::ops::Range<u64> {
+    assert!(count > 0, "no seeds to run: FAULT_SEEDS is 0");
+    first..first.checked_add(count).expect("seeds that exist")
+}
+
 /// Runs each of `seeds` on every core, and returns what went wrong under each failing one.
 fn failures(seeds: std::ops::Range<u64>) -> Vec<String> {
     let steps = steps(RECORDING);
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    let untouched = std::sync::atomic::AtomicU64::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
@@ -46,22 +53,29 @@ fn failures(seeds: std::ops::Range<u64>) -> Vec<String> {
                     return;
                 }
                 let faults = chosen(seed, &steps);
-                if let Err(why) = Replay::run(RECORDING, &faults) {
-                    let faults = serde_json::to_string(&faults).expect("the faults");
-                    let failure = format!("seed {seed}: {why}\n  faults: {faults}");
-                    eprintln!("{failure}");
-                    failed.lock().expect("the failures").push(failure);
+                match Replay::run(RECORDING, &faults) {
+                    Ok(run) if run.fired.is_empty() => {
+                        untouched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        let faults = serde_json::to_string(&faults).expect("the faults");
+                        let failure = format!("seed {seed}: {why}\n  faults: {faults}");
+                        eprintln!("{failure}");
+                        failed.lock().expect("the failures").push(failure);
+                    }
                 }
             });
         }
     });
+    let untouched = untouched.into_inner();
+    eprintln!("no fault fired in {untouched} of the runs that passed, of seeds {seeds:?}");
     failed.into_inner().expect("the failures")
 }
 
 #[test]
 fn a_session_settles_under_the_faults_of_each_seed() {
-    let first = number("FAULT_FROM", 1);
-    let seeds = first..first + number("FAULT_SEEDS", 40);
+    let seeds = seeds(number("FAULT_FROM", 1), number("FAULT_SEEDS", 40));
     let failed = failures(seeds.clone());
     assert!(
         failed.is_empty(),
@@ -85,9 +99,30 @@ fn a_seed_and_its_list_of_faults_each_give_the_same_run() {
 }
 
 #[test]
-fn seeds_reach_every_fault() {
+#[should_panic(expected = "no seeds to run")]
+fn an_empty_range_of_seeds_is_refused() {
+    seeds(1, 0);
+}
+
+#[test]
+fn a_turn_that_never_ends_without_a_fault_is_a_failure() {
+    let cut: Vec<&str> = RECORDING
+        .lines()
+        .filter(|line| !line.contains(r#""type":"result""#))
+        .collect();
+    assert!(cut.len() < RECORDING.lines().count());
+    let failure = Replay::run(&cut.join("\n"), &[]).expect_err("a stuck session");
+    assert!(failure.contains("stuck without a cause"), "{failure}");
+}
+
+#[test]
+fn seeds_fire_every_fault() {
     let steps = steps(RECORDING);
-    let all: Vec<Fault> = (1..=40).flat_map(|seed| chosen(seed, &steps)).collect();
+    let all: Vec<Fault> = (1..=40)
+        .filter_map(|seed| Replay::run(RECORDING, &chosen(seed, &steps)).ok())
+        .flat_map(|run| run.fired)
+        .collect();
+    assert!(all.iter().any(|fault| fault.launch > 0));
     let reached = |fits: &dyn Fn(&FaultKind) -> bool| all.iter().any(|fault| fits(&fault.kind));
     assert!(reached(&|k| matches!(
         k,

@@ -20,6 +20,16 @@ pub(super) enum FaultKind {
     StdinStops { closed: bool },
 }
 
+impl FaultKind {
+    /// Whether an agent that met this can leave its turn open for good.
+    pub(super) fn stalls(&self) -> bool {
+        match self {
+            Self::Hang | Self::StdinStops { .. } | Self::LateAnswer { .. } => true,
+            Self::Exit { .. } | Self::LateReply { .. } | Self::Swap => false,
+        }
+    }
+}
+
 /// Numbers that follow from a seed alone.
 struct Numbers(u64);
 

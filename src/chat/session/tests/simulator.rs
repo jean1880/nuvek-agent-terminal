@@ -246,7 +246,9 @@ struct AgentState {
     expecting: RefCell<Option<(usize, Value)>>,
     finished: Cell<bool>,
     hung: Cell<bool>,
-    wants_asking: Cell<Option<Duration>>,
+    wants_asking: Cell<Option<Fault>>,
+    unread_from_now: Cell<Option<Fault>>,
+    fired: RefCell<Vec<Fault>>,
     print: OnLine,
     on_exit: RefCell<Option<OnExit>>,
     on_write_failure: RefCell<Option<OnWriteFailure>>,
@@ -283,6 +285,7 @@ impl AgentState {
 
     /// Takes the line the way the state of stdin says.
     fn take_line(self: &Rc<Self>, line: &str) {
+        self.fired.borrow_mut().extend(self.unread_from_now.take());
         match self.stdin.get() {
             Stdin::Read => {
                 let line = serde_json::from_str(line).expect("the session writes JSON");
@@ -319,21 +322,25 @@ impl AgentState {
                         if matches!(step, Step::Print { .. }) && !printed.is_empty() {
                             (self.print)(&String::from_utf8_lossy(printed));
                         }
+                        self.fired.borrow_mut().push(fault.clone());
                         self.exit(code);
                         return;
                     }
                     FaultKind::Hang => {
+                        self.fired.borrow_mut().push(fault.clone());
                         self.hung.set(true);
                         return;
                     }
                     FaultKind::StdinStops { closed } => {
-                        self.unread.borrow_mut().clear();
+                        if self.unread.take().is_empty() {
+                            self.unread_from_now.set(Some(fault.clone()));
+                        } else {
+                            self.fired.borrow_mut().push(fault.clone());
+                        }
                         self.stdin
                             .set(if closed { Stdin::Closed } else { Stdin::Unread });
                     }
-                    FaultKind::LateReply { by_ms } => {
-                        self.wants_asking.set(Some(Duration::from_millis(by_ms)));
-                    }
+                    FaultKind::LateReply { .. } => self.wants_asking.set(Some(fault.clone())),
                     FaultKind::LateAnswer { .. } | FaultKind::Swap => {}
                 }
             }
@@ -344,6 +351,10 @@ impl AgentState {
                         frame["response"]["request_id"] = id.clone();
                     }
                     (self.print)(&frame.to_string());
+                    let swapped = faults
+                        .iter()
+                        .filter(|f| f.kind == FaultKind::Swap && f.step + 1 == index);
+                    self.fired.borrow_mut().extend(swapped.cloned());
                 }
                 Step::Expect { frame, .. } => {
                     let line = self.expect(index, &frame).await;
@@ -392,6 +403,8 @@ impl Launcher for SimulatedLauncher {
             finished: Cell::new(false),
             hung: Cell::new(false),
             wants_asking: Cell::new(None),
+            unread_from_now: Cell::new(None),
+            fired: RefCell::default(),
             print: on_stdout,
             on_exit: RefCell::new(Some(on_exit)),
             on_write_failure: RefCell::default(),
@@ -485,6 +498,7 @@ pub(super) struct Run {
     pub(super) launches: usize,
     pub(super) took: Duration,
     pub(super) replies: Vec<Result<Value, String>>,
+    pub(super) fired: Vec<Fault>,
 }
 
 /// A session on a simulated agent that plays a recording.
@@ -562,7 +576,10 @@ impl<'a> Replay<'a> {
                 replay.live_through();
                 let launches = replay.launches().len();
                 let replies = replay.replies.borrow().clone();
+                let agents = replay.launcher.agents.borrow();
+                let fired = agents.iter().flat_map(|agent| agent.fired.take()).collect();
                 Run {
+                    fired,
                     transcript: replay.transcript(),
                     launches,
                     took: replay.clock.now(),
@@ -610,8 +627,8 @@ impl<'a> Replay<'a> {
         loop {
             self.settle();
             let (launch, agent) = self.agent();
-            if let Some(by) = agent.wants_asking.take() {
-                self.ask_for_a_late_reply(agent, by);
+            if let Some(fault) = agent.wants_asking.take() {
+                self.ask_for_a_late_reply(agent, fault);
                 continue;
             }
             let expecting = agent.expecting.borrow().clone();
@@ -634,8 +651,11 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// Asks the agent for a task's output, which it gives `by` after the session gave up on it.
-    fn ask_for_a_late_reply(&self, agent: Rc<AgentState>, by: Duration) {
+    /// Asks the agent for a task's output, which it gives after the session gave up on it.
+    fn ask_for_a_late_reply(&self, agent: Rc<AgentState>, fault: Fault) {
+        let FaultKind::LateReply { by_ms } = fault.kind else {
+            panic!("not a late reply: {fault:?}");
+        };
         let replies = self.replies.clone();
         let control = Control::TaskOutput {
             task_id: "simulated".into(),
@@ -644,12 +664,13 @@ impl<'a> Replay<'a> {
             control,
             Some(Box::new(move |reply| replies.borrow_mut().push(reply))),
         );
-        let late = self.clock.wait(REPLY_WAITS + by);
+        let late = self.clock.wait(REPLY_WAITS + Duration::from_millis(by_ms));
         glib::spawn_future_local(async move {
             late.await;
             if agent.alive.get() && !agent.hung.get() && agent.stdin.get() == Stdin::Read {
                 let response = json!({"subtype": "success", "request_id": id,
                     "response": {"output": "a late reply"}});
+                agent.fired.borrow_mut().push(fault);
                 (agent.print)(
                     &json!({"type": "control_response", "response": response}).to_string(),
                 );
@@ -711,8 +732,12 @@ impl<'a> Replay<'a> {
                     step,
                     frame,
                 } => {
-                    if let Some(by) = self.lateness(launch, step) {
+                    if let Some((fault, by)) = self.lateness(launch, step) {
                         self.advance(self.session.inner.approval_deadline.get() + by);
+                        self.launcher.agents.borrow()[launch]
+                            .fired
+                            .borrow_mut()
+                            .push(fault);
                     }
                     self.answer(&frame);
                 }
@@ -723,12 +748,14 @@ impl<'a> Replay<'a> {
         panic!("never settled: still at it after {MOST_ACTS} acts of the user");
     }
 
-    /// How long after its deadline the user answers at `step` of start number `launch`.
-    fn lateness(&self, launch: usize, step: usize) -> Option<Duration> {
+    /// The fault that makes the user answer late at `step` of start number `launch`, and by how long.
+    fn lateness(&self, launch: usize, step: usize) -> Option<(Fault, Duration)> {
         self.launcher.faults.iter().find_map(|fault| {
             let here = fault.launch == launch && fault.step == step;
             match fault.kind {
-                FaultKind::LateAnswer { by_ms } if here => Some(Duration::from_millis(by_ms)),
+                FaultKind::LateAnswer { by_ms } if here => {
+                    Some((fault.clone(), Duration::from_millis(by_ms)))
+                }
                 _ => None,
             }
         })
@@ -746,8 +773,20 @@ impl<'a> Replay<'a> {
 
     /// Does what a user does with an agent that is gone or silent: send again, stop, then restart.
     fn try_again(&self, stopped: &mut Option<usize>) {
-        let (launch, _) = self.agent();
+        let (launch, agent) = self.agent();
         let status = self.session.status();
+        let fired = agent.fired.borrow().clone();
+        assert!(
+            fired.iter().any(|fault| fault.kind.stalls())
+                || !status.alive
+                    && fired
+                        .iter()
+                        .any(|f| matches!(f.kind, FaultKind::Exit { .. })),
+            "stuck without a cause: start {launch} needs the user's help (alive {}, in a turn {}) \
+             and met only {fired:?}",
+            status.alive,
+            status.running_turn
+        );
         if !status.alive {
             let prompt = self.launcher.steps.iter().find(|s| s.expects("user"));
             self.answer(prompt.expect("a recorded prompt").frame());

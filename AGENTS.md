@@ -217,7 +217,8 @@ Architectural mandates, standards, and workflows for this codebase.
     (a worktree branch—or closed worker branch—merged back into its base via Merge commit,
     Squash and commit or Rebase and merge: the read-only `preflight`/`preflight_branch`, the one
     `commands_for` list the preview shows and the merge runs, and the abort-only
-    `merge_with_method`), `github` (a branch's pull-request state, the compare URL, the unforced push; it also gives
+    `merge_with_method`), `merge_queue` (finished branches merged one at a time
+    behind the project's tests), `github` (a branch's pull-request state, the compare URL, the unforced push; it also gives
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
@@ -300,7 +301,8 @@ Architectural mandates, standards, and workflows for this codebase.
     (`store/schema_v14.rs`) admits the `blocked` and `failure` message kinds the same way and adds
     `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
     upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
-    inbox reads through. Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
+    inbox reads through. Schema v15 (`store/schema_v15.rs`) adds `merge_queues` and
+    `merge_queue_entries` (`store/merge_queue.rs`). Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
@@ -759,6 +761,31 @@ Architectural mandates, standards, and workflows for this codebase.
   `store::compare::tests::keep_archives_the_other_and_never_removes_a_dirty_worktree` that Keep
   This One archives, never deletes, is checked again in its transaction, and never has a dirty
   worktree removed.
+- **The merge queue moves one branch, and only to a commit whose tests passed**: `agent-kit`'s
+  `merge_queue` merges a queue's branches in turn (`Runner::run`, on a worker thread, writing
+  through the store writer; `join` queues the commit a branch is at, and that commit is what is
+  merged) onto its collecting branch. What a worker commits, and the repository's own
+  configuration and hooks, are untrusted. So the merge is made by `git merge-tree` and
+  `commit-tree`, and checked out, in a scratch repository of the queue's own (`scratch.rs`: no
+  hooks, no user, system or repository settings, so no filter or merge driver; the real one's
+  objects borrowed), outside the checkout. The real repository is only asked for refs and settings
+  and given objects, and its one ref write is `update-ref --no-deref <branch> <merge> <before>`,
+  with `core.hooksPath`, `core.fsmonitor` and every transport off. No git runs in the scratch
+  folder after the tests have. The test command is the user's, kept in the store, never read from
+  a branch; but what it starts (a Makefile, a build script) is the merged tree's, so it runs only
+  in bubblewrap (`confine.rs`): no network, no environment, no host process, an empty home, the
+  system and the folders the user names read-only, the scratch tree alone writable. Without a
+  bubblewrap that starts, the queue stops and tests nothing. A branch can still weaken the tests
+  it is judged by, and use the processor, memory and disk until the time limit. The collecting
+  branch is checked again before it moves: never the default branch (nor `main` or `master`, nor
+  any branch when git cannot tell which is the default), a symbolic ref, or one checked out,
+  rebased or bisected anywhere. A conflict, failed or late tests, or a commit that cannot be
+  merged sets the branch aside with the last 64 KiB of output, redacted, and the queue goes on; a
+  fault of the machine stops the run and leaves the entry waiting. After a stop anywhere,
+  `Store::unfinished_merge_queues` names what to run again, and git, not the store, says what has
+  landed: a tested merge already in the branch is recorded, one whose branch has not moved lands
+  without a second test, anything else is merged and tested afresh. `merge_queue::tests` prove
+  these. Nothing in the app starts a queue yet.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

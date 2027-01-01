@@ -28,7 +28,7 @@ pub const MAX_UNTRACKED_FILES: usize = 2_000;
 pub const MAX_CHECKPOINTS_PER_TAB: usize = 50;
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-const AUTHOR_NAME: &str = "agent-terminal";
+pub(crate) const AUTHOR_NAME: &str = "agent-terminal";
 pub(crate) const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
 const UPDATE_INDEX_BATCH: usize = 2_000;
 const UPDATE_INDEX_BYTES: usize = 64 * 1024;

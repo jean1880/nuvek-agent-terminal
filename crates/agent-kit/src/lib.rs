@@ -23,6 +23,7 @@ pub mod local_tools;
 pub mod mcp_guardian;
 pub mod mcp_transport;
 pub mod merge;
+pub mod merge_queue;
 pub mod native;
 pub mod ownership;
 pub mod paths;

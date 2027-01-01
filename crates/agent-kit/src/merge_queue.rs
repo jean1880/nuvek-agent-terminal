@@ -1,0 +1,389 @@
+mod confine;
+mod scratch;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub use confine::Sandbox;
+use confine::{check_readable, View};
+use scratch::{remove_tree, Made, Repo, Scratch};
+
+use crate::exec::{run_command_tailed, TailedEnd};
+use crate::store::{MergeEntry, MergeQueue, MergeQueueSettings, MergeState, Store};
+use crate::store_writer::StoreWriter;
+
+pub const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+type StoreResult<T> = Result<T, crate::store::StoreError>;
+
+/// Somewhere the queue's progress is stored, each write kept before the next step.
+pub trait QueueStore {
+    /// Runs `job` on the store and waits for its answer.
+    fn run<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        job: impl FnOnce(&Store) -> StoreResult<T> + Send + 'static,
+    ) -> Result<T, String>;
+}
+
+impl QueueStore for Store {
+    fn run<T: Send + 'static>(
+        &self,
+        _what: &'static str,
+        job: impl FnOnce(&Store) -> StoreResult<T> + Send + 'static,
+    ) -> Result<T, String> {
+        self.durably(job).map_err(|e| e.to_string())
+    }
+}
+
+impl QueueStore for StoreWriter {
+    fn run<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        job: impl FnOnce(&Store) -> StoreResult<T> + Send + 'static,
+    ) -> Result<T, String> {
+        self.durable_call(what, job)
+            .recv()
+            .map_err(|_| crate::store::StoreError::WriterGone)
+            .and_then(|answer| answer)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// What the queue just did for an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    MergeMade,
+    TestsStarting,
+    TestsPassed,
+    BranchMoved,
+    Finished,
+}
+
+/// Why a run of the queue ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    Empty,
+    Cancelled,
+}
+
+/// Where a queue works, how its tests are confined, and who hears of its progress.
+pub struct Runner<'a, S> {
+    pub store: &'a S,
+    pub scratch_root: &'a Path,
+    pub sandbox: Sandbox,
+    pub cancel: &'a AtomicBool,
+    pub on_step: &'a dyn Fn(i64, Step),
+}
+
+/// Checks what the user chose for a queue, and that its collecting branch may be moved.
+pub fn check_settings(settings: &MergeQueueSettings) -> Result<(), String> {
+    if settings.test_command.trim().is_empty() {
+        return Err("Enter the command that tests the project".to_owned());
+    }
+    if settings.test_command.contains('\0') {
+        return Err("The test command cannot hold a NUL byte".to_owned());
+    }
+    if settings.timeout_secs == 0 {
+        return Err("The tests need some time to run".to_owned());
+    }
+    let home = home();
+    for dir in &settings.readable {
+        check_readable(dir, home.as_deref(), &settings.repo)?;
+    }
+    Repo::open(&settings.repo)?
+        .collecting_tip(&settings.collecting)
+        .map(|_| ())
+}
+
+/// Adds a finished branch to a queue at the commit it is at now.
+pub fn join<S: QueueStore>(store: &S, queue: &MergeQueue, branch: &str) -> Result<i64, String> {
+    crate::worktree::precheck_name(branch, "branch name")?;
+    if branch == queue.settings.collecting {
+        return Err(format!("{branch} is the collecting branch itself"));
+    }
+    let tip = Repo::open(&queue.settings.repo)?.tip(branch)?;
+    let (queue, branch) = (queue.id.clone(), branch.to_owned());
+    store.run("queue a branch to merge", move |s| {
+        s.enqueue_merge(&queue, &branch, &tip)
+    })
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home != Path::new("/"))
+}
+
+/// Returns the last of an output as text, from its first whole line when it was cut.
+fn tail_text(bytes: &[u8], cut: bool) -> String {
+    let from = bytes.len().saturating_sub(OUTPUT_TAIL_BYTES);
+    let kept = &bytes[from..];
+    if !cut && from == 0 {
+        return String::from_utf8_lossy(kept).into_owned();
+    }
+    let line = kept.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+    format!(
+        "[earlier output left out]\n{}",
+        String::from_utf8_lossy(&kept[line..])
+    )
+}
+
+/// Takes the lock that keeps a second runner off the same queue.
+fn lock(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let failed = |e: &dyn std::fmt::Display| format!("Could not lock {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| failed(&e))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| failed(&e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err("This queue is already running".to_owned()),
+        Err(std::fs::TryLockError::Error(e)) => Err(failed(&e)),
+    }
+}
+
+impl<S: QueueStore> Runner<'_, S> {
+    /// Merges a queue's branches one at a time until none waits; an error leaves the rest waiting.
+    pub fn run(&self, queue_id: &str) -> Result<RunEnd, String> {
+        let id = queue_id.to_owned();
+        let queue = self
+            .store
+            .run("read a merge queue", move |s| s.merge_queue(&id))?
+            .ok_or("This merge queue no longer exists")?;
+        let root = self.scratch_root.join(&queue.id);
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if real(self.scratch_root).starts_with(real(&queue.settings.repo)) {
+            return Err("The queue's scratch folder is inside the repository".to_owned());
+        }
+        let _lock = lock(&self.scratch_root.join(format!("{}.lock", queue.id)))?;
+        check_settings(&queue.settings)?;
+        let repo = Repo::open(&queue.settings.repo)?;
+        let ended = self.drain(&queue, &repo, &root);
+        let removed = remove_tree(&root);
+        let ended = ended?;
+        removed.map(|()| ended)
+    }
+
+    fn drain(&self, queue: &MergeQueue, repo: &Repo, root: &Path) -> Result<RunEnd, String> {
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(RunEnd::Cancelled);
+            }
+            let id = queue.id.clone();
+            let Some(entry) = self
+                .store
+                .run("read a merge queue", move |s| s.next_merge(&id))?
+            else {
+                return Ok(RunEnd::Empty);
+            };
+            self.advance(queue, repo, root, &entry)?;
+        }
+    }
+
+    /// Takes one entry as far as it goes: merged, set aside, or back in the queue.
+    fn advance(
+        &self,
+        queue: &MergeQueue,
+        repo: &Repo,
+        root: &Path,
+        entry: &MergeEntry,
+    ) -> Result<(), String> {
+        let settings = &queue.settings;
+        let before = repo.collecting_tip(&settings.collecting)?;
+        let scratch = Scratch::fresh(repo, root)?;
+        if let (MergeState::Passed, Some(from), Some(merge)) =
+            (entry.state, &entry.before_commit, &entry.merge_commit)
+        {
+            if scratch.has_commit(merge)? {
+                if scratch.holds(&before, merge)?? {
+                    return self.merged(entry);
+                }
+                if *from == before && entry.test_command.as_ref() == Some(&settings.test_command) {
+                    return self.land(settings, repo, entry, from, merge);
+                }
+            }
+        }
+        if !scratch.has_commit(&entry.branch_tip)? {
+            let why = "The commit that was queued is no longer in the repository.";
+            return self.aside(
+                entry,
+                MergeState::Unmergeable,
+                &before,
+                None,
+                why.to_owned(),
+            );
+        }
+        match scratch.holds(&before, &entry.branch_tip)? {
+            Ok(false) => {}
+            Ok(true) => {
+                let why = String::new();
+                return self.aside(entry, MergeState::AlreadyMerged, &before, None, why);
+            }
+            Err(why) => return self.aside(entry, MergeState::Unmergeable, &before, None, why),
+        }
+        let merge = match scratch.merge(&before, &entry.branch_tip, &entry.branch)? {
+            Made::Commit(merge) => merge,
+            Made::Aside(state, why) => return self.aside(entry, state, &before, None, why),
+        };
+        (self.on_step)(entry.id, Step::MergeMade);
+        self.probe(settings, repo, &scratch)?;
+        if let Some(why) = scratch.checkout(&before, &merge)? {
+            return self.aside(entry, MergeState::Unmergeable, &before, None, why);
+        }
+        self.test(settings, repo, &scratch, entry, &before, &merge)
+    }
+
+    fn view<'v>(
+        settings: &'v MergeQueueSettings,
+        repo: &'v Repo,
+        scratch: &'v Scratch<'_>,
+        home: Option<&'v Path>,
+    ) -> View<'v> {
+        View {
+            tree: &scratch.tree,
+            objects: &repo.objects,
+            readable: &settings.readable,
+            home,
+        }
+    }
+
+    /// Checks that the sandbox starts here, so that its failure is never taken for a test's.
+    fn probe(
+        &self,
+        settings: &MergeQueueSettings,
+        repo: &Repo,
+        scratch: &Scratch<'_>,
+    ) -> Result<(), String> {
+        let home = home();
+        let view = Self::view(settings, repo, scratch, home.as_deref());
+        let ran = run_command_tailed(
+            self.sandbox.command(&view, "exit 0"),
+            "the test sandbox",
+            PROBE_TIMEOUT,
+            OUTPUT_TAIL_BYTES,
+            &AtomicBool::new(false),
+        )?;
+        match ran.end {
+            TailedEnd::Exited(status) if status.success() => Ok(()),
+            _ => Err(agent_core::redact::redact(&format!(
+                "The sandbox for the tests does not start here, so nothing was tested: {}",
+                tail_text(&ran.tail, ran.cut).trim()
+            ))),
+        }
+    }
+
+    fn test(
+        &self,
+        settings: &MergeQueueSettings,
+        repo: &Repo,
+        scratch: &Scratch<'_>,
+        entry: &MergeEntry,
+        before: &str,
+        merge: &str,
+    ) -> Result<(), String> {
+        let id = entry.id;
+        let record = (
+            before.to_owned(),
+            merge.to_owned(),
+            settings.test_command.clone(),
+        );
+        self.store.run("start a merge's tests", move |s| {
+            s.start_merge_tests(id, &record.0, &record.1, &record.2)
+        })?;
+        (self.on_step)(id, Step::TestsStarting);
+        let home = home();
+        let view = Self::view(settings, repo, scratch, home.as_deref());
+        let ran = run_command_tailed(
+            self.sandbox.command(&view, &settings.test_command),
+            "the tests",
+            Duration::from_secs(settings.timeout_secs),
+            OUTPUT_TAIL_BYTES,
+            self.cancel,
+        )?;
+        let output = tail_text(&ran.tail, ran.cut);
+        match ran.end {
+            TailedEnd::Exited(status) if status.success() => {
+                self.store.run("record passed tests", move |s| {
+                    s.pass_merge_tests(id, &output)
+                })?;
+                (self.on_step)(id, Step::TestsPassed);
+                self.land(settings, repo, entry, before, merge)
+            }
+            TailedEnd::Exited(status) => self.aside(
+                entry,
+                MergeState::TestsFailed,
+                before,
+                status.code(),
+                output,
+            ),
+            TailedEnd::TimedOut => self.aside(entry, MergeState::TimedOut, before, None, output),
+            TailedEnd::Cancelled => self.requeue(entry),
+        }
+    }
+
+    /// Moves the collecting branch to a tested merge, or queues it again when the branch moved.
+    fn land(
+        &self,
+        settings: &MergeQueueSettings,
+        repo: &Repo,
+        entry: &MergeEntry,
+        before: &str,
+        merge: &str,
+    ) -> Result<(), String> {
+        if repo.collecting_tip(&settings.collecting)? != before {
+            return self.requeue(entry);
+        }
+        if let Err(why) = repo.advance(&settings.collecting, before, merge) {
+            return match repo.tip(&settings.collecting)? {
+                now if now == merge => self.merged(entry),
+                now if now != before => self.requeue(entry),
+                _ => Err(why),
+            };
+        }
+        (self.on_step)(entry.id, Step::BranchMoved);
+        self.merged(entry)
+    }
+
+    fn merged(&self, entry: &MergeEntry) -> Result<(), String> {
+        let id = entry.id;
+        self.store
+            .run("record a merge", move |s| s.finish_merged(id))?;
+        (self.on_step)(id, Step::Finished);
+        Ok(())
+    }
+
+    fn requeue(&self, entry: &MergeEntry) -> Result<(), String> {
+        let id = entry.id;
+        self.store
+            .run("queue a merge again", move |s| s.requeue_merge(id))
+    }
+
+    fn aside(
+        &self,
+        entry: &MergeEntry,
+        state: MergeState,
+        before: &str,
+        exit_code: Option<i32>,
+        output: String,
+    ) -> Result<(), String> {
+        let (id, before) = (entry.id, before.to_owned());
+        self.store.run("set a branch aside", move |s| {
+            s.finish_unmoved(id, state, &before, exit_code, &output)
+        })?;
+        (self.on_step)(id, Step::Finished);
+        Ok(())
+    }
+}

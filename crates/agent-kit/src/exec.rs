@@ -204,6 +204,110 @@ fn run_capped(
     Ok((output, dropped))
 }
 
+/// How a command run by [`run_command_tailed`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailedEnd {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+/// A finished command with the last bytes of its output and errors, in the order written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tailed {
+    pub end: TailedEnd,
+    pub tail: Vec<u8>,
+    pub cut: bool,
+}
+
+/// Runs a command in its own process group until it ends, `cancel` is set or time is up.
+pub fn run_command_tailed(
+    mut cmd: std::process::Command,
+    name: &str,
+    timeout: std::time::Duration,
+    cap: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Tailed, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const EXIT_GRACE: Duration = Duration::from_millis(500);
+    let failed = |err: std::io::Error| format!("Could not run {name}: {err}");
+    let (mut reader, writer) = std::io::pipe().map_err(failed)?;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone().map_err(failed)?)
+        .stderr(writer)
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(failed)?;
+    drop(cmd);
+
+    let started = Instant::now();
+    let mut tail = std::collections::VecDeque::new();
+    let mut cut = false;
+    let mut open = true;
+    let mut end: Option<(TailedEnd, Instant)> = None;
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some((end, at)) = end {
+            if !open || at.elapsed() >= EXIT_GRACE {
+                return Ok(Tailed {
+                    end,
+                    tail: tail.into(),
+                    cut,
+                });
+            }
+        } else {
+            let stop = if cancel.load(Ordering::Relaxed) {
+                Some(TailedEnd::Cancelled)
+            } else if started.elapsed() >= timeout {
+                Some(TailedEnd::TimedOut)
+            } else {
+                None
+            };
+            if stop.is_some() {
+                if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                end = stop.map(|stop| (stop, Instant::now()));
+            } else if let Some(status) = child
+                .try_wait()
+                .map_err(|err| format!("Failed while waiting for {name}: {err}"))?
+            {
+                end = Some((TailedEnd::Exited(status), Instant::now()));
+            }
+        }
+        if !open {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let mut pfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 {
+            continue;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => open = false,
+            Ok(n) => {
+                tail.extend(&chunk[..n]);
+                if tail.len() > cap {
+                    tail.drain(..tail.len() - cap);
+                    cut = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => open = false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +347,45 @@ mod tests {
         assert_eq!(out.stdout.len(), 1000);
         assert!(out.stdout.starts_with(b"abcdefghij"));
         assert_eq!(out.stderr, b"done\n");
+    }
+
+    fn tailed(script: &str, timeout: Duration, cancel: bool) -> Tailed {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let cancel = std::sync::atomic::AtomicBool::new(cancel);
+        run_command_tailed(cmd, "tailed", timeout, 1000, &cancel).unwrap()
+    }
+
+    #[test]
+    fn a_tailed_run_keeps_the_last_bytes_of_both_outputs_in_order() {
+        let long = Duration::from_secs(20);
+        let out = tailed(
+            "i=0; while [ $i -lt 2000 ]; do echo abcdefghi; i=$((i+1)); done; echo out; echo err >&2; exit 3",
+            long,
+            false,
+        );
+        assert!(matches!(out.end, TailedEnd::Exited(s) if s.code() == Some(3)));
+        assert_eq!(out.tail.len(), 1000);
+        assert!(out.cut);
+        assert!(out.tail.ends_with(b"abcdefghi\nout\nerr\n"));
+        let short = tailed("echo one; echo two >&2", long, false);
+        assert_eq!(
+            (short.tail.as_slice(), short.cut),
+            (&b"one\ntwo\n"[..], false)
+        );
+    }
+
+    #[test]
+    fn a_tailed_run_ends_on_time_or_when_cancelled_even_while_it_floods() {
+        let flood = "while :; do echo flood; done";
+        let out = tailed(flood, Duration::from_millis(200), false);
+        assert_eq!(out.end, TailedEnd::TimedOut);
+        assert!(out.cut);
+        let out = tailed(flood, Duration::from_secs(20), true);
+        assert_eq!(out.end, TailedEnd::Cancelled);
+        let held = tailed("sleep 30 & echo gone", Duration::from_secs(20), false);
+        assert!(matches!(held.end, TailedEnd::Exited(s) if s.success()));
+        assert_eq!(held.tail, b"gone\n");
     }
 
     /// Kills the holder process when dropped.

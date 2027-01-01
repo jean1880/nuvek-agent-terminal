@@ -3,6 +3,7 @@ use super::*;
 use crate::always_allow::{Checked, HiddenCheck};
 use crate::chat::session::scripted_tests::minimal_env;
 use crate::chat::session::surroundings::{Checker, Clock, Launcher, OnExit, OnLine, Wait};
+use crate::testutil::seeds::Failure;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -13,16 +14,18 @@ use std::task::{Poll, Waker};
 
 mod rules;
 
+pub(super) const STOP_DOES_NOTHING: &str =
+    "Stop does nothing: the turn goes on with an agent that does not answer";
 const WRITE_FAILURE_GRACE: Duration = Duration::from_secs(1);
 const MOST_ACTS: usize = 40;
 const MOST_WAITS: u64 = 20_000;
 const MOST_TURNS_OF_THE_LOOP: usize = 100_000;
 
-static PANICS_ELSEWHERE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PANICS_ELSEWHERE: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 
 thread_local! {
     static SIMULATES: Cell<bool> = const { Cell::new(false) };
-    static PANICS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static PANICS: RefCell<Vec<Failure>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Keeps every panic from now on, since the main loop and the worker threads drop theirs.
@@ -31,9 +34,7 @@ pub(super) fn keep_panics() {
     HOOK.call_once(|| {
         let usual = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let said = info.payload_as_str().unwrap_or("a panic without a message");
-            let place = info.location().map(ToString::to_string).unwrap_or_default();
-            let panic = format!("{said} (at {place})");
+            let panic = Failure::of_panic(info);
             if SIMULATES.get() {
                 PANICS.with(|panics| panics.borrow_mut().push(panic));
             } else if let Ok(mut elsewhere) = PANICS_ELSEWHERE.lock() {
@@ -47,12 +48,12 @@ pub(super) fn keep_panics() {
 }
 
 /// Takes every panic of the threads that run no simulation.
-pub(super) fn panics_elsewhere() -> Vec<String> {
+pub(super) fn panics_elsewhere() -> Vec<Failure> {
     std::mem::take(&mut *PANICS_ELSEWHERE.lock().expect("the panics"))
 }
 
 /// The first panic of this thread since [`keep_panics`].
-fn first_panic() -> Option<String> {
+fn first_panic() -> Option<Failure> {
     PANICS.with(|panics| panics.borrow().first().cloned())
 }
 
@@ -181,6 +182,54 @@ fn message_in(frame: &Value) -> Option<&str> {
     text.as_str().filter(|_| frame["method"] == "turn/start")
 }
 
+/// Whether a line asks the agent to stop its turn.
+fn is_interrupt(frame: &Value) -> bool {
+    frame["request"]["subtype"] == "interrupt" || frame["method"] == "turn/interrupt"
+}
+
+/// What an agent prints for `line`, a message or an interrupt its recording has no place for.
+fn reply_to(line: &Value) -> Vec<Value> {
+    let id = &line["id"];
+    let thread = &line["params"]["threadId"];
+    if is_interrupt(line) {
+        if line["method"].is_string() {
+            let turn =
+                json!({"id": line["params"]["turnId"], "items": [], "status": "interrupted"});
+            return vec![
+                json!({"id": id, "result": {}}),
+                json!({"method": "turn/completed", "params": {"threadId": thread, "turn": turn}}),
+            ];
+        }
+        let response = json!({"subtype": "success", "request_id": line["request_id"]});
+        return vec![
+            json!({"type": "control_response", "response": response}),
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true}),
+        ];
+    }
+    let Some(text) = message_in(line) else {
+        return Vec::new();
+    };
+    let (answer, own_id) = (format!("You wrote: {text}"), text.replace(' ', "-"));
+    if line["method"].is_null() {
+        let content = json!([{"type": "text", "text": answer}]);
+        let message = json!({"id": own_id, "role": "assistant", "content": content});
+        return vec![
+            json!({"type": "assistant", "uuid": own_id, "message": message}),
+            json!({"type": "result", "subtype": "success", "is_error": false}),
+        ];
+    }
+    let turn = |status: &str| json!({"id": own_id, "items": [], "status": status});
+    let item = json!({"type": "agentMessage", "id": format!("of-{own_id}"), "text": answer});
+    let of_turn = json!({"threadId": thread, "turnId": own_id, "item": item});
+    vec![
+        json!({"id": id, "result": {"turn": turn("inProgress")}}),
+        json!({"method": "turn/started", "params": {"threadId": thread, "turn": turn("inProgress")}}),
+        json!({"method": "item/started", "params": of_turn}),
+        json!({"method": "item/completed", "params": of_turn}),
+        json!({"method": "turn/completed", "params": {"threadId": thread, "turn": turn("completed")}}),
+    ]
+}
+
 /// Whether the recorded agent is Codex.
 pub(super) fn is_codex(steps: &[Step]) -> bool {
     steps
@@ -282,12 +331,6 @@ fn kind(frame: &Value) -> [Option<&str>; 5] {
     ]
 }
 
-/// A user's message as it was written to an agent, and whether the agent could read it.
-struct Delivered {
-    text: String,
-    read: bool,
-}
-
 /// What becomes of a line written to a simulated agent.
 #[derive(Clone, Copy, PartialEq)]
 enum Stdin {
@@ -305,7 +348,7 @@ struct AgentState {
     clock: Rc<SimulatedClock>,
     alive: Cell<bool>,
     stdin: Cell<Stdin>,
-    messages: RefCell<Vec<Delivered>>,
+    messages: RefCell<Vec<String>>,
     unread: RefCell<VecDeque<Value>>,
     arrived: Signal,
     unexpected: RefCell<Vec<Value>>,
@@ -321,19 +364,50 @@ struct AgentState {
 }
 
 impl AgentState {
-    /// Waits for a line of the same kind as `frame`, setting the others aside.
-    async fn expect(&self, step: usize, frame: &Value) -> Value {
+    /// Waits for a line of the same kind as `frame`, or returns none when it is stopped instead.
+    async fn expect(&self, step: usize, frame: &Value) -> Option<Value> {
         loop {
             while let Some(line) = self.next_line() {
                 if kind(&line) == kind(frame) {
                     *self.expecting.borrow_mut() = None;
-                    return line;
+                    return Some(line);
+                }
+                if is_interrupt(&line) {
+                    *self.expecting.borrow_mut() = None;
+                    self.reply(line);
+                    return None;
                 }
                 self.unexpected.borrow_mut().push(line);
             }
             *self.expecting.borrow_mut() = Some((step, frame.clone()));
             self.arrived.taken().await;
         }
+    }
+
+    /// Prints what the agent answers `line` with, or sets the line aside.
+    fn reply(&self, line: Value) {
+        let answer = reply_to(&line);
+        if answer.is_empty() {
+            self.unexpected.borrow_mut().push(line);
+        }
+        for frame in answer {
+            (self.print)(&frame.to_string());
+        }
+    }
+
+    /// Answers whatever it is sent from now on.
+    async fn serve(&self) {
+        loop {
+            while let Some(line) = self.next_line() {
+                self.reply(line);
+            }
+            self.arrived.taken().await;
+        }
+    }
+
+    /// Whether the agent takes in what it is sent and can answer.
+    fn answers(&self) -> bool {
+        self.alive.get() && !self.hung.get() && self.stdin.get() == Stdin::Read
     }
 
     fn next_line(&self) -> Option<Value> {
@@ -354,10 +428,7 @@ impl AgentState {
         self.fired.borrow_mut().extend(self.unread_from_now.take());
         let line: Value = serde_json::from_str(line).expect("the session writes JSON");
         if let Some(text) = message_in(&line) {
-            self.messages.borrow_mut().push(Delivered {
-                text: text.to_owned(),
-                read: self.stdin.get() == Stdin::Read,
-            });
+            self.messages.borrow_mut().push(text.to_owned());
         }
         match self.stdin.get() {
             Stdin::Read => {
@@ -399,6 +470,12 @@ impl AgentState {
                         self.exit(code);
                         return;
                     }
+                    FaultKind::ExitAfter { by_ms, code } => {
+                        self.clock.wait(Duration::from_millis(by_ms)).await;
+                        self.fired.borrow_mut().push(fault.clone());
+                        self.exit(code);
+                        return;
+                    }
                     FaultKind::Hang => {
                         self.fired.borrow_mut().push(fault.clone());
                         self.hung.set(true);
@@ -415,6 +492,7 @@ impl AgentState {
                     }
                     FaultKind::LateReply { .. } => self.wants_asking.set(Some(fault.clone())),
                     FaultKind::LateAnswer { .. }
+                    | FaultKind::RefusedStart
                     | FaultKind::SlowCheck { .. }
                     | FaultKind::Swap => {}
                 }
@@ -430,6 +508,11 @@ impl AgentState {
                             frame["id"] = id.clone();
                         }
                     }
+                    let refused = |f: &&Fault| f.kind == FaultKind::RefusedStart && f.step == index;
+                    if let Some(fault) = faults.iter().find(refused) {
+                        self.fired.borrow_mut().push(fault.clone());
+                        frame = json!({"id": frame["id"], "error": {"message": "not now"}});
+                    }
                     (self.print)(&frame.to_string());
                     let swapped = faults
                         .iter()
@@ -438,7 +521,9 @@ impl AgentState {
                 }
                 Step::Expect { after, frame } => {
                     self.clock.wait(after).await;
-                    let line = self.expect(index, &frame).await;
+                    let Some(line) = self.expect(index, &frame).await else {
+                        break;
+                    };
                     if let Some(id) = frame["request_id"].as_str() {
                         ids.insert(id.to_owned(), line["request_id"].clone());
                     }
@@ -449,6 +534,7 @@ impl AgentState {
             }
         }
         self.finished.set(true);
+        self.serve().await;
     }
 }
 
@@ -638,6 +724,17 @@ pub(super) struct Run {
     pub(super) took: Duration,
     pub(super) replies: Vec<Result<Value, String>>,
     pub(super) fired: Vec<Fault>,
+    pub(super) broken: Vec<Failure>,
+}
+
+impl Run {
+    /// The first rule it broke in a way that is neither Stop's known failure nor in `known`.
+    pub(super) fn unknown(&self, known: &[&str]) -> Option<&Failure> {
+        self.broken.iter().find(|failure| {
+            let whole = failure.to_string();
+            whole != STOP_DOES_NOTHING && !known.contains(&whole.as_str())
+        })
+    }
 }
 
 /// A session on a simulated agent that plays a recording.
@@ -649,6 +746,8 @@ pub(super) struct Replay<'a> {
     thread: ThreadId,
     answered: Cell<Option<(usize, usize)>>,
     sent: RefCell<Vec<String>>,
+    helped: Cell<usize>,
+    broken: RefCell<Vec<Failure>>,
     cards: Rc<RefCell<Cards>>,
     replies: Rc<RefCell<Vec<Result<Value, String>>>>,
     pub(super) clock: Rc<SimulatedClock>,
@@ -717,6 +816,8 @@ impl<'a> Replay<'a> {
             thread,
             answered: Cell::new(None),
             sent: RefCell::default(),
+            helped: Cell::new(0),
+            broken: RefCell::default(),
             cards,
             replies: Rc::default(),
             clock,
@@ -726,8 +827,8 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// Plays `recording` under `faults` until all is at rest, or says which rule was broken.
-    pub(super) fn run(recording: &str, faults: &[Fault]) -> Result<Run, String> {
+    /// Plays `recording` under `faults` until all is at rest, or says what kept it from that.
+    pub(super) fn run(recording: &str, faults: &[Fault]) -> Result<Run, Failure> {
         let run = || {
             in_loop(|ctx| {
                 let replay = Replay::with_faults(ctx, recording, faults);
@@ -736,19 +837,21 @@ impl<'a> Replay<'a> {
                 let replies = replay.replies.borrow().clone();
                 let agents = replay.launcher.agents.borrow().clone();
                 let fired = agents.iter().flat_map(|agent| agent.fired.borrow().clone());
-                let run = Run {
+                let mut run = Run {
                     fired: fired.collect(),
                     transcript: replay.transcript(),
                     launches,
                     took: replay.clock.now(),
                     replies,
+                    broken: Vec::new(),
                 };
                 replay.check_the_rules();
+                run.broken = replay.broken.take();
                 run
             })
         };
         catch_unwind(AssertUnwindSafe(run))
-            .map_err(|_| first_panic().unwrap_or_else(|| "a panic without a message".to_owned()))
+            .map_err(|_| first_panic().unwrap_or_else(|| Failure::new("an unseen panic", "")))
     }
 
     /// Runs everything that is ready without moving the clock.
@@ -829,7 +932,7 @@ impl<'a> Replay<'a> {
         let late = self.clock.wait(REPLY_WAITS + Duration::from_millis(by_ms));
         glib::spawn_future_local(async move {
             late.await;
-            if agent.alive.get() && !agent.hung.get() && agent.stdin.get() == Stdin::Read {
+            if agent.answers() {
                 let response = json!({"subtype": "success", "request_id": id,
                     "response": {"output": "a late reply"}});
                 agent.fired.borrow_mut().push(fault);
@@ -957,21 +1060,11 @@ impl<'a> Replay<'a> {
 
     /// Does what a user does with an agent that is gone or silent: send again, stop, then restart.
     fn try_again(&self, stopped: &mut Option<usize>) {
+        self.helped.set(self.helped.get() + 1);
         self.a_deaf_agent_is_noticed();
+        self.a_stuck_session_has_a_cause();
         let (launch, agent) = self.agent();
         let status = self.session.status();
-        let fired = agent.fired.borrow().clone();
-        assert!(
-            fired.iter().any(|fault| fault.kind.stalls())
-                || !status.alive
-                    && fired
-                        .iter()
-                        .any(|f| matches!(f.kind, FaultKind::Exit { .. })),
-            "stuck without a cause: start {launch} needs the user's help (alive {}, in a turn {}) \
-             and met only {fired:?}",
-            status.alive,
-            status.running_turn
-        );
         if !status.alive {
             let mut recorded = self.launcher.steps.iter().map(Step::frame);
             let prompt = recorded.find_map(message_in);
@@ -980,6 +1073,14 @@ impl<'a> Replay<'a> {
             *stopped = Some(launch);
             self.session.interrupt();
         } else {
+            if status.running_turn {
+                let goes_on = if agent.answers() {
+                    "the turn goes on with an agent that answers"
+                } else {
+                    "the turn goes on with an agent that does not answer"
+                };
+                self.broke("Stop does nothing", goes_on);
+            }
             self.session.reload_session();
         }
     }

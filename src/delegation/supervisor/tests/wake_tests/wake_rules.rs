@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::seeds::{fewest, number, Numbers};
+use crate::testutil::seeds::{fewest, number, Failure, Numbers};
 use std::cell::Cell;
 
 /// One thing that happens to a root and the worker it started.
@@ -96,16 +96,15 @@ impl Inbox {
     }
 
     /// Checks that each new wake told the root of messages it was not told of, and all it has.
-    fn no_message_is_sent_twice(&mut self) -> Result<(), String> {
+    fn no_message_is_sent_twice(&mut self) -> Result<(), Failure> {
         let wakes = self.r.wakes();
         let unread = unread(&self.sup, &self.root);
         for wake in &wakes[self.wakes..] {
             let words = wake.split("[agent-terminal] ").nth(1);
             let told = words.and_then(|words| words.split(' ').next()?.parse::<u64>().ok());
             if told != Some(unread) || self.told == self.asked {
-                return Err(format!(
-                    "a message is sent twice: a wake told of {told:?} with {unread} unread"
-                ));
+                let seen = format!("a wake told of {told:?} with {unread} unread");
+                return Err(Failure::new("a message is sent twice", seen));
             }
             self.told = self.asked;
         }
@@ -114,19 +113,18 @@ impl Inbox {
     }
 
     /// Checks that the root was told of every message it has not read.
-    fn no_message_is_lost(&self) -> Result<(), String> {
+    fn no_message_is_lost(&self) -> Result<(), Failure> {
         let unread = unread(&self.sup, &self.root);
         if unread > 0 && self.told < self.asked {
-            return Err(format!(
-                "a message is lost: {unread} unread and no wake since"
-            ));
+            let seen = format!("{unread} unread and no wake since");
+            return Err(Failure::new("a message is lost", seen));
         }
         Ok(())
     }
 }
 
 /// Takes `steps` with a new root, and says which rule was broken.
-fn run(steps: &[Step]) -> Result<(), String> {
+fn run(steps: &[Step]) -> Result<(), Failure> {
     let mut came_to = Ok(());
     in_context(async {
         let (dir, sup, root) = harness();

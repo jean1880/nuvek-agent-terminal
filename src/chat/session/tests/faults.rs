@@ -14,6 +14,8 @@ pub(super) struct Fault {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) enum FaultKind {
     Exit { printed: usize, code: Option<i32> },
+    ExitAfter { by_ms: u64, code: Option<i32> },
+    RefusedStart,
     Hang,
     LateAnswer { by_ms: u64 },
     LateReply { by_ms: u64 },
@@ -26,11 +28,20 @@ impl FaultKind {
     /// Whether an agent that met this can leave its turn open for good.
     pub(super) fn stalls(&self) -> bool {
         match self {
-            Self::Hang | Self::StdinStops { .. } | Self::LateAnswer { .. } => true,
-            Self::Exit { .. } | Self::LateReply { .. } | Self::SlowCheck { .. } | Self::Swap => {
-                false
+            Self::RefusedStart | Self::Hang | Self::StdinStops { .. } | Self::LateAnswer { .. } => {
+                true
             }
+            Self::Exit { .. }
+            | Self::ExitAfter { .. }
+            | Self::LateReply { .. }
+            | Self::SlowCheck { .. }
+            | Self::Swap => false,
         }
+    }
+
+    /// Whether an agent that met this is gone.
+    pub(super) fn ends(&self) -> bool {
+        matches!(self, Self::Exit { .. } | Self::ExitAfter { .. })
     }
 }
 

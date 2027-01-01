@@ -3,12 +3,17 @@ use crate::chat::view::model::{Body, Transcript};
 
 const MOST_TRIES: usize = 4;
 
-/// What a thread shows once `events` have reached it, a row each.
-fn rows<'a>(events: impl Iterator<Item = &'a Envelope>, driver: Driver) -> Vec<String> {
+/// The thread as the view keeps it once `events` have reached it.
+fn thread_of<'a>(events: impl Iterator<Item = &'a Envelope>, driver: Driver) -> Transcript {
     let mut thread = Transcript::new();
     for event in events {
         thread.apply(event, driver);
     }
+    thread
+}
+
+/// What a thread shows, a row each.
+fn rows(thread: &Transcript) -> Vec<String> {
     let mut rows = Vec::new();
     let mut next: Vec<&String> = thread.order().iter().rev().collect();
     while let Some(item) = next.pop().and_then(|id| thread.get(id)) {
@@ -28,12 +33,22 @@ fn row(mut body: Body) -> String {
     format!("{body:?}")
 }
 
+/// Ends the run over a rule no later check can follow.
+fn give_up(name: &str, seen: impl Into<String>) -> ! {
+    std::panic::panic_any(Failure::new(name, seen))
+}
+
 impl Replay<'_> {
     /// Checks a run that is at rest against every rule.
     pub(super) fn check_the_rules(&self) {
-        self.the_thread_takes_a_new_message();
+        self.a_new_message_is_answered();
         self.each_message_is_kept_and_sent_once();
         self.the_saved_thread_is_the_shown_one();
+    }
+
+    /// Notes a broken rule and lets the run go on.
+    pub(super) fn broke(&self, name: &str, seen: impl Into<String>) {
+        self.broken.borrow_mut().push(Failure::new(name, seen));
     }
 
     /// Checks that each open card was asked for by a process that still runs.
@@ -41,72 +56,118 @@ impl Replay<'_> {
         let cards = self.cards.borrow();
         let orphan = cards.open.iter().find(|(_, agent)| !agent.alive.get());
         if let Some((request, _)) = orphan {
-            panic!("a card is open for a dead process: {request}");
+            give_up("a card is open for a dead process", request.as_str());
         }
     }
 
     /// Checks that no turn goes on with an agent whose stdin is known to be broken.
     pub(super) fn a_deaf_agent_is_noticed(&self) {
-        let (_, agent) = self.agent();
+        let (launch, agent) = self.agent();
         let status = self.session.status();
-        assert!(
-            !(status.alive && status.running_turn && agent.stdin.get() == Stdin::Broken),
-            "the thread takes no new message: its turn goes on with an agent that cannot hear"
-        );
+        if status.alive && status.running_turn && agent.stdin.get() == Stdin::Broken {
+            give_up(
+                "a turn goes on with an agent that cannot hear",
+                format!("start {launch}"),
+            );
+        }
     }
 
-    /// Checks that an agent reads what the user sends next.
-    fn the_thread_takes_a_new_message(&self) {
+    /// Checks that a session which needs the user's help met a fault that explains it.
+    pub(super) fn a_stuck_session_has_a_cause(&self) {
+        let (launch, agent) = self.agent();
+        let status = self.session.status();
+        let fired = agent.fired.borrow();
+        let caused = fired
+            .iter()
+            .any(|fault| fault.kind.stalls() || !status.alive && fault.kind.ends());
+        if !caused {
+            give_up(
+                "stuck without a cause",
+                format!(
+                    "start {launch}, alive {}, in a turn {}, met only {fired:?}",
+                    status.alive, status.running_turn
+                ),
+            );
+        }
+    }
+
+    /// Checks that the agent answers what the user sends next, if only after it was started again.
+    fn a_new_message_is_answered(&self) {
         for _ in 0..MOST_TRIES {
-            let text = self.say("One more thing.");
-            self.settle();
-            while self.clock.end_next_wait(Duration::MAX) {
-                self.settle();
-            }
-            if self.deliveries(&text).contains(&true) {
+            let helped = self.helped.get();
+            self.say("One more thing.");
+            self.live_through();
+            if self.the_newest_message_is_answered() {
                 return;
             }
-            self.a_deaf_agent_is_noticed();
-            let (_, agent) = self.agent();
-            if self.session.status().alive {
-                assert!(
-                    agent.hung.get() || agent.stdin.get() == Stdin::Unread,
-                    "the thread takes no new message: a sound agent never got {text:?}"
-                );
-                self.session.reload_session();
+            if self.helped.get() == helped {
+                break;
             }
         }
-        panic!("the thread takes no new message: {MOST_TRIES} were sent and none was read");
+        let newest = self.sent.borrow().last().cloned();
+        self.broke("a new message gets no answer", format!("{newest:?}"));
     }
 
-    /// Whether the agent could read `text`, for each time it was written to one.
-    fn deliveries(&self, text: &str) -> Vec<bool> {
-        let agents = self.launcher.agents.borrow();
-        let of = |agent: &Rc<AgentState>| -> Vec<bool> {
-            let messages = agent.messages.borrow();
-            let same = messages.iter().filter(|message| message.text == text);
-            same.map(|message| message.read).collect()
+    /// Whether the thread shows an answer to the last message sent, in a turn that completed.
+    fn the_newest_message_is_answered(&self) -> bool {
+        let seen = self.seen.borrow();
+        let sent = self.sent.borrow();
+        let Some(newest) = sent.last() else {
+            return false;
         };
-        agents.iter().flat_map(of).collect()
+        let asked = seen.iter().rposition(
+            |shown| matches!(&shown.event, Event::ContentSnapshot { text, .. } if text == newest),
+        );
+        let Some(asked) = asked else {
+            return false;
+        };
+        let completed = seen[asked..].iter().any(|shown| {
+            matches!(
+                shown.event,
+                Event::TurnCompleted {
+                    state: TurnState::Completed,
+                    ..
+                }
+            )
+        });
+        let thread = thread_of(seen.iter(), self.session.driver());
+        let bodies = thread.order().iter().filter_map(|id| thread.get(id));
+        let answered = bodies
+            .map(|item| &item.body)
+            .skip_while(|body| !matches!(body, Body::User { text, .. } if text == newest))
+            .any(|body| matches!(body, Body::Assistant { text, .. } if !text.is_empty()));
+        completed && answered
+    }
+
+    /// How many times `text` was written to an agent.
+    fn deliveries(&self, text: &str) -> usize {
+        let agents = self.launcher.agents.borrow();
+        let messages = |agent: &Rc<AgentState>| {
+            let messages = agent.messages.borrow();
+            messages.iter().filter(|message| *message == text).count()
+        };
+        agents.iter().map(messages).sum()
     }
 
     /// Checks that each message of the user is in the thread once and went to an agent once.
     fn each_message_is_kept_and_sent_once(&self) {
-        let driver = self.session.driver();
-        let mut saved = Transcript::new();
-        for (_, event) in self.stored() {
-            saved.apply(&event, driver);
-        }
-        let saved = saved.user_messages();
+        let stored = self.stored();
+        let events = stored.iter().map(|(_, event)| event);
+        let saved = thread_of(events, self.session.driver()).user_messages();
         for text in self.sent.borrow().iter() {
             let kept = saved.iter().filter(|message| *message == text).count();
-            assert_eq!(kept, 1, "a message is lost: {text:?} is saved {kept} times");
-            let times = self.deliveries(text).len();
-            assert!(times > 0, "a message is lost: no agent was sent {text:?}");
-            assert!(
-                times < 2,
-                "a message is sent twice: {text:?}, {times} times"
-            );
+            if kept != 1 {
+                let seen = format!("{text:?} is saved {kept} times");
+                self.broke("a message is not saved once", seen);
+            }
+            match self.deliveries(text) {
+                0 => self.broke("no agent was sent a message", format!("{text:?}")),
+                1 => {}
+                times => self.broke(
+                    "a message is sent twice",
+                    format!("{text:?}, {times} times"),
+                ),
+            }
         }
     }
 
@@ -114,14 +175,14 @@ impl Replay<'_> {
     fn the_saved_thread_is_the_shown_one(&self) {
         let driver = self.session.driver();
         let stored = self.stored();
-        let saved = rows(stored.iter().map(|(_, event)| event), driver);
-        let shown = rows(self.seen.borrow().iter(), driver);
+        let saved = rows(&thread_of(stored.iter().map(|(_, event)| event), driver));
+        let shown = rows(&thread_of(self.seen.borrow().iter(), driver));
         let most = saved.len().max(shown.len());
         if let Some(at) = (0..most).find(|at| saved.get(*at) != shown.get(*at)) {
-            panic!(
-                "the saved thread is not the shown one: row {at} is saved as {:?}, shown as {:?}",
-                saved.get(at),
-                shown.get(at)
+            let (saved, shown) = (saved.get(at), shown.get(at));
+            self.broke(
+                "the saved thread is not the shown one",
+                format!("row {at} is saved as {saved:?}, shown as {shown:?}"),
             );
         }
     }

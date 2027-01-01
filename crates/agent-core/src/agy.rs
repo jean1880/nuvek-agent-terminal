@@ -2157,8 +2157,9 @@ mod tests {
             .expect("tool item");
         let input = input.expect("input from the transcript");
         assert_eq!(input["AbsolutePath"], "/etc/hostname");
+        let agy = Some(crate::adapter::Driver::Agy);
         assert_eq!(
-            crate::tool_title::classify(kind, &title, Some(&input)).text(),
+            crate::tool_title::classify(kind, &title, Some(&input), agy).text(),
             "Read /etc/hostname"
         );
     }
@@ -2339,15 +2340,18 @@ mod tests {
         let params = json!({"Path": "/w/src/lib.rs", "StartLine": 1});
         assert_eq!(tool_title("read_file", Some(&params)), "/w/src/lib.rs");
         assert_eq!(tool_title("read_file", None), "read_file");
+        let agy = Some(crate::adapter::Driver::Agy);
         assert_eq!(
-            crate::tool_title::classify(ItemKind::FileRead, "/w/src/lib.rs", Some(&params)).text(),
+            crate::tool_title::classify(ItemKind::FileRead, "/w/src/lib.rs", Some(&params), agy)
+                .text(),
             "Read /w/src/lib.rs"
         );
         assert_eq!(
             crate::tool_title::classify(
                 ItemKind::FileChange,
                 "/w/src/lib.rs",
-                Some(&json!({"Path": "/w/src/lib.rs"}))
+                Some(&json!({"Path": "/w/src/lib.rs"})),
+                agy
             )
             .text(),
             "Edit /w/src/lib.rs"

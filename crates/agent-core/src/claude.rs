@@ -1318,16 +1318,7 @@ impl Adapter for ClaudeAdapter {
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         let mut argv = vec![session.program.clone()];
         argv.extend(session.extra_args.iter().cloned());
-        argv.extend(
-            [
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--input-format",
-                "stream-json",
-            ]
-            .map(str::to_owned),
-        );
+        argv.extend(STREAM_ARGS.map(str::to_owned));
         if !self.child {
             argv.extend(["--permission-prompt-tool", "stdio"].map(str::to_owned));
         }
@@ -1680,12 +1671,22 @@ fn control_request_body(control: &Control) -> Value {
             json!({"subtype": "file_suggestions", "query": query})
         }
         Control::ContextUsage => json!({"subtype": "get_context_usage"}),
-        Control::Usage => json!({"subtype": "get_usage"}),
+        Control::Usage => json!({"subtype": USAGE_REQUEST}),
         Control::TaskOutput { task_id } => {
             json!({"subtype": "get_task_output", "task_id": task_id})
         }
     }
 }
+
+pub const STREAM_ARGS: [&str; 5] = [
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--input-format",
+    "stream-json",
+];
+
+pub const USAGE_REQUEST: &str = "get_usage";
 
 pub const THINKING_DISPLAY_ARGS: [&str; 2] = ["--thinking-display", "summarized"];
 

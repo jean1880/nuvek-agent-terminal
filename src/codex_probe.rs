@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use agent_core::catalog::parse_codex_models;
+use agent_core::codex::probe_reads;
 use agent_core::quota::{codex_account, codex_rate_limits, codex_signed_out};
 use gtk4::glib;
 use serde_json::{json, Value};
@@ -111,9 +112,10 @@ pub async fn probe_codex(program: &str, env: &AgentEnv) -> ProbeResult {
     }
     if replies.borrow().contains_key(&INIT_ID) {
         proc.write_line(&json!({"method": "initialized"}).to_string());
-        proc.write_line(&request(MODELS_ID, "model/list", json!({"limit": 100})));
-        proc.write_line(&request(ACCOUNT_ID, "account/read", json!({})));
-        proc.write_line(&request(LIMITS_ID, "account/rateLimits/read", Value::Null));
+        let ids = [MODELS_ID, ACCOUNT_ID, LIMITS_ID];
+        for (id, (method, params)) in ids.into_iter().zip(probe_reads()) {
+            proc.write_line(&request(id, method, params));
+        }
         wait(&[MODELS_ID], MODELS_TIMEOUT).await;
         wait(&[ACCOUNT_ID, LIMITS_ID], ACCOUNT_TIMEOUT).await;
     }

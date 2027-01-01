@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io,
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::AsRawFd,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -379,12 +379,7 @@ impl Process {
         if setup.len() >= 2 * 1024 * 1024 {
             return Err("MCP launch configuration exceeds its frame bound.".into());
         }
-        let mut descriptors = [-1; 2];
-        if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err("Could not create MCP lifetime pipe.".into());
-        }
-        let read_end = unsafe { File::from_raw_fd(descriptors[0]) };
-        let write_end = unsafe { File::from_raw_fd(descriptors[1]) };
+        let (read_end, write_end) = crate::platform::private_pipe().map_err(pipe_refusal)?;
         let lifetime_fd = read_end.as_raw_fd();
         let mut command = tokio::process::Command::new(executable);
         command
@@ -470,6 +465,15 @@ impl Process {
     }
 }
 
+/// Says why an MCP server has no lifetime pipe.
+fn pipe_refusal(e: io::Error) -> &'static str {
+    if e.kind() == io::ErrorKind::Unsupported {
+        "MCP servers are not supported on this system."
+    } else {
+        "Could not create MCP lifetime pipe."
+    }
+}
+
 fn retain_tail(tail: &Arc<Mutex<String>>, text: &str, scrubber: &Scrubber) {
     let text = scrubber.scrub(text);
     if let Ok(mut tail) = tail.lock() {
@@ -534,6 +538,18 @@ mod tests {
             "cwd":"/","env":{},"tools":[],"approval":"ask","startup_timeout_secs":15,"call_timeout_secs":60
         })).unwrap()
     }
+    #[test]
+    fn a_system_without_a_private_pipe_is_named_as_the_reason() {
+        assert_eq!(
+            pipe_refusal(io::ErrorKind::Unsupported.into()),
+            "MCP servers are not supported on this system."
+        );
+        assert_eq!(
+            pipe_refusal(io::Error::from_raw_os_error(libc::EMFILE)),
+            "Could not create MCP lifetime pipe."
+        );
+    }
+
     #[test]
     fn referenced_numeric_and_boolean_secrets_refuse_strict_handoffs_and_are_not_stored() {
         use agent_core::event::{Envelope, Event};

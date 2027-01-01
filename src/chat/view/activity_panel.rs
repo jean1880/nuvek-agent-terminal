@@ -147,6 +147,7 @@ pub fn current_step(model: &Transcript, id: &str) -> Option<String> {
             &step.title,
             step.input.as_ref(),
             &step.input_text,
+            step.driver,
         )
         .text(),
     )
@@ -1926,6 +1927,7 @@ pub(crate) mod tests {
             &step.title,
             step.input.as_ref(),
             &step.input_text,
+            step.driver,
         );
         assert_eq!(current_step(&t, "s1"), Some(format!("{action} {target}")));
 

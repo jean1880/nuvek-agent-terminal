@@ -40,6 +40,7 @@ help:
 	@echo "  make package              - Generate a .deb package using cargo-deb"
 	@echo "  make clean                - Remove build artifacts"
 	@echo "  make test                 - Run the test suite (parallel, about 35 s)"
+	@echo "  make test-display [DISPLAY_PARTS=N] - Display tests in N parallel parts (default: half the CPUs, at most 8)"
 	@echo "  make test-one T=<name>    - Tests matching <name>, display tests included (.env overrides: see .env.example)"
 	@echo "  make test-stress T=<name> [N=30] - Tests matching <name>, run N times under a display, to prove a flaky test fixed"
 	@echo "  make bench T=<name>       - Benchmarks/measurements matching <name>: optimised build, output shown"
@@ -122,8 +123,17 @@ $(TEST_HOME):
 test: $(TEST_HOME)
 	$(DISPLAY_RUN) $(NEXTEST)
 
+DISPLAY_PARTS ?= 0
+DISPLAY_LOGS = $(QA_ARTIFACTS)/display-parts
+# Builds once, then runs the display tests in parallel parts that never call cargo's build.
 test-display: $(TEST_HOME)
-	$(DISPLAY_RUN) $(NEXTEST) --run-ignored only --test-threads 1
+	mkdir -p $(DISPLAY_LOGS)
+	cargo nextest list --locked --workspace --all-targets --list-type binaries-only --message-format json \
+		> $(DISPLAY_LOGS)/binaries.json
+	cargo metadata --locked --format-version 1 > $(DISPLAY_LOGS)/cargo.json
+	env $(DISPLAY_ENV) python3 tools/display_parts.py --parts $(DISPLAY_PARTS) --home $(TEST_HOME) --logs $(DISPLAY_LOGS) \
+		-- cargo nextest run --binaries-metadata $(DISPLAY_LOGS)/binaries.json --cargo-metadata $(DISPLAY_LOGS)/cargo.json \
+		--profile $(NEXTEST_PROFILE) $(ARGS) --run-ignored only --test-threads 1 --no-tests=pass
 
 test-one: $(TEST_HOME)
 	@test -n "$(T)" || { echo "usage: make test-one T=<test name> [ARGS=<nextest flags>]"; exit 2; }

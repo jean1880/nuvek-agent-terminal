@@ -22,8 +22,13 @@ system git config, so no test touches your settings, thread store or keyring. Th
 `cargo test` or `cargo nextest` fails with a message instead of opening windows on your desktop.
 
 **Display tests** present windows and measure layout. They are `#[ignore]`d so `make test`
-stays fast, and `make check` runs all of them (`--run-ignored only`) one at a time, so none
-is measured while another loads the machine. A new `#[ignore]`d test is picked up
+stays fast, and `make check` runs all of them (`--run-ignored only`). `make test-display`
+splits them into `DISPLAY_PARTS` parts that run at once (`tools/display_parts.py`; default half
+the CPUs, at most 8; CI sets 2). Each part has its own Xvfb display, D-Bus session, XDG
+directories under `target/test-home/part-N` and runtime directory, and runs one test at a time.
+Each part's output is in `target/qa-artifacts/display-parts/part-N.log`, a failing part is
+printed and named with its tests, and interrupting the run ends every part. `make coverage`
+still runs them one at a time. A new `#[ignore]`d test is picked up
 automatically; the only ones never run are named in `.config/nextest.toml`'s
 `default-filter`, each with its reason (network, a benchmark, a measurement). Screenshots the
 layout tests take land in `target/qa-artifacts/screenshots`, which CI uploads.

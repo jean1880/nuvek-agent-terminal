@@ -38,6 +38,12 @@ priority = 100
 filter = "package(agent-kit) & test(/::repo::/)"
 priority = 50
 
+# Only git 2.54 and later run hooks from a repository's settings; on an older one this test skips.
+# It always prints, at the end of the run, which of the two it was.
+[[profile.default.overrides]]
+filter = "package(agent-kit) & test(=merge_queue::tests::no_hook_defined_in_the_settings_of_the_repository_runs)"
+success-output = "final"
+
 [profile.ci]
 # Report every failure in one run, not just the first.
 fail-fast = false

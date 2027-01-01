@@ -768,24 +768,31 @@ Architectural mandates, standards, and workflows for this codebase.
   configuration and hooks, are untrusted. So the merge is made by `git merge-tree` and
   `commit-tree`, and checked out, in a scratch repository of the queue's own (`scratch.rs`: no
   hooks, no user, system or repository settings, so no filter or merge driver; the real one's
-  objects borrowed), outside the checkout. The real repository is only asked for refs and settings
-  and given objects, and its one ref write is `update-ref --no-deref <branch> <merge> <before>`,
-  with `core.hooksPath`, `core.fsmonitor` and every transport off. No git runs in the scratch
-  folder after the tests have. The test command is the user's, kept in the store, never read from
+  objects borrowed), outside the checkout. No git ever runs in the real repository with its
+  settings, because those can name hooks that `core.hooksPath` does not stop (`hook.<name>.command`,
+  git 2.54): `repo.rs` makes a git directory of its own, with its own settings and links to the
+  real refs, and reads the repository's `config` only as a file (`git config --file`). What is
+  checked out is read from the HEAD files of the main checkout and every worktree, whatever
+  `core.bare` says. Reftables and shallow clones are refused. The one ref write is
+  `update-ref --no-deref <branch> <merge> <before>`. No git runs in the scratch folder after the
+  tests have; it is removed however deep or locked, or else moved aside, so it never stops the
+  queue. The test command is the user's, kept in the store, never read from
   a branch; but what it starts (a Makefile, a build script) is the merged tree's, so it runs only
   in bubblewrap (`confine.rs`): no network, no environment, no host process, an empty home, the
-  system and the folders the user names read-only, the scratch tree alone writable. Without a
+  system and the folders the user names read-only, the scratch tree alone writable. A named folder
+  is refused when it is or holds the home folder, when it is, holds or lies in a folder of
+  credentials, an agent's settings or `/run`, and when a socket lies directly in it. Without a
   bubblewrap that starts, the queue stops and tests nothing. A branch can still weaken the tests
   it is judged by, and use the processor, memory and disk until the time limit. The collecting
   branch is checked again before it moves: never the default branch (nor `main` or `master`, nor
   any branch when git cannot tell which is the default), a symbolic ref, or one checked out,
-  rebased or bisected anywhere. A conflict, failed or late tests, or a commit that cannot be
+  rebased or bisected anywhere. It is checked once more right after the move, which is undone by
+  compare-and-swap, with the reason, if the branch was checked out meanwhile. A conflict, failed or late tests, or a commit that cannot be
   merged sets the branch aside with the last 64 KiB of output, redacted, and the queue goes on; a
   fault of the machine stops the run and leaves the entry waiting. After a stop anywhere,
   `Store::unfinished_merge_queues` names what to run again, and git, not the store, says what has
-  landed: a tested merge already in the branch is recorded, one whose branch has not moved lands
-  without a second test, anything else is merged and tested afresh. `merge_queue::tests` prove
-  these. Nothing in the app starts a queue yet.
+  landed: a tested merge already in the branch is recorded, anything else is merged and tested
+  afresh. `merge_queue::tests` prove these. Nothing in the app starts a queue yet.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

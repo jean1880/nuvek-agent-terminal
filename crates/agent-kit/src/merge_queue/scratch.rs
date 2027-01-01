@@ -1,24 +1,18 @@
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::Duration;
 
+use super::repo::{Repo, REPO_TIMEOUT_SECS};
 use super::tail_text;
 use crate::git::{failure_message, git_output_in_group, AUTHOR_EMAIL, AUTHOR_NAME};
 use crate::merge::config_env;
 use crate::store::MergeState;
 
 const SCRATCH_TIMEOUT_SECS: u64 = 600;
-const REPO_TIMEOUT_SECS: u64 = 30;
-const REMOVE_TRIES: u32 = 5;
-
-/// The user's repository, asked and written only with its hooks and programs turned off.
-#[derive(Debug, Clone)]
-pub(super) struct Repo {
-    pub main: PathBuf,
-    pub objects: PathBuf,
-}
+const LEFT: &str = ".left-";
+const MAX_ASIDE: u32 = 1000;
 
 /// What merging a branch in the scratch repository gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +21,12 @@ pub(super) enum Made {
     Aside(MergeState, String),
 }
 
-fn run(dir: &Path, args: &[&str], env: &[(String, String)], secs: u64) -> Result<Output, String> {
+pub(super) fn run(
+    dir: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    secs: u64,
+) -> Result<Output, String> {
     let env: Vec<(&str, &OsStr)> = env
         .iter()
         .map(|(k, v)| (k.as_str(), OsStr::new(v.as_str())))
@@ -35,7 +34,7 @@ fn run(dir: &Path, args: &[&str], env: &[(String, String)], secs: u64) -> Result
     git_output_in_group(dir, args, &env, secs)
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(super) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
@@ -45,188 +44,8 @@ fn said(out: &Output) -> String {
     tail_text(&both, false)
 }
 
-fn pair(name: &str, value: &str) -> (String, String) {
+pub(super) fn pair(name: &str, value: &str) -> (String, String) {
     (name.to_owned(), value.to_owned())
-}
-
-impl Repo {
-    /// Opens the repository whose main checkout is `main`.
-    pub fn open(main: &Path) -> Result<Self, String> {
-        if crate::worktree::main_toplevel(main)? != main {
-            return Err(format!(
-                "{} is not the main checkout of its repository",
-                main.display()
-            ));
-        }
-        let objects = main.join(".git/objects");
-        if objects.to_str().is_none_or(|p| p.contains('\n')) {
-            return Err(format!(
-                "{} has a path the merge queue cannot use",
-                main.display()
-            ));
-        }
-        let repo = Self {
-            main: main.to_path_buf(),
-            objects,
-        };
-        if text(&repo.ask(&["rev-parse", "--is-shallow-repository"])?) != "false" {
-            return Err(format!(
-                "{} is a shallow clone, whose history is too short to merge in. Run `git fetch \
-                 --unshallow` first.",
-                main.display()
-            ));
-        }
-        Ok(repo)
-    }
-
-    /// Runs git in the main checkout, which reads or moves refs but never a file of the checkout.
-    pub fn run(&self, args: &[&str]) -> Result<Output, String> {
-        let mut env = config_env(&[
-            pair("core.hooksPath", "/dev/null"),
-            pair("core.fsmonitor", "false"),
-            pair("protocol.allow", "never"),
-        ]);
-        env.push(pair("GIT_NO_LAZY_FETCH", "1"));
-        env.push(pair("GIT_NO_REPLACE_OBJECTS", "1"));
-        run(&self.main, args, &env, REPO_TIMEOUT_SECS)
-    }
-
-    /// Runs git in the main checkout and returns its output, failing when git does.
-    pub fn ask(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let out = self.run(args)?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(failure_message(&out.stderr))
-        }
-    }
-
-    /// Returns one setting of the repository or the user.
-    fn setting(&self, key: &str) -> Option<String> {
-        let out = self.run(&["config", "--get", key]).ok()?;
-        let value = text(&out.stdout);
-        (out.status.success() && !value.is_empty()).then_some(value)
-    }
-
-    /// Returns the commit local branch `name` is at.
-    pub fn tip(&self, name: &str) -> Result<String, String> {
-        let out = self.run(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{name}^{{commit}}"),
-        ])?;
-        let tip = text(&out.stdout);
-        if out.status.success() && crate::filediff::is_object_id(&tip) {
-            Ok(tip)
-        } else {
-            Err(format!("There is no branch named {name}"))
-        }
-    }
-
-    /// Returns the names that are, or may be, the repository's default branch.
-    fn default_branches(&self) -> Result<Vec<String>, String> {
-        let listed = self.ask(&[
-            "for-each-ref",
-            "--format=%(refname)%00%(symref)",
-            "refs/remotes/",
-        ])?;
-        let mut names: Vec<String> = String::from_utf8_lossy(&listed)
-            .lines()
-            .filter_map(|line| {
-                let (name, leads_to) = line.split_once('\0')?;
-                let remote = name.strip_suffix("HEAD").filter(|r| r.ends_with('/'))?;
-                leads_to.strip_prefix(remote).map(str::to_owned)
-            })
-            .collect();
-        if names.is_empty() {
-            if !text(&self.ask(&["remote"])?).is_empty() {
-                return Err(
-                    "Git does not know the default branch of this repository's remote, so the \
-                     queue cannot be sure to leave it alone. Run `git remote set-head <remote> \
-                     --auto` first."
-                        .to_owned(),
-                );
-            }
-            names.extend(self.setting("init.defaultBranch"));
-        }
-        names.extend(["main", "master"].map(str::to_owned));
-        Ok(names)
-    }
-
-    /// Returns where `branch` is checked out, or being rebased or bisected, if anywhere.
-    fn in_use(&self, branch: &str) -> Result<Option<String>, String> {
-        if let Some(dir) = crate::worktree::checkout_of(&self.main, branch)? {
-            return Ok(Some(dir.display().to_string()));
-        }
-        let git_dir = self.main.join(".git");
-        let mut dirs = vec![git_dir.clone()];
-        match std::fs::read_dir(git_dir.join("worktrees")) {
-            Ok(linked) => {
-                for entry in linked {
-                    dirs.push(entry.map_err(|e| e.to_string())?.path());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Could not list the worktrees: {e}")),
-        }
-        let full = format!("refs/heads/{branch}");
-        for dir in dirs {
-            for file in [
-                "rebase-merge/head-name",
-                "rebase-apply/head-name",
-                "BISECT_START",
-            ] {
-                let held = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-                if held.trim() == full || held.trim() == branch {
-                    return Ok(Some(format!("an unfinished operation ({})", dir.display())));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Returns the collecting branch's commit, refusing a branch the queue may not move.
-    pub fn collecting_tip(&self, name: &str) -> Result<String, String> {
-        crate::worktree::precheck_name(name, "collecting branch")?;
-        let valid = self.run(&["check-ref-format", &format!("refs/heads/{name}")])?;
-        if !valid.status.success() {
-            return Err(format!("'{name}' is not a valid branch name"));
-        }
-        let symbolic = self.run(&["symbolic-ref", "-q", &format!("refs/heads/{name}")])?;
-        if symbolic.status.code() != Some(1) {
-            return Err(format!(
-                "{name} only points at another branch, so the queue does not move it"
-            ));
-        }
-        if self.default_branches()?.iter().any(|d| d == name) {
-            return Err(format!(
-                "{name} is the default branch, which the queue never changes. Collect into \
-                 another branch."
-            ));
-        }
-        if let Some(place) = self.in_use(name)? {
-            return Err(format!(
-                "{name} is checked out in {place}. The queue never changes a checkout: switch it \
-                 to another branch first."
-            ));
-        }
-        self.tip(name)
-    }
-
-    /// Moves the collecting branch from `before` to `after`, only if it is still at `before`.
-    pub fn advance(&self, name: &str, before: &str, after: &str) -> Result<(), String> {
-        self.ask(&[
-            "update-ref",
-            "--no-deref",
-            "-m",
-            "merge queue: tests passed",
-            &format!("refs/heads/{name}"),
-            after,
-            before,
-        ])
-        .map(|_| ())
-    }
 }
 
 /// A repository of the queue's own, with none of the user's settings, where a merge is made and tested.
@@ -239,7 +58,7 @@ pub(super) struct Scratch<'a> {
 impl<'a> Scratch<'a> {
     /// Makes an empty scratch repository in `dir`, in place of what was there.
     pub fn fresh(repo: &'a Repo, dir: &Path) -> Result<Self, String> {
-        remove_tree(dir)?;
+        clear(dir)?;
         let tree = dir.join("tree");
         let failed = |e: std::io::Error| format!("Could not make {}: {e}", tree.display());
         std::fs::DirBuilder::new()
@@ -384,7 +203,7 @@ impl<'a> Scratch<'a> {
 }
 
 /// The environment in which git reads no settings but a repository's own.
-fn clean_env() -> Vec<(String, String)> {
+pub(super) fn clean_env() -> Vec<(String, String)> {
     let mut env = config_env(&[]);
     for (name, value) in [
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -397,30 +216,131 @@ fn clean_env() -> Vec<(String, String)> {
     env
 }
 
-/// Removes a folder whatever permissions tests left in it, following no link.
-pub(super) fn remove_tree(dir: &Path) -> Result<(), String> {
-    let mut last = String::new();
-    for _ in 0..REMOVE_TRIES {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => last = e.to_string(),
-        }
-        open_up(dir);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Err(format!("Could not remove {}: {last}", dir.display()))
+/// Gets a folder out of the way: removed, or left beside its place when it cannot be.
+pub(super) fn clear(dir: &Path) -> Result<(), String> {
+    let Err(why) = remove_tree(dir) else {
+        return Ok(());
+    };
+    tracing::warn!("The merge queue leaves {} behind: {why}", dir.display());
+    move_aside(dir)
 }
 
-/// Lets the owner write every folder under `dir`.
-fn open_up(dir: &Path) {
-    let mut left = vec![dir.to_path_buf()];
-    while let Some(dir) = left.pop() {
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            continue;
+/// Renames a folder to a free name beside it, where [`sweep`] finds it.
+fn move_aside(dir: &Path) -> Result<(), String> {
+    let aside = (0..MAX_ASIDE)
+        .map(|n| PathBuf::from(format!("{}{LEFT}{n}", dir.display())))
+        .find(|aside| std::fs::symlink_metadata(aside).is_err())
+        .ok_or("Too many scratch folders could not be removed")?;
+    std::fs::rename(dir, aside).map_err(|e| format!("Could not move {} aside: {e}", dir.display()))
+}
+
+/// Tries again to remove what [`clear`] left beside `dir`.
+pub(super) fn sweep(dir: &Path) {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return;
+    };
+    let left = format!("{}{LEFT}", name.to_string_lossy());
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&left) {
+            let _ = remove_tree(&entry.path());
         }
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
-        left.extend(entries.map(|e| e.path()));
+    }
+}
+
+/// Removes a folder however deep it is and whatever permissions tests left in it, following no link.
+fn remove_tree(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return std::fs::remove_file(dir).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    }
+    empty_out(dir).map_err(|e| format!("Could not remove {}: {e}", dir.display()))
+}
+
+/// Empties and removes `dir`, lifting every folder found below it up to its top so no path grows long.
+fn empty_out(dir: &Path) -> std::io::Result<()> {
+    let open = |at: &Path| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::read_dir(at)?
+            .map(|entry| entry.and_then(|e| Ok((e.path(), e.file_type()?.is_dir()))))
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+    let mut left = Vec::new();
+    for (path, folder) in open(dir)? {
+        if folder {
+            left.push(path);
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    let mut lifted = 0_u64;
+    while let Some(at) = left.pop() {
+        for (path, folder) in open(&at)? {
+            if !folder {
+                std::fs::remove_file(path)?;
+                continue;
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+            let top = loop {
+                let top = dir.join(format!("lifted-{lifted}"));
+                lifted += 1;
+                if std::fs::symlink_metadata(&top).is_err() {
+                    break top;
+                }
+            };
+            std::fs::rename(path, &top)?;
+            left.push(top);
+        }
+        std::fs::remove_dir(at)?;
+    }
+    std::fs::remove_dir(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Nests `levels` folders with long names in `dir`, innermost first so no path used is long.
+    fn nest(dir: &Path, levels: u32, mode: u32) {
+        let (inner, outer) = (dir.join("a-folder-with-a-long-name"), dir.join("outer"));
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("file"), "x").unwrap();
+        for _ in 0..levels {
+            fs::create_dir(&outer).unwrap();
+            fs::rename(&inner, outer.join("a-folder-with-a-long-name")).unwrap();
+            fs::rename(&outer, &inner).unwrap();
+        }
+        fs::set_permissions(&inner, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_folder_nested_past_every_limit_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("scratch");
+        nest(&dir, 3000, 0o500);
+        fs::create_dir(dir.join("lifted-0")).unwrap();
+        fs::write(dir.join("lifted-1"), "x").unwrap();
+        assert_eq!(remove_tree(&dir), Ok(()));
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn what_is_moved_aside_makes_room_and_is_swept_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("queue");
+        let other = tmp.path().join("queue-2");
+        fs::create_dir(&other).unwrap();
+        for _ in 0..2 {
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("file"), "x").unwrap();
+            move_aside(&dir).unwrap();
+            assert!(!dir.exists());
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+        sweep(&dir);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert!(other.exists());
     }
 }

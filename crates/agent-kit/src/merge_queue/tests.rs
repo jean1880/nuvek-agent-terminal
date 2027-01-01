@@ -275,7 +275,7 @@ fn a_run_stopped_at_any_step_continues_and_merges_nothing_twice() {
                 .count();
             assert_eq!(times, 1, "{step:?}");
         }
-        if matches!(step, Step::TestsPassed | Step::BranchMoved) {
+        if step == Step::BranchMoved {
             assert_eq!(f.entry(ids[0]).after_commit, tested, "tested once");
         }
         assert_eq!(f.merges(), 2, "{step:?}");
@@ -441,11 +441,246 @@ fn checking_the_collecting_branch_out_during_the_tests_stops_before_it_moves() {
     assert!(err.contains("checked out"), "{err}");
     assert_eq!(f.tip("sprint"), start);
     assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
-    let tested = f.entry(id);
-    assert_eq!(tested.state, MergeState::Passed);
+    assert_eq!(f.entry(id).state, MergeState::Passed);
     sh(&wt, &["checkout", "-q", "--detach"]);
     f.run().unwrap();
-    assert_eq!(f.entry(id).after_commit, tested.merge_commit);
+    assert_eq!(f.entry(id).state, MergeState::Merged);
+    assert_eq!(f.merges(), 1);
+}
+
+/// Something done to the repository around the moment the branch moves, undone when dropped.
+struct Around(Moment);
+
+/// A moment of the move that a test can act at.
+type Moment = &'static std::thread::LocalKey<RefCell<Option<Box<dyn Fn()>>>>;
+
+impl Around {
+    fn the_move(when: Moment, act: impl Fn() + 'static) -> Self {
+        when.with(|f| *f.borrow_mut() = Some(Box::new(act)));
+        Self(when)
+    }
+}
+
+impl Drop for Around {
+    fn drop(&mut self) {
+        self.0.with(|f| *f.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn a_checkout_made_just_before_the_move_gets_its_branch_back() {
+    for in_main in [false, true] {
+        let Some(f) = fixture(GOOD) else { return };
+        f.branch("one", &[("one.txt", "1\n")]);
+        let id = f.join("one");
+        let start = f.tip("sprint");
+        let (main, wt) = (f.main.clone(), f.root.join("late"));
+        let place = if in_main { main.clone() } else { wt.clone() };
+        let around = Around::the_move(&repo::BEFORE_MOVE, move || {
+            if in_main {
+                sh(&main, &["checkout", "-q", "sprint"]);
+            } else {
+                let wt = wt.to_str().unwrap();
+                sh(&main, &["worktree", "add", "-q", wt, "sprint"]);
+            }
+        });
+        let err = f.run().unwrap_err();
+        drop(around);
+        assert!(err.contains("moved back"), "{err}");
+        assert!(err.contains(place.to_str().unwrap()), "{err}");
+        assert_eq!(f.tip("sprint"), start);
+        assert_eq!(sh(&place, &["status", "--porcelain"]), "");
+        assert_eq!(f.entry(id).state, MergeState::Passed);
+        assert!(f.run().unwrap_err().contains("checked out"));
+        sh(&place, &["checkout", "-q", "--detach"]);
+        f.run().unwrap();
+        assert_eq!(f.entry(id).state, MergeState::Merged);
+        assert_eq!(f.merges(), 1);
+    }
+}
+
+#[test]
+fn a_checkout_made_just_after_the_move_keeps_the_merge() {
+    let Some(f) = fixture(GOOD) else { return };
+    f.branch("one", &[("one.txt", "1\n")]);
+    let id = f.join("one");
+    let (main, wt) = (f.main.clone(), f.root.join("late"));
+    let at = wt.to_str().unwrap().to_owned();
+    let around = Around::the_move(&repo::AFTER_MOVE, move || {
+        sh(&main, &["worktree", "add", "-q", &at, "sprint"]);
+    });
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    drop(around);
+    assert_eq!(f.entry(id).after_commit, Some(f.tip("sprint")));
+    assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+    assert!(wt.join("one.txt").exists());
+}
+
+#[test]
+fn a_collecting_branch_checked_out_in_a_repository_marked_bare_is_refused() {
+    for in_main in [false, true] {
+        let Some(f) = fixture(GOOD) else { return };
+        f.branch("one", &[("one.txt", "1\n")]);
+        let id = f.join("one");
+        if in_main {
+            sh(&f.main, &["checkout", "-q", "sprint"]);
+        } else {
+            let wt = f.root.join("elsewhere");
+            let wt = wt.to_str().unwrap();
+            sh(&f.main, &["worktree", "add", "-q", wt, "sprint"]);
+        }
+        let start = f.tip("sprint");
+        sh(&f.main, &["config", "core.bare", "true"]);
+        let err = f.run().unwrap_err();
+        assert!(err.contains("checked out"), "{err}");
+        assert!(check_settings(&f.queue.settings).is_err());
+        assert_eq!(f.tip("sprint"), start);
+        assert_eq!(f.entry(id).state, MergeState::Queued);
+    }
+}
+
+#[test]
+fn an_entry_whose_merge_was_taken_off_the_branch_is_tested_again() {
+    let Some(mut f) = fixture(GOOD) else { return };
+    f.branch("one", &[("one.txt", "1\n")]);
+    let id = f.join("one");
+    let start = f.tip("sprint");
+    f.die_at(Step::BranchMoved);
+    assert_ne!(f.tip("sprint"), start);
+    sh(&f.main, &["update-ref", "refs/heads/sprint", &start]);
+    let count = f.root.join("count");
+    f.queue.settings.test_command = format!("echo ran >> '{}'", count.display());
+    f.store.save_merge_queue(&f.queue.settings).unwrap();
+    f.die_at(Step::BranchMoved);
+    sh(&f.main, &["update-ref", "refs/heads/sprint", &start]);
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    assert_eq!(fs::read_to_string(&count).unwrap(), "ran\nran\n");
+    assert_eq!(f.entry(id).state, MergeState::Merged);
+    assert_eq!(f.merges(), 1);
+}
+
+#[test]
+fn a_very_deep_folder_left_by_tests_does_not_stop_the_queue() {
+    let Some(f) = fixture(
+        "test -e deep.txt || exit 0; \
+         deep=$(printf 'd/%.0s' $(seq 400)); \
+         for part in 1 2 3; do mkdir -p $deep && cd $deep || exit 5; done; \
+         touch end; chmod 500 .",
+    ) else {
+        return;
+    };
+    f.branch("deep", &[("deep.txt", "")]);
+    f.branch("next", &[("next.txt", "")]);
+    let ids = [f.join("deep"), f.join("next")];
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    for id in ids {
+        assert_eq!(f.entry(id).state, MergeState::Merged, "{:?}", f.entry(id));
+    }
+    assert!(!f.root.join("scratch").join(&f.queue.id).exists());
+}
+
+/// Has the repository's settings run a command that leaves `mark` on every event git has a hook for.
+fn configure_hooks(main: &Path, mark: &Path) {
+    let command = format!("echo ran >> '{}'", mark.display());
+    sh(main, &["config", "hook.evil.command", &command]);
+    for event in [
+        "applypatch-msg",
+        "pre-applypatch",
+        "post-applypatch",
+        "pre-commit",
+        "pre-merge-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-rebase",
+        "post-checkout",
+        "post-merge",
+        "pre-push",
+        "pre-receive",
+        "update",
+        "proc-receive",
+        "post-receive",
+        "post-update",
+        "reference-transaction",
+        "push-to-checkout",
+        "pre-auto-gc",
+        "post-rewrite",
+        "post-index-change",
+    ] {
+        sh(main, &["config", "--add", "hook.evil.event", event]);
+    }
+}
+
+#[test]
+fn no_hook_defined_in_the_settings_of_the_repository_runs() {
+    let Some(f) = fixture(GOOD) else { return };
+    let mark = f.root.join("ran");
+    f.branch("one", &[("one.txt", "1\n")]);
+    f.branch("fails", &[("bad.txt", "x\n")]);
+    f.branch("edits", &[("a.txt", "one\nTWO\nthree\n")]);
+    f.branch("clashes", &[("a.txt", "one\n2\nthree\n")]);
+    configure_hooks(&f.main, &mark);
+    sh(&f.main, &["update-ref", "refs/heads/other", "main"]);
+    if !mark.exists() {
+        eprintln!("SKIPPED: this git runs no hook from settings (2.54 and later do)");
+        return;
+    }
+    eprintln!("RUN: this git runs hooks from settings");
+    fs::remove_file(&mark).unwrap();
+    for dir in [f.main.clone(), f.root.clone()] {
+        let wt = dir.join("linked");
+        sh(
+            &f.main,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
+        fs::remove_dir_all(wt).unwrap();
+        sh(&f.main, &["worktree", "prune"]);
+    }
+    fs::remove_file(&mark).unwrap();
+
+    assert_eq!(check_settings(&f.queue.settings), Ok(()));
+    let ids = ["one", "fails", "edits", "clashes"].map(|b| f.join(b));
+    f.die_at(Step::TestsPassed);
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+
+    assert!(!mark.exists(), "a hook of the repository ran");
+    let states = ids.map(|id| f.entry(id).state);
+    assert_eq!(
+        states,
+        [
+            MergeState::Merged,
+            MergeState::TestsFailed,
+            MergeState::Merged,
+            MergeState::Conflict,
+        ]
+    );
+}
+
+#[test]
+fn packed_branches_and_sha256_repositories_are_collected() {
+    for format in ["sha1", "sha256"] {
+        let Some(mut f) = fixture(GOOD) else { return };
+        let main = f.root.join("packed");
+        fs::create_dir(&main).unwrap();
+        let object_format = format!("--object-format={format}");
+        sh(&main, &["init", "-q", "-b", "main", &object_format]);
+        for (key, value) in [("user.name", "T"), ("user.email", "t@example.com")] {
+            sh(&main, &["config", key, value]);
+        }
+        sh(&main, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        sh(&main, &["branch", "sprint"]);
+        f.main = main.clone();
+        f.branch("one", &[("one.txt", "1\n")]);
+        sh(&main, &["pack-refs", "--all"]);
+        assert!(!main.join(".git/refs/heads/sprint").exists());
+        f.queue.settings.repo = main;
+        f.queue.id = f.store.save_merge_queue(&f.queue.settings).unwrap();
+        let id = f.join("one");
+        assert_eq!(f.run(), Ok(RunEnd::Empty), "{format}");
+        assert_eq!(f.entry(id).state, MergeState::Merged, "{format}");
+        assert_eq!(f.entry(id).after_commit, Some(f.tip("sprint")));
+        assert!(sh(&f.main, &["reflog", "sprint"]).contains("merge queue"));
+    }
 }
 
 #[test]
@@ -801,6 +1036,29 @@ fn a_cut_output_starts_at_a_whole_line() {
     );
     let long = "x\n".repeat(OUTPUT_TAIL_BYTES);
     assert!(tail_text(long.as_bytes(), false).len() <= OUTPUT_TAIL_BYTES + 30);
+}
+
+#[test]
+fn a_last_line_longer_than_the_kept_output_keeps_its_end() {
+    for end in ["", "\n", "\r\n\n"] {
+        let line = format!("first\n{} the reason{end}", "x".repeat(100_000));
+        let kept = tail_text(line.as_bytes(), false);
+        assert!(kept.ends_with(&format!("x the reason{end}")), "{end:?}");
+        assert!(kept.len() > OUTPUT_TAIL_BYTES / 2, "{}", kept.len());
+    }
+    let token = tail_text(b"cdef0123456789 and the reason", true);
+    assert_eq!(token, "[earlier output left out]\n and the reason");
+
+    let Some(f) = fixture("head -c 100000 /dev/zero | tr '\\0' x; printf ' the reason'; exit 1")
+    else {
+        return;
+    };
+    f.branch("one", &[("one.txt", "")]);
+    let id = f.join("one");
+    f.run().unwrap();
+    let entry = f.entry(id);
+    assert_eq!(entry.state, MergeState::TestsFailed);
+    assert!(entry.output_tail.ends_with("x the reason"));
 }
 
 #[test]

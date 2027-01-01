@@ -1,4 +1,5 @@
 mod confine;
+mod repo;
 mod scratch;
 #[cfg(test)]
 mod tests;
@@ -8,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub use confine::Sandbox;
-use confine::{check_readable, View};
-use scratch::{remove_tree, Made, Repo, Scratch};
+use confine::{check_readable, secret_folders, View};
+use repo::{NotMoved, Repo};
+use scratch::{clear, sweep, Made, Scratch};
 
 use crate::exec::{run_command_tailed, TailedEnd};
 use crate::store::{MergeEntry, MergeQueue, MergeQueueSettings, MergeState, Store};
@@ -17,6 +19,7 @@ use crate::store_writer::StoreWriter;
 
 pub const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const LONGEST_TOKEN: usize = 4096;
 
 type StoreResult<T> = Result<T, crate::store::StoreError>;
 
@@ -92,8 +95,10 @@ pub fn check_settings(settings: &MergeQueueSettings) -> Result<(), String> {
         return Err("The tests need some time to run".to_owned());
     }
     let home = home();
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let secrets = secret_folders(home.as_deref(), &var);
     for dir in &settings.readable {
-        check_readable(dir, home.as_deref(), &settings.repo)?;
+        check_readable(dir, home.as_deref(), &settings.repo, &secrets)?;
     }
     Repo::open(&settings.repo)?
         .collecting_tip(&settings.collecting)
@@ -119,18 +124,29 @@ fn home() -> Option<PathBuf> {
         .filter(|home| home.is_absolute() && home != Path::new("/"))
 }
 
-/// Returns the last of an output as text, from its first whole line when it was cut.
+/// Returns the last of an output as text, from its first whole line when it was cut and one follows.
 fn tail_text(bytes: &[u8], cut: bool) -> String {
     let from = bytes.len().saturating_sub(OUTPUT_TAIL_BYTES);
     let kept = &bytes[from..];
     if !cut && from == 0 {
         return String::from_utf8_lossy(kept).into_owned();
     }
-    let line = kept.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+    let whole = kept
+        .iter()
+        .position(|b| *b == b'\n')
+        .map(|at| &kept[at + 1..])
+        .filter(|rest| !rest.trim_ascii().is_empty());
     format!(
         "[earlier output left out]\n{}",
-        String::from_utf8_lossy(&kept[line..])
+        String::from_utf8_lossy(whole.unwrap_or_else(|| past_cut_token(kept)))
     )
+}
+
+/// Returns the rest of a line cut at its start, less the word that may be part of a secret.
+fn past_cut_token(line: &[u8]) -> &[u8] {
+    let most = LONGEST_TOKEN.min(line.len() / 2);
+    let word = line[..most].iter().position(u8::is_ascii_whitespace);
+    &line[word.unwrap_or(most)..]
 }
 
 /// Takes the lock that keeps a second runner off the same queue.
@@ -171,10 +187,12 @@ impl<S: QueueStore> Runner<'_, S> {
         let _lock = lock(&self.scratch_root.join(format!("{}.lock", queue.id)))?;
         check_settings(&queue.settings)?;
         let repo = Repo::open(&queue.settings.repo)?;
+        sweep(&root);
         let ended = self.drain(&queue, &repo, &root);
-        let removed = remove_tree(&root);
-        let ended = ended?;
-        removed.map(|()| ended)
+        if let Err(why) = clear(&root) {
+            tracing::warn!("The merge queue's scratch folder stays: {why}");
+        }
+        ended
     }
 
     fn drain(&self, queue: &MergeQueue, repo: &Repo, root: &Path) -> Result<RunEnd, String> {
@@ -204,16 +222,9 @@ impl<S: QueueStore> Runner<'_, S> {
         let settings = &queue.settings;
         let before = repo.collecting_tip(&settings.collecting)?;
         let scratch = Scratch::fresh(repo, root)?;
-        if let (MergeState::Passed, Some(from), Some(merge)) =
-            (entry.state, &entry.before_commit, &entry.merge_commit)
-        {
-            if scratch.has_commit(merge)? {
-                if scratch.holds(&before, merge)?? {
-                    return self.merged(entry);
-                }
-                if *from == before && entry.test_command.as_ref() == Some(&settings.test_command) {
-                    return self.land(settings, repo, entry, from, merge);
-                }
+        if let (MergeState::Passed, Some(merge)) = (entry.state, &entry.merge_commit) {
+            if scratch.has_commit(merge)? && scratch.holds(&before, merge)? == Ok(true) {
+                return self.merged(entry);
             }
         }
         if !scratch.has_commit(&entry.branch_tip)? {
@@ -346,12 +357,16 @@ impl<S: QueueStore> Runner<'_, S> {
         if repo.collecting_tip(&settings.collecting)? != before {
             return self.requeue(entry);
         }
-        if let Err(why) = repo.advance(&settings.collecting, before, merge) {
-            return match repo.tip(&settings.collecting)? {
-                now if now == merge => self.merged(entry),
-                now if now != before => self.requeue(entry),
-                _ => Err(why),
-            };
+        match repo.advance(&settings.collecting, before, merge) {
+            Ok(()) => {}
+            Err(NotMoved::Stop(why)) => return Err(why),
+            Err(NotMoved::Refused(why)) => {
+                return match repo.tip(&settings.collecting)? {
+                    now if now == merge => self.merged(entry),
+                    now if now != before => self.requeue(entry),
+                    _ => Err(why),
+                }
+            }
         }
         (self.on_step)(entry.id, Step::BranchMoved);
         self.merged(entry)

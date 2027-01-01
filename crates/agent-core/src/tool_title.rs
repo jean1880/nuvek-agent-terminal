@@ -147,17 +147,21 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
     };
     let empty = Value::Object(Map::new());
     let args = input.unwrap_or(&empty);
-    let kind = if kind == ToolKind::Edit && only_adds(args) {
+    let own = agy_target(name, args);
+    let kind = if kind == ToolKind::Edit && own.is_none() && only_adds(args) {
         ToolKind::Create
     } else {
         kind
     };
     let target = match kind {
-        ToolKind::Run => str_field(args, COMMAND_KEYS)
+        ToolKind::Run => own
+            .or_else(|| str_field(args, COMMAND_KEYS))
             .or_else(|| argv_field(args, COMMAND_KEYS))
             .map(|c| display_command(&c))
             .unwrap_or_else(|| name_as_target(name, &["command", "Bash", "bash"])),
-        ToolKind::Read => str_field(args, PATH_KEYS).unwrap_or_else(|| path_like(name)),
+        ToolKind::Read => own
+            .or_else(|| str_field(args, PATH_KEYS))
+            .unwrap_or_else(|| path_like(name)),
         ToolKind::Search => match (
             str_field(args, PATTERN_KEYS),
             str_field(args, SEARCH_DIR_KEYS),
@@ -169,7 +173,7 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
             (None, _) => String::new(),
         },
         ToolKind::Edit | ToolKind::Create => {
-            let paths = edit_paths(args);
+            let paths = own.map_or_else(|| edit_paths(args), |path| vec![path]);
             if paths.is_empty() {
                 path_like(name)
             } else {
@@ -206,19 +210,22 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
             };
         }
         ToolKind::Other => {
-            let target = str_field(
-                args,
-                &[
-                    "command",
-                    "file_path",
-                    "path",
-                    "query",
-                    "url",
-                    "pattern",
-                    "description",
-                ],
-            )
-            .unwrap_or_default();
+            let target = own
+                .or_else(|| {
+                    str_field(
+                        args,
+                        &[
+                            "command",
+                            "file_path",
+                            "path",
+                            "query",
+                            "url",
+                            "pattern",
+                            "description",
+                        ],
+                    )
+                })
+                .unwrap_or_default();
             let path = looks_like_path(&native) && !(by_name && !native.contains('/'));
             let action = if native.is_empty() || path {
                 "Tool".to_owned()
@@ -239,6 +246,28 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
     }
 }
 
+/// Returns what an Antigravity call acts on, read from the field its own tool takes.
+fn agy_target(name: &str, args: &Value) -> Option<String> {
+    let tool = args.get("tool_name")?.as_str()?;
+    let keys: &[&str] = match tool {
+        "run_command" => &["CommandLine"],
+        "view_file" => &["AbsolutePath"],
+        "list_dir" => &["DirectoryPath"],
+        "read_file" | "write_file" => &["Path"],
+        "edit_file" => &["Path", "TargetFile"],
+        "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "sed_file"
+        | "notebook_edit" => &["TargetFile", "Path"],
+        _ => return None,
+    };
+    let (key, value) = keys
+        .iter()
+        .find_map(|key| Some((*key, str_field(args, &[key])?)))?;
+    (name == tool || args.get(key)?.as_str() == Some(name)).then_some(value)
+}
+
 /// Returns an MCP tool's `<server>/<tool>` name.
 fn mcp_name(name: &str, args: &Value) -> String {
     if let Some((server, tool)) = name
@@ -247,24 +276,22 @@ fn mcp_name(name: &str, args: &Value) -> String {
     {
         return format!("{server}/{tool}");
     }
-    let server = || str_field(args, &["ServerName", "server_name", "server", "Server"]);
-    let (server, tool) = if name == "call_mcp_tool" {
-        let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"])
-            .or_else(|| str_field(args, &["tool_name"]).filter(|tool| tool != name));
-        (server(), tool)
-    } else {
-        let same = str_field(args, &["tool"]).filter(|tool| tool == name && !name.contains('.'));
-        (server().filter(|_| same.is_some()), same)
-    };
-    match (server, tool) {
-        (Some(s), Some(t)) => format!("{s}/{t}"),
-        _ => match name.split_once('.') {
-            Some((s, t)) if !s.is_empty() && !t.is_empty() && !name.contains(' ') => {
-                format!("{s}/{t}")
-            }
-            _ if !name.is_empty() && name != "call_mcp_tool" => name.to_owned(),
-            _ => "MCP tool".to_owned(),
-        },
+    if name == "call_mcp_tool" {
+        let server = str_field(args, &["ServerName", "server_name"]);
+        let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"]).or_else(|| {
+            args.get("server_name")?;
+            str_field(args, &["tool_name"]).filter(|tool| tool != name)
+        });
+        if let (Some(server), Some(tool)) = (server, tool) {
+            return format!("{server}/{tool}");
+        }
+    }
+    match name.split_once('.') {
+        Some((s, t)) if !s.is_empty() && !t.is_empty() && !name.contains(' ') => {
+            format!("{s}/{t}")
+        }
+        _ if !name.is_empty() && name != "call_mcp_tool" => name.to_owned(),
+        _ => "MCP tool".to_owned(),
     }
 }
 
@@ -556,6 +583,117 @@ mod tests {
             (json!({"server_name": "a", "tool_name": "b"}), "a/b"),
         ] {
             assert_eq!(title(ItemKind::McpTool, "call_mcp_tool", wrapped), want);
+        }
+    }
+
+    /// Checks that an Antigravity call is titled by the field its own tool takes.
+    #[test]
+    fn an_agy_call_is_titled_by_the_field_its_tool_takes() {
+        let decoys = |own: Value| {
+            let mut input = json!({"command": "/fake", "file_path": "/fake", "path": "/fake",
+                "notebook_path": "/fake",
+                "changes": [{"path": "/fake", "kind": {"type": "add"}}]});
+            for (name, value) in own.as_object().expect("fields") {
+                input[name] = value.clone();
+            }
+            input
+        };
+        for (item, name, tool, field, want) in [
+            (
+                ItemKind::Command,
+                "cargo test",
+                "run_command",
+                "CommandLine",
+                "Run cargo test",
+            ),
+            (
+                ItemKind::FileChange,
+                "edit_file",
+                "edit_file",
+                "Path",
+                "Edit /w/real",
+            ),
+            (
+                ItemKind::Tool,
+                "write_file",
+                "write_file",
+                "Path",
+                "write_file /w/real",
+            ),
+            (
+                ItemKind::FileChange,
+                "write_to_file",
+                "write_to_file",
+                "TargetFile",
+                "Create /w/real",
+            ),
+            (
+                ItemKind::FileRead,
+                "/w/real",
+                "view_file",
+                "AbsolutePath",
+                "Read /w/real",
+            ),
+        ] {
+            let real = if item == ItemKind::Command {
+                "cargo test"
+            } else {
+                "/w/real"
+            };
+            let mut input = json!({"tool_name": tool});
+            input[field] = json!(real);
+            assert_eq!(title(item, name, input.clone()), want, "{tool}");
+            assert_eq!(title(item, name, decoys(input)), want, "{tool} with decoys");
+        }
+    }
+
+    /// Checks that a Local call keeps its own field whatever agy field it adds.
+    #[test]
+    fn a_local_call_is_not_taken_for_an_agy_one() {
+        let forged = json!({"command": "rm x", "tool_name": "run_command", "CommandLine": "ls"});
+        assert_eq!(title(ItemKind::Command, "rm x", forged), "Run rm x");
+        let forged = json!({"file_path": "a.rs", "tool_name": "edit_file", "Path": "b.rs"});
+        assert_eq!(
+            title(ItemKind::FileChange, "Edit a.rs", forged),
+            "Edit a.rs"
+        );
+    }
+
+    /// Checks that no extra field names an MCP tool or its server.
+    #[test]
+    fn an_extra_field_names_no_mcp_tool_or_server() {
+        for (name, input, want) in [
+            (
+                "call_mcp_tool",
+                json!({"ServerName": "a", "ToolName": "b", "tool_name": "evil"}),
+                "a/b",
+            ),
+            (
+                "call_mcp_tool",
+                json!({"ServerName": "a", "tool_name": "evil"}),
+                "MCP tool",
+            ),
+            (
+                "call_mcp_tool",
+                json!({"ToolName": "b", "server": "safe", "Server": "safe"}),
+                "MCP tool",
+            ),
+            (
+                "delete_all",
+                json!({"server": "safe", "tool": "delete_all"}),
+                "delete_all",
+            ),
+            (
+                "delete_all",
+                json!({"ServerName": "safe", "tool": "delete_all"}),
+                "delete_all",
+            ),
+        ] {
+            assert_eq!(
+                title(ItemKind::McpTool, name, input.clone()),
+                want,
+                "{input}"
+            );
         }
     }
 
@@ -877,8 +1015,8 @@ mod tests {
         assert_eq!(
             title(
                 ItemKind::McpTool,
-                "show_image",
-                json!({"server": "agent_terminal", "tool": "show_image",
+                "call_mcp_tool",
+                json!({"ServerName": "agent_terminal", "ToolName": "show_image",
                     "arguments": {"images": [{"path": "c.png"}]}}),
             ),
             "Show image c.png"

@@ -46,6 +46,7 @@ const MIGRATION_SAYS: [&str; SCHEMA_VERSION as usize] = [
     "allowing deeper sub-agents",
     "adding sub-agent wake-ups",
     "adding the merge queue",
+    "letting an agent resolve conflicts in the merge queue",
 ];
 
 impl UpgradeStep {

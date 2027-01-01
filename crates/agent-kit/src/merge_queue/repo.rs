@@ -12,6 +12,7 @@ use crate::git::failure_message;
 use crate::merge::config_env;
 
 pub(super) const REPO_TIMEOUT_SECS: u64 = 30;
+const LAY_OUT_SECS: u64 = 600;
 const VIEW_TRIES: u32 = 100;
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 const LONGEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
@@ -165,6 +166,39 @@ impl Repo {
     /// Runs git on the repository's refs and objects, with no settings but the queue's own.
     fn run(&self, args: &[&str]) -> Result<Output, String> {
         self.run_with(args, clean_env())
+    }
+
+    /// Writes the files of `commit` into its new, still empty linked worktree, running no hook or filter.
+    pub fn lay_out(&self, commit: &str, worktree: &Path) -> Result<(), String> {
+        let unread = |e: std::io::Error| format!("Could not read {}: {e}", worktree.display());
+        let link = std::fs::read_to_string(worktree.join(".git")).map_err(unread)?;
+        let admin = Path::new(link.trim().strip_prefix("gitdir: ").unwrap_or_default());
+        let inside = self.git_dir.join("worktrees");
+        if admin.canonicalize().map_err(unread)?.parent() != Some(inside.as_path()) {
+            return Err(format!(
+                "{} is not a worktree of this repository",
+                worktree.display()
+            ));
+        }
+        let mut env = clean_env();
+        for (name, at) in [
+            ("GIT_DIR", self.view.0.as_path()),
+            ("GIT_OBJECT_DIRECTORY", &self.objects),
+            ("GIT_WORK_TREE", worktree),
+            ("GIT_INDEX_FILE", &admin.join("index")),
+        ] {
+            env.push(pair(name, &at.to_string_lossy()));
+        }
+        let out = run(
+            worktree,
+            &["read-tree", "--reset", "-u", commit],
+            &env,
+            LAY_OUT_SECS,
+        )?;
+        out.status
+            .success()
+            .then_some(())
+            .ok_or_else(|| failure_message(&out.stderr))
     }
 
     /// Runs git as [`Self::run`] does and returns its output, failing when git does.

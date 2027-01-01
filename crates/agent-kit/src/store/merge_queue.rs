@@ -68,6 +68,7 @@ pub struct MergeQueueSettings {
     pub test_command: String,
     pub timeout_secs: u64,
     pub readable: Vec<PathBuf>,
+    pub resolver: Option<String>,
 }
 
 /// One stored queue.
@@ -76,6 +77,16 @@ pub struct MergeQueue {
     pub id: String,
     pub settings: MergeQueueSettings,
     pub stopped: bool,
+}
+
+/// What an agent made of a branch that could not be merged, or only with failing tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolution {
+    pub tries: u32,
+    pub working: bool,
+    pub answer: Option<String>,
+    pub note: String,
+    pub test_changes: String,
 }
 
 /// One branch in a queue and what became of it.
@@ -96,13 +107,16 @@ pub struct MergeEntry {
     pub tests_started_at: Option<i64>,
     pub tests_ended_at: Option<i64>,
     pub finished_at: Option<i64>,
+    pub resolution: Resolution,
 }
 
-const QUEUE_COLUMNS: &str = "id, repo, collecting, test_command, timeout_secs, readable, stopped";
+const QUEUE_COLUMNS: &str =
+    "id, repo, collecting, test_command, timeout_secs, readable, stopped, resolver";
 
 const ENTRY_COLUMNS: &str = "id, queue_id, branch, branch_tip, state, before_commit,
     merge_commit, after_commit, test_command, exit_code, output_tail, queued_at,
-    tests_started_at, tests_ended_at, finished_at";
+    tests_started_at, tests_ended_at, finished_at, resolve_tries, resolving, resolve_commit,
+    resolve_note, resolve_diff";
 
 const UNFINISHED: &str = "state IN ('queued', 'testing', 'passed')";
 
@@ -126,6 +140,7 @@ fn row_to_queue(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueue> {
             test_command: r.get(3)?,
             timeout_secs: u64::try_from(timeout).unwrap_or(1),
             readable: serde_json::from_str(&readable).map_err(|e| unreadable(5, e.to_string()))?,
+            resolver: r.get(7)?,
         },
         stopped: r.get(6)?,
     })
@@ -150,6 +165,13 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeEntry> {
         tests_started_at: r.get(12)?,
         tests_ended_at: r.get(13)?,
         finished_at: r.get(14)?,
+        resolution: Resolution {
+            tries: r.get(15)?,
+            working: r.get(16)?,
+            answer: r.get(17)?,
+            note: r.get(18)?,
+            test_changes: r.get(19)?,
+        },
     })
 }
 
@@ -179,11 +201,12 @@ impl Store {
             .query_row(
                 "INSERT INTO merge_queues
                      (id, repo, collecting, test_command, timeout_secs, readable, created_at,
-                      updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                      updated_at, resolver)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
                  ON CONFLICT (repo, collecting) DO UPDATE SET
                      test_command = excluded.test_command, timeout_secs = excluded.timeout_secs,
-                     readable = excluded.readable, updated_at = excluded.updated_at
+                     readable = excluded.readable, updated_at = excluded.updated_at,
+                     resolver = excluded.resolver
                  RETURNING id",
                 params![
                     id,
@@ -192,7 +215,8 @@ impl Store {
                     settings.test_command,
                     timeout,
                     readable,
-                    now
+                    now,
+                    settings.resolver
                 ],
                 |r| r.get(0),
             )
@@ -241,7 +265,8 @@ impl Store {
             "SELECT COALESCE((SELECT group_concat(id || ' ' || stopped || ' ' || updated_at)
                               FROM merge_queues), '')
                  || '/' ||
-                 COALESCE((SELECT group_concat(id || ' ' || state || ' ' || COALESCE(merge_commit, ''))
+                 COALESCE((SELECT group_concat(id || ' ' || state || ' ' || COALESCE(merge_commit, '')
+                                               || ' ' || resolve_tries || resolving)
                            FROM merge_queue_entries), '')",
             [],
             |r| r.get(0),
@@ -378,7 +403,7 @@ impl Store {
     pub fn finish_merged(&self, entry: i64) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE merge_queue_entries SET state = 'merged', after_commit = merge_commit,
-                 finished_at = ?2
+                 finished_at = ?2, resolving = 0
              WHERE id = ?1 AND state = 'passed'",
             params![entry, self.now()],
         )?;
@@ -406,12 +431,105 @@ impl Store {
                 "UPDATE merge_queue_entries SET
                      tests_ended_at = CASE WHEN state = 'testing' THEN ?6 ELSE tests_ended_at END,
                      state = ?2, before_commit = ?3, after_commit = ?3, exit_code = ?4,
-                     output_tail = ?5, finished_at = ?6
+                     output_tail = ?5, finished_at = ?6, resolving = 0
                  WHERE id = ?1 AND {UNFINISHED}"
             ),
             params![entry, state.as_str(), tip, exit_code, redact(output), now],
         )?;
         one_entry(changed, entry)
+    }
+
+    /// Counts one more try of an agent at an entry, before the agent is started, up to `most`.
+    pub fn start_resolution(&self, entry: i64, most: u32) -> Result<u32> {
+        self.conn
+            .query_row(
+                &format!(
+                    "UPDATE merge_queue_entries SET state = 'queued', resolving = 1,
+                         resolve_tries = resolve_tries + 1, resolve_commit = NULL
+                     WHERE id = ?1 AND {UNFINISHED} AND resolving = 0 AND resolve_tries < ?2
+                     RETURNING resolve_tries"
+                ),
+                params![entry, most],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("merge queue entry {entry}")))
+    }
+
+    /// Keeps the commit an agent's answer became, which the tests still have to pass.
+    pub fn keep_answer(&self, entry: i64, commit: &str, test_changes: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            &format!(
+                "UPDATE merge_queue_entries SET resolving = 0, resolve_commit = ?2,
+                     resolve_note = '', resolve_diff = ?3
+                 WHERE id = ?1 AND {UNFINISHED} AND resolving = 1"
+            ),
+            params![entry, commit, redact(test_changes)],
+        )?;
+        one_entry(changed, entry)
+    }
+
+    /// Records why an entry has no answer that may be merged, and puts it back in its place.
+    pub fn refuse_answer(&self, entry: i64, why: &str, test_changes: Option<&str>) -> Result<()> {
+        let changed = self.conn.execute(
+            &format!(
+                "UPDATE merge_queue_entries SET state = 'queued', resolving = 0,
+                     resolve_commit = NULL, resolve_note = ?2,
+                     resolve_diff = COALESCE(?3, resolve_diff)
+                 WHERE id = ?1 AND {UNFINISHED}"
+            ),
+            params![entry, redact(why), test_changes.map(redact)],
+        )?;
+        one_entry(changed, entry)
+    }
+
+    /// Returns the first prompt of the newest thread that worked on a branch in a worktree of its own.
+    pub fn branch_task(&self, repo: &Path, branch: &str) -> Result<Option<String>> {
+        let repo = path_text(repo)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id FROM threads t
+             WHERE t.id IN (SELECT backing_thread_id FROM delegation_workers
+                            WHERE json_valid(launch_json)
+                              AND json_extract(launch_json, '$.branch') = ?1
+                              AND json_extract(launch_json, '$.source_repo') = ?2)
+                OR EXISTS (SELECT 1 FROM meta m
+                           WHERE m.key = 'thread_worktree:' || t.id AND json_valid(m.value)
+                             AND json_extract(m.value, '$.branch') = ?1
+                             AND json_extract(m.value, '$.main_toplevel') = ?2)
+             ORDER BY t.created_at DESC, t.rowid DESC",
+        )?;
+        let threads = stmt
+            .query_map(params![branch, repo], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for thread in threads {
+            if let Some(text) = self.first_prompt(&thread)? {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the text of a thread's first user message.
+    fn first_prompt(&self, thread: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(said.envelope_json, '$.event.text')
+                 FROM events asked JOIN events said
+                   ON said.thread_id = asked.thread_id AND said.seq > asked.seq
+                 WHERE asked.thread_id = ?1
+                   AND json_extract(asked.envelope_json, '$.event.type') = 'item_started'
+                   AND json_extract(asked.envelope_json, '$.event.kind') = 'user_message'
+                   AND json_extract(said.envelope_json, '$.event.type') = 'content_snapshot'
+                   AND json_extract(said.envelope_json, '$.item')
+                       = json_extract(asked.envelope_json, '$.item')
+                 ORDER BY asked.seq, said.seq LIMIT 1",
+                params![thread],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|text| !text.trim().is_empty()))
     }
 }
 
@@ -435,6 +553,7 @@ mod tests {
             test_command: "make test".into(),
             timeout_secs: 60,
             readable: vec![PathBuf::from("/opt/tools")],
+            resolver: None,
         }
     }
 
@@ -541,6 +660,82 @@ mod tests {
         );
         assert_ne!(s.enqueue_merge(&q, "feat", "aaa").expect("retry"), first);
         assert_eq!(s.unfinished_merge_queues().expect("list")[0].id, q);
+    }
+
+    #[test]
+    fn a_try_is_counted_before_its_agent_and_only_an_open_one_takes_an_answer() {
+        let s = Store::open_in_memory().expect("store");
+        let q = s.save_merge_queue(&settings()).expect("save");
+        let e = s.enqueue_merge(&q, "feat", "aaa").expect("join");
+        let read = || s.merge_entries(&q).expect("read").remove(0);
+        assert!(s.keep_answer(e, "ccc", "").is_err(), "no agent is at work");
+        assert_eq!(s.start_resolution(e, 2).expect("first"), 1);
+        assert!(read().resolution.working);
+        assert!(s.start_resolution(e, 2).is_err(), "one agent for one try");
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        s.refuse_answer(e, &format!("no {secret}"), Some(&format!("+ {secret}")))
+            .expect("refuse");
+        let refused = read().resolution;
+        assert!(!refused.working && refused.answer.is_none());
+        assert!(!format!("{refused:?}").contains(&secret));
+        assert_eq!(s.start_resolution(e, 2).expect("second"), 2);
+        s.keep_answer(e, "ccc", "+ test").expect("keep");
+        let kept = read().resolution;
+        assert_eq!(kept.answer.as_deref(), Some("ccc"));
+        assert_eq!((kept.tries, kept.note.as_str()), (2, ""));
+        s.refuse_answer(e, "the tests fail", None).expect("refuse");
+        assert_eq!(read().resolution.test_changes, "+ test");
+        assert!(s.start_resolution(e, 2).is_err(), "no third try");
+        s.finish_unmoved(e, MergeState::Conflict, "b", None, "CONFLICT")
+            .expect("aside");
+        assert!(s.refuse_answer(e, "late", None).is_err());
+        assert_eq!(read().resolution.note, "the tests fail");
+    }
+
+    #[test]
+    fn a_branchs_task_is_the_first_prompt_of_the_newest_thread_on_it() {
+        let s = Store::open_in_memory().expect("store");
+        let repo = Path::new("/r/main");
+        let thread = |name: &str, branch: &str, main: &str| {
+            let id = s.create_thread("/w", Some(name)).expect("thread");
+            let info = serde_json::json!({"path": "/w", "branch": branch, "main_toplevel": main});
+            s.set_meta(&format!("thread_worktree:{id}"), &info.to_string())
+                .expect("meta");
+            id
+        };
+        let said = |id: &str, text: &str| {
+            s.append_user_message(id, None, text).expect("prompt");
+        };
+        let own = thread("own", "feat", "/r/main");
+        assert_eq!(s.branch_task(repo, "feat").expect("read"), None);
+        said(&own, "Add a door");
+        said(&own, "And paint it");
+        said(&thread("else", "feat", "/r/other"), "Not this one");
+        let found = s.branch_task(repo, "feat").expect("read");
+        assert_eq!(found.as_deref(), Some("Add a door"));
+        assert_eq!(s.branch_task(repo, "other").expect("read"), None);
+
+        let kid = s.create_thread("/w", Some("kid")).expect("kid");
+        said(&kid, "Hang a bell");
+        s.conn
+            .execute_batch(&format!(
+                "BEGIN;
+                 INSERT INTO delegation_roots (id, root_thread_id, root_worker_id, task_state,
+                     policy_json, continuation_budget, created_at, updated_at)
+                     VALUES ('r1', '{own}', 'w_root', 'active', '{{}}', 3, 1, 2);
+                 INSERT INTO delegation_workers (id, root_id, parent_id, origin, depth, name,
+                     driver, profile_id, launch_json, backing_thread_id, state, workspace_json,
+                     delegation_status, created_at, updated_at)
+                     VALUES ('w_root', 'r1', NULL, 'root', 0, 'root', 'claude', 'p', '{{}}', NULL,
+                             'running', '{{}}', 'available', 1, 2),
+                            ('w_kid', 'r1', 'w_root', 'supervised', 1, 'kid', 'codex', 'p',
+                             '{{\"branch\":\"bell\",\"source_repo\":\"/r/main\"}}',
+                             '{kid}', 'closed', '{{}}', 'available', 1, 2);
+                 COMMIT;"
+            ))
+            .expect("workers");
+        let found = s.branch_task(repo, "bell").expect("read");
+        assert_eq!(found.as_deref(), Some("Hang a bell"));
     }
 
     #[test]

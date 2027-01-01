@@ -193,6 +193,21 @@ pub fn base_branch(repo: &Path, start: &str) -> Option<String> {
 
 /// Creates `branch` at `base`.
 pub fn add(main_toplevel: &Path, branch: &str, path: &Path, base: &str) -> Result<(), String> {
+    add_with(main_toplevel, branch, path, base, &[])
+}
+
+/// Creates `branch` at `base` in a worktree without files, which runs no hook of a commit.
+pub fn add_empty(main: &Path, branch: &str, path: &Path, base: &str) -> Result<(), String> {
+    add_with(main, branch, path, base, &["--no-checkout"])
+}
+
+fn add_with(
+    main_toplevel: &Path,
+    branch: &str,
+    path: &Path,
+    base: &str,
+    flags: &[&str],
+) -> Result<(), String> {
     if path.exists() {
         return Err(format!("{} already exists", path.display()));
     }
@@ -201,8 +216,10 @@ pub fn add(main_toplevel: &Path, branch: &str, path: &Path, base: &str) -> Resul
             .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
     }
     let path_arg = path.as_os_str().to_os_string();
-    let args: Vec<std::ffi::OsString> = ["worktree", "add", "-b", branch.trim(), "--"]
+    let args: Vec<std::ffi::OsString> = ["worktree", "add"]
         .iter()
+        .chain(flags)
+        .chain(&["-b", branch.trim(), "--"])
         .map(std::ffi::OsString::from)
         .chain([path_arg, base.into()])
         .collect();

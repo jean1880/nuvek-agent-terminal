@@ -1114,7 +1114,9 @@ Architectural mandates, standards, and workflows for this codebase.
   writing trust into the user's file. The user's own file, its servers and the launch's
   `approvalPolicy` and `sandbox` still apply. A project's `.codex/config.toml` (its `model`,
   effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
-  repository. The `-c` form with a dotted `projects."<path>"` key does not work.
+  repository. The `-c` form with a dotted `projects."<path>"` key does not work. On Windows the
+  keys are the two names Codex looks a folder up by (`windows_trust_keys`): lower case,
+  backslashes, plain and `\\?\`; any other spelling loses to the user's own trusted entry.
 - **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
   untrusted folder and has no setting for it (0.161), so before each process
   `Supervisor::load_project_instructions` reads them off the main thread
@@ -1850,7 +1852,9 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    resource-limited CI because mutants may allocate without bound. Fuzzing (`cargo fuzz`, the
    `fuzz/` crate: a workspace of its own on a dated nightly, targets for `agent-core`'s parsers
    and redaction) likewise runs only in CI (`fuzz.yml`, 2 GiB RSS a run); a new parser of
-   untrusted text gets a target there. Details: `tests/qa/README.md`.
+   untrusted text gets a target there. Details: `tests/qa/README.md`. `cross-platform.yml`
+   compiles `agent-core` for Apple silicon and Windows and runs its tests under Wine; a test known
+   to fail there carries `#[cfg_attr(windows, ignore = "fails on Windows: …")]` with the reason.
 6. **Installation**: do **NOT** run `make install` on developer/daily-driver
    machines. Deployment is the distribution packages built by the release workflow.
    A manual `make install` shadows the packaged install in PATH, so the machine silently keeps

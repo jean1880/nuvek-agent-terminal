@@ -1148,15 +1148,19 @@ Architectural mandates, standards, and workflows for this codebase.
   effective settings name there (`agent_lock/repository.rs`, with each folder on the way held in
   place); a name that cannot be closed is a failed start, and commits are made in the Changes
   panel. The project's `CLAUDE.md`, `CLAUDE.local.md`, `.claude` and `.mcp.json` are closed
-  too, a missing one by an empty folder in the project that goes with the last lock (`agent_lock/names.rs`). A program a
-  locked agent could have changed (`agent_lock/program.rs`) is never started, by the probe, in the
-  lock or asking. A readable folder is an overlay, not a bind, because a socket in a bind can be connected
-  to; git's folders are binds, so that a commit made outside is seen, and their sockets are hidden.
-  A new path that is writable, a new socket, or a new inherited variable needs a probe that fails
-  in the lock and a control that succeeds outside it (`tests/agent_lock.rs`). When `check` fails,
-  the thread says why, leaves Accept edits, refuses Accept edits and dangerous permissive mode, and
-  every command asks (`Adapter::ask_every_command`). A locked or asking thread gets no delegation
-  bridge, since a worker would run outside the lock.
+  too, a missing one by an empty folder in the project. Each holder, in any app process, keeps a
+  shared `flock` on the folder, and the last one to let go removes it if it is empty
+  (`agent_lock/names.rs`). A program a locked agent could have changed (`agent_lock/program.rs`) is
+  never started, by the probe, in the lock or asking; a thread that asks starts the very path that
+  was checked. A readable folder is an overlay, not a bind, because a socket in a bind can be
+  connected to; git's folders are binds, so that a commit made outside is seen, and their sockets
+  are hidden. A new path that is writable, a new socket, or a new inherited variable needs a probe
+  that fails in the lock and a control that succeeds outside it (`tests/agent_lock.rs`). When
+  `check` fails, the thread says why, leaves Accept edits, refuses Accept edits and dangerous
+  permissive mode, and every command asks (`Adapter::ask_every_command`). Nothing is written to an
+  asking agent until it has accepted the handshake that registers the asking hook; one that refuses
+  is stopped (`settle_asking`). A locked or asking thread gets no delegation bridge, since a worker
+  would run outside the lock.
 
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude

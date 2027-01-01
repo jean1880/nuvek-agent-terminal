@@ -71,7 +71,7 @@ pub fn validate_body(body: &str) -> Result<(), String> {
 
 /// Returns why a folder cannot limit a prompt, if it cannot.
 pub fn validate_folder(folder: &str) -> Result<(), String> {
-    if folder.trim().is_empty() || !folder.starts_with('/') {
+    if !Path::new(folder).is_absolute() {
         return Err("The folder must be an absolute path".to_owned());
     }
     Ok(())
@@ -585,7 +585,16 @@ mod tests {
             id: String::new(),
             name: name.to_owned(),
             body: body.to_owned(),
-            folder: folder.map(str::to_owned),
+            folder: folder.map(absolute),
+        }
+    }
+
+    /// Returns a `/` path as an absolute path of this system, and any other path as it is.
+    fn absolute(path: &str) -> String {
+        if cfg!(windows) && path.starts_with('/') {
+            format!("C:{path}")
+        } else {
+            path.to_owned()
         }
     }
 
@@ -769,7 +778,7 @@ mod tests {
             prompt("fix", "d", Some("~/b")),
             prompt("fix", "e", Some("/a/bc")),
         ];
-        let p = problems(&folders, b, |f| f.replacen('~', "/a", 1));
+        let p = problems(&folders, b, |f| f.replacen('~', &absolute("/a"), 1));
         assert!(p[0].is_none() && p[4].is_none(), "{p:?}");
         assert!(p[1..4].iter().all(Option::is_some), "{p:?}");
         assert!(validate_body(&"x".repeat(MAX_BODY_BYTES + 1)).is_err());
@@ -793,7 +802,8 @@ mod tests {
             name_problem(&prompts, Some(0), "Review", None, b, same),
             None
         );
-        let taken = name_problem(&prompts, Some(2), "REVIEW", Some("/w/"), b, same);
+        let (w, x) = (absolute("/w"), absolute("/x"));
+        let taken = name_problem(&prompts, Some(2), "REVIEW", Some(&format!("{w}/")), b, same);
         assert!(
             taken.as_deref().is_some_and(|e| e.contains("this folder")),
             "{taken:?}"
@@ -804,17 +814,20 @@ mod tests {
             "{taken:?}"
         );
         assert_eq!(
-            name_problem(&prompts, None, "review", Some("/x"), b, same),
+            name_problem(&prompts, None, "review", Some(&x), b, same),
             None
         );
         for bad in ["model", "two words", ""] {
             assert!(name_problem(&prompts, None, bad, None, b, same).is_some());
         }
         assert!(folder_problem(&prompts, Some(0), "review", Some("rel"), same).is_some());
-        assert!(folder_problem(&prompts, Some(0), "review", Some("/w"), same).is_some());
+        assert!(folder_problem(&prompts, Some(0), "review", Some(&w), same).is_some());
         assert_eq!(
-            folder_problem(&prompts, Some(0), "review", Some("~/x"), |f| f
-                .replacen('~', "/h", 1)),
+            folder_problem(&prompts, Some(0), "review", Some("~/x"), |f| f.replacen(
+                '~',
+                &absolute("/h"),
+                1
+            )),
             None
         );
         assert!(folder_problem(&prompts, Some(1), "review", Some("  "), same).is_some());
@@ -870,11 +883,12 @@ mod tests {
 
     #[test]
     fn scope_matches_a_folder_and_its_children_but_not_a_sibling_prefix() {
-        let folder = Path::new("/a/b");
-        assert!(scope_matches(folder, Path::new("/a/b")));
-        assert!(scope_matches(folder, Path::new("/a/b/c/d")));
-        assert!(!scope_matches(folder, Path::new("/a/bc")));
-        assert!(!scope_matches(folder, Path::new("/a")));
+        let matches =
+            |dir: &str| scope_matches(Path::new(&absolute("/a/b")), Path::new(&absolute(dir)));
+        assert!(matches("/a/b"));
+        assert!(matches("/a/b/c/d"));
+        assert!(!matches("/a/bc"));
+        assert!(!matches("/a"));
         assert!(!scope_matches(Path::new("a/b"), Path::new("a/b")));
     }
 
@@ -889,7 +903,8 @@ mod tests {
             prompt("model", "never", None),
         ];
         let body = |dir: Option<&str>| -> Vec<&str> {
-            offered(&prompts, builtins(), dir.map(Path::new), same)
+            let dir = dir.map(absolute);
+            offered(&prompts, builtins(), dir.as_deref().map(Path::new), same)
                 .iter()
                 .map(|p| p.body.as_str())
                 .collect()
@@ -899,8 +914,9 @@ mod tests {
         assert_eq!(body(Some("/w")), ["global", "global tidy"]);
         assert_eq!(body(None), ["global", "global tidy"]);
         let home = [prompt("h", "home", Some("~/w"))];
-        let expanded = offered(&home, builtins(), Some(Path::new("/home/u/w")), |f| {
-            f.replacen('~', "/home/u", 1)
+        let dir = absolute("/home/u/w");
+        let expanded = offered(&home, builtins(), Some(Path::new(&dir)), |f| {
+            f.replacen('~', &absolute("/home/u"), 1)
         });
         assert_eq!(expanded.len(), 1);
     }

@@ -248,12 +248,20 @@ pub struct Tool {
 
 impl Tool {
     /// Returns the name the agent itself has for a tool, from how its adapter starts an item.
-    fn native_name(driver: Driver, kind: ItemKind, title: &str, input: Option<&Value>) -> String {
+    fn native_name(
+        recorded: Option<Driver>,
+        kind: ItemKind,
+        title: &str,
+        input: Option<&Value>,
+    ) -> String {
         let named = input.and_then(|input| input.get("tool_name")?.as_str());
-        match (driver, kind) {
-            (Driver::Agy, _) => named.unwrap_or(title),
-            (Driver::Local, _) => title.split(' ').next().unwrap_or(title),
-            (_, ItemKind::FileChange) if !crate::tool_policy::is_listed(title) => "file_change",
+        let patch = recorded.is_some() || input.is_some_and(Value::is_array);
+        match (recorded, kind) {
+            (Some(Driver::Agy), _) => named.unwrap_or(title),
+            (Some(Driver::Local), _) => title.split(' ').next().unwrap_or(title),
+            (_, ItemKind::FileChange) if patch && !crate::tool_policy::is_listed(title) => {
+                "file_change"
+            }
             _ => title,
         }
         .to_owned()
@@ -2205,16 +2213,17 @@ impl Transcript {
                 input,
                 parent,
             } => {
-                let restored_kind = if driver == Driver::Codex && *kind == ItemKind::Subagent {
-                    ItemKind::Tool
-                } else {
-                    *kind
-                };
+                let restored_kind =
+                    if recorded == Some(Driver::Codex) && *kind == ItemKind::Subagent {
+                        ItemKind::Tool
+                    } else {
+                        *kind
+                    };
                 let kind = &restored_kind;
                 let id = env.item.clone().unwrap_or_else(|| self.next_id("item"));
                 if let Some(item) = self.items.get_mut(&id) {
                     if let Body::Tool(tool) = &mut item.body {
-                        if driver == Driver::Claude
+                        if recorded == Some(Driver::Claude)
                             && tool.kind == ItemKind::Subagent
                             && *kind == ItemKind::Subagent
                             && tool.status != ToolStatus::Running
@@ -2224,7 +2233,7 @@ impl Transcript {
                             out.push(Change::Updated(id));
                             return out;
                         }
-                        if driver == Driver::Claude
+                        if recorded == Some(Driver::Claude)
                             && tool.kind == ItemKind::Tool
                             && *kind == ItemKind::Subagent
                         {
@@ -2238,7 +2247,7 @@ impl Transcript {
                     }
                     if let Body::Tool(tool) = &mut item.body {
                         if tool.kind == *kind && (tool.title != *title || tool.input != *input) {
-                            tool.native = Tool::native_name(driver, *kind, title, input.as_ref());
+                            tool.native = Tool::native_name(recorded, *kind, title, input.as_ref());
                             tool.driver = recorded;
                             tool.title.clone_from(title);
                             tool.input.clone_from(input);
@@ -2305,7 +2314,7 @@ impl Transcript {
                     ItemKind::Reasoning => Body::new_reasoning(),
                     _ => Body::Tool(Tool {
                         kind: *kind,
-                        native: Tool::native_name(driver, *kind, title, input.as_ref()),
+                        native: Tool::native_name(recorded, *kind, title, input.as_ref()),
                         driver: recorded,
                         title: title.clone(),
                         input: input.clone(),

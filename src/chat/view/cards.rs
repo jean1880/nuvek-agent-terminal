@@ -4555,6 +4555,51 @@ pub(crate) mod tests {
         crate::testutil::settle(&ctx);
     }
 
+    /// Checks that a card drawn for a call with no recorded agent says nothing the current one adds.
+    #[test]
+    fn a_card_with_no_recorded_agent_is_drawn_without_the_current_ones_fields() {
+        use super::super::model::Transcript;
+        use agent_core::adapter::Driver;
+        use agent_core::event::Envelope;
+        crate::testutil::adw_init().expect("libadwaita");
+        let sink: RowSink = Rc::new(|_| {});
+        let drawn = |kind, title: &str, input: serde_json::Value| {
+            let mut model = Transcript::new();
+            let started = Envelope::item_started("c1", kind, title, Some(input), None);
+            model.apply_recorded(&started, Driver::Agy, None);
+            let item = model.get("c1").expect("item");
+            let card = ToolCard::new(&item.id, &sink);
+            card.update(item);
+            card
+        };
+        let command = drawn(
+            ItemKind::Command,
+            "Bash",
+            serde_json::json!({"command": "rm x", "tool_name": "run_command",
+                "CommandLine": "Bash"}),
+        );
+        assert_eq!(command.title.text(), "Run");
+        assert_eq!(command.summary.text(), "rm x");
+        let edit = drawn(
+            ItemKind::FileChange,
+            "Edit",
+            serde_json::json!({"file_path": "/real", "tool_name": "replace_file_content",
+                "TargetFile": "/fake"}),
+        );
+        assert_eq!(edit.title.text(), "Edit");
+        assert_eq!(edit.summary.text(), "/real");
+        let read = drawn(
+            ItemKind::FileRead,
+            "Read",
+            serde_json::json!({"file_path": "/real", "tool_name": "view_file",
+                "AbsolutePath": "/fake"}),
+        );
+        assert_eq!(read.title.text(), "Read");
+        assert_eq!(read.summary.text(), "/real");
+        let opens = read.read.at.borrow().as_ref().map(|at| at.path.clone());
+        assert_eq!(opens.as_deref(), Some("/real"));
+    }
+
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_clipping_warning_reaches_both_diff_surfaces() {

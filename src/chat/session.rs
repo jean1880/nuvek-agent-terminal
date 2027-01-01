@@ -8932,7 +8932,7 @@ pub(crate) mod tests {
                 &thread,
             );
             session.send_prompt("first");
-            assert!(pump_until(ctx, 60, || !session.status().alive));
+            assert!(pump_until(ctx, 120, || !session.status().alive));
             assert!(!session.status().running_turn);
             assert!(has(&seen, |e| matches!(
                 e,

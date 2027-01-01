@@ -7,7 +7,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use confine::Sandbox;
 use confine::{check_readable, secret_folders, View};
@@ -21,6 +21,7 @@ use crate::store_writer::StoreWriter;
 pub const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const OUTPUT_READ_BYTES: usize = 1024 * 1024;
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 const RUNNING: &str = "This queue is already running";
 
 type StoreResult<T> = Result<T, crate::store::StoreError>;
@@ -188,10 +189,18 @@ fn lock(path: &Path) -> Result<std::fs::File, String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| failed(&e))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(RUNNING.to_owned()),
-        Err(std::fs::TryLockError::Error(e)) => Err(failed(&e)),
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(e)) => return Err(failed(&e)),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() >= LOCK_WAIT => {
+                return Err(RUNNING.to_owned());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
 

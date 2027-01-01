@@ -774,6 +774,20 @@ fn a_running_queue_keeps_its_claim_when_another_start_recovers() {
 }
 
 #[test]
+fn a_lock_that_a_program_being_started_still_holds_is_waited_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("queue.lock");
+    let held = lock(&path).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        assert!(lock(&path).is_ok());
+    });
+}
+
+#[test]
 fn a_submodule_whose_settings_name_commands_runs_none() {
     let Some(f) = fixture("test -f .gitmodules && test -d sub && test -z \"$(ls sub)\"") else {
         return;

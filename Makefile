@@ -42,6 +42,8 @@ help:
 	@echo "  make test                 - Run the test suite (parallel, about 35 s)"
 	@echo "  make test-display [DISPLAY_PARTS=N] - Display tests in N parallel parts (default: half the CPUs, at most 8)"
 	@echo "  make test-one T=<name>    - Tests matching <name>, display tests included (.env overrides: see .env.example)"
+	@echo "  make test-ci T=<name>     - Tests matching <name> in a container standing for CI's (docker or podman; CI_IMAGE=$(CI_IMAGE))"
+	@echo "  make ci-clean             - Remove test-ci's image and build volumes"
 	@echo "  make test-stress T=<name> [N=30] - Tests matching <name>, run N times under a display, to prove a flaky test fixed"
 	@echo "  make bench T=<name>       - Benchmarks/measurements matching <name>: optimised build, output shown"
 	@echo "  ARGS='<nextest flags>'    - Extra flags for test, test-display, test-one, test-stress, bench"
@@ -138,6 +140,32 @@ test-display: $(TEST_HOME)
 test-one: $(TEST_HOME)
 	@test -n "$(T)" || { echo "usage: make test-one T=<test name> [ARGS=<nextest flags>]"; exit 2; }
 	$(DOTENV_RUN) $(NEXTEST) --run-ignored all --test-threads 1 -E 'test($(T))'
+
+CI_IMAGE ?= ubuntu:24.04
+NEXTEST_VERSION ?= 0.9.150
+CI_TAG = localhost/agent-terminal-ci
+CONTAINER ?= $(shell command -v docker 2>/dev/null || command -v podman 2>/dev/null)
+CI_TARGET_VOLUME = agent-terminal-ci-target-$(shell printf %s '$(CURDIR)' | cksum | cut -d' ' -f1)
+CI_CARGO_VOLUME = agent-terminal-ci-cargo
+
+.PHONY: test-ci ci-clean
+# Runs the tests matching T in a container that stands for CI's, on a copy of the read-only source.
+test-ci:
+	@test -n "$(T)" || { echo "usage: make test-ci T=<test name> [CI_IMAGE=<image>] [ARGS=<nextest flags>]"; exit 2; }
+	@test -n "$(CONTAINER)" || { echo "test-ci needs a container engine: install docker or podman"; exit 2; }
+	$(CONTAINER) build -t $(CI_TAG) --build-arg CI_IMAGE=$(CI_IMAGE) --build-arg NEXTEST_VERSION=$(NEXTEST_VERSION) \
+		- < .config/ci.Containerfile
+	$(CONTAINER) run --rm --init --security-opt label=disable \
+		-v "$(CURDIR):/src:ro" -v $(CI_TARGET_VOLUME):/target -v $(CI_CARGO_VOLUME):/usr/local/cargo/registry \
+		-e CARGO_TARGET_DIR=/target -e T -e ARGS $(CI_TAG) \
+		sh -c 'tar -C /src --exclude=./target --exclude=./fuzz/target --exclude=./.git --exclude=./.env -cf - . \
+			| tar --no-same-owner -xf - && exec make test-one NEXTEST_PROFILE=ci'
+
+# Removes the image and the volumes test-ci made for this folder.
+ci-clean:
+	@test -n "$(CONTAINER)" || { echo "ci-clean needs a container engine: install docker or podman"; exit 2; }
+	-$(CONTAINER) volume rm $(CI_TARGET_VOLUME) $(CI_CARGO_VOLUME)
+	-$(CONTAINER) image rm $(CI_TAG)
 
 test-gdb: $(TEST_HOME)
 	@test -n "$(T)" || { echo "usage: make test-gdb T=<test name>"; exit 2; }

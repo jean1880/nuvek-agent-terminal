@@ -59,10 +59,12 @@ pub fn follow_end(scroller: &gtk4::ScrolledWindow) -> Rc<Follow> {
         }
         let state = Rc::clone(&state);
         let adj = adj.downgrade();
-        glib::idle_add_local_once(move || {
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
             state.queued.set(false);
-            let Some(adj) = adj.upgrade() else { return };
-            state.reach_end(&adj);
+            if let Some(adj) = adj.upgrade() {
+                state.reach_end(&adj);
+            }
+            glib::ControlFlow::Break
         });
     };
     adj.connect_upper_notify(on_size.clone());
@@ -99,5 +101,24 @@ pub(crate) mod tests {
         adj.set_upper(900.0);
         pump();
         assert_eq!(adj.value(), 800.0, "back at the end: follows again");
+    }
+
+    /// Checks that a followed scroller reaches its end while the main loop is never idle.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_the_end_is_followed_while_the_main_loop_is_busy() {
+        let context = crate::testutil::native_init();
+        let scroller = gtk4::ScrolledWindow::new();
+        follow_end(&scroller);
+        let adj = scroller.vadjustment();
+        adj.configure(0.0, 0.0, 100.0, 1.0, 10.0, 100.0);
+        let busy =
+            glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
+        adj.set_upper(400.0);
+        for _ in 0..10 {
+            context.iteration(false);
+        }
+        assert_eq!(adj.value(), 300.0, "it waited for an idle loop");
+        busy.remove();
     }
 }

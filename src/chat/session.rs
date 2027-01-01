@@ -1227,27 +1227,31 @@ impl ChatSession {
         }));
     }
 
-    /// Returns whether messages written for a switch's new agent are still unsent.
+    /// Returns whether messages that only this session holds are still unsent.
     pub(crate) fn has_unsent_held(&self) -> bool {
         let starting = self
             .inner
             .starting
             .borrow()
             .as_ref()
-            .is_some_and(|p| p.prompts.iter().any(|q| q.for_switch));
-        let unwritten = self.inner.unwritten.borrow().iter().any(|q| q.for_switch);
-        self.inner.switch_marked() > 0 || starting || unwritten
+            .is_some_and(|p| !p.prompts.is_empty());
+        starting
+            || !self.inner.unwritten.borrow().is_empty()
+            || !self.inner.queued_prompts.borrow().is_empty()
     }
 
     pub fn shutdown(&self, keep_read: bool) {
-        self.inner.closing.set(true);
-        if !self.inner.state.borrow().alive
-            && self.inner.proc.borrow().is_none()
-            && self.inner.starting.borrow().is_none()
-        {
+        let closed_before = self.inner.closing.replace(true);
+        let runs = self.inner.state.borrow().alive
+            || self.inner.proc.borrow().is_some()
+            || self.inner.starting.borrow().is_some();
+        if runs {
+            self.inner.stop_current();
+        }
+        let told = !closed_before && self.inner.tell_unsent_at_close();
+        if !runs && !told {
             return;
         }
-        self.inner.stop_current();
         if keep_read {
             if let Err(e) = self.inner.store.mark_read(&self.inner.thread) {
                 warn!(error = %e, "could not keep the closed thread read");
@@ -2325,6 +2329,9 @@ impl Inner {
         for queued in prompts.into_iter().rev() {
             self.hold_queued_prompt(queued);
         }
+        if self.closing.get() {
+            return;
+        }
         if self.switch_marked() > 0 && self.switch_confirming.get().is_none() {
             if self.switch_failed.get().is_some() {
                 self.announce_failed_switch();
@@ -2344,6 +2351,26 @@ impl Inner {
             )
         });
         self.announce_failed_switch();
+    }
+
+    /// Says in the saved thread which of its messages are lost with this session, if any.
+    fn tell_unsent_at_close(&self) -> bool {
+        let lost = {
+            let queue = self.queued_prompts.borrow();
+            queue.iter().filter(|queued| queued.stored).count()
+        };
+        match lost {
+            0 => return false,
+            1 => self.notice(
+                "Your message did not reach the agent, and was not kept when the thread closed. \
+                 Send it again.",
+            ),
+            _ => self.notice(format!(
+                "Your {lost} messages did not reach the agent, and were not kept when the thread \
+                 closed. Send them again."
+            )),
+        }
+        true
     }
 
     /// Releases a binding taken for a start that ended without a process.

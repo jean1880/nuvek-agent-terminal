@@ -1109,7 +1109,7 @@ impl<'a> Replay<'a> {
         self.launcher.launches.borrow().clone()
     }
 
-    fn stored(&self) -> Vec<(i64, Envelope)> {
+    pub(super) fn stored(&self) -> Vec<(i64, Envelope)> {
         self.store
             .events(&self.thread, None, 10_000)
             .expect("the stored events")

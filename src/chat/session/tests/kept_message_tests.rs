@@ -161,3 +161,71 @@ fn a_switch_carries_a_message_codex_never_got_and_gives_it_back_if_it_fails() {
         assert_eq!(back.iter().filter(|text| *text == "one").count(), 1);
     });
 }
+
+/// The saved notices about messages that did not reach the agent.
+fn saved_notices(replay: &Replay) -> Vec<String> {
+    let notices = replay
+        .stored()
+        .into_iter()
+        .filter_map(|(_, saved)| match saved.event {
+            Event::Notice { text } if text.contains("did not reach the agent") => Some(text),
+            _ => None,
+        });
+    notices.collect()
+}
+
+#[test]
+fn a_close_before_the_thread_starts_says_the_messages_were_not_kept() {
+    for (messages, said) in [
+        (
+            vec!["one"],
+            "Your message did not reach the agent, and was not kept when the thread closed. Send \
+             it again.",
+        ),
+        (
+            vec!["one", "two"],
+            "Your 2 messages did not reach the agent, and were not kept when the thread closed. \
+             Send them again.",
+        ),
+    ] {
+        before_the_thread(|replay| {
+            for message in &messages {
+                replay.session.steer_prompt(message);
+            }
+            replay.session.shutdown(false);
+            assert_eq!(saved_notices(replay), [said]);
+            replay.session.shutdown(false);
+            assert_eq!(saved_notices(replay), [said]);
+        });
+    }
+}
+
+#[test]
+fn a_kept_message_makes_a_close_ask_and_the_closed_thread_takes_the_promise_back() {
+    before_the_thread(|replay| {
+        assert!(!replay.session.has_unsent_held());
+        replay.session.send_prompt("one");
+        replay.session.interrupt();
+        end(&replay.session, Some(1));
+        assert!(!replay.session.status().running_turn);
+        assert!(replay.session.has_unsent_held());
+        replay.session.shutdown(false);
+        let notices = saved_notices(replay);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].contains("It is kept"), "{notices:?}");
+        assert!(notices[1].contains("was not kept"), "{notices:?}");
+    });
+}
+
+#[test]
+fn a_message_taken_back_leaves_nothing_to_ask_or_say_at_a_close() {
+    before_the_thread(|replay| {
+        replay.session.send_prompt("one");
+        replay.session.interrupt();
+        end(&replay.session, Some(1));
+        assert!(replay.session.pop_queued_input().is_some());
+        assert!(!replay.session.has_unsent_held());
+        replay.session.shutdown(false);
+        assert_eq!(saved_notices(replay).len(), 1);
+    });
+}

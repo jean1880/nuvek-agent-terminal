@@ -284,6 +284,31 @@ fn fit_height(
     }
 }
 
+/// Re-fits the bin once a frame has given the strip its new style, `afresh` without its steady height.
+fn fit_height_once_styled(
+    bin: &adw::BreakpointBin,
+    root: &gtk4::Box,
+    pending_mode: &gtk4::Label,
+    steady_height: &Rc<Cell<i32>>,
+    afresh: bool,
+) {
+    let (root, pending_mode) = (root.downgrade(), pending_mode.downgrade());
+    let steady_height = steady_height.clone();
+    let styled = Cell::new(false);
+    bin.add_tick_callback(move |bin, _| {
+        if !styled.replace(true) {
+            return gtk4::glib::ControlFlow::Continue;
+        }
+        if let (Some(root), Some(pending_mode)) = (root.upgrade(), pending_mode.upgrade()) {
+            if afresh {
+                steady_height.set(0);
+            }
+            fit_height(bin, &root, &pending_mode, &steady_height);
+        }
+        gtk4::glib::ControlFlow::Break
+    });
+}
+
 /// Returns the effort the chip adds after the model, if any.
 fn chip_effort<'a>(model_text: &str, effort: Option<&'a str>) -> Option<&'a str> {
     let effort = effort.filter(|e| !e.is_empty())?;
@@ -460,19 +485,12 @@ impl Header {
         bin.set_width_request(MIN_WIDTH);
         let steady_height = Rc::new(Cell::new(0));
         bin.connect_current_breakpoint_notify({
-            let (bin, root, pending_mode) =
-                (bin.downgrade(), root.downgrade(), pending_mode.downgrade());
+            let (root, pending_mode) = (root.downgrade(), pending_mode.downgrade());
             let steady_height = steady_height.clone();
-            move |_| {
-                let (bin, root, pending_mode) = (bin.clone(), root.clone(), pending_mode.clone());
-                let steady_height = steady_height.clone();
-                gtk4::glib::idle_add_local_once(move || {
-                    if let (Some(bin), Some(root), Some(pending_mode)) =
-                        (bin.upgrade(), root.upgrade(), pending_mode.upgrade())
-                    {
-                        fit_height(&bin, &root, &pending_mode, &steady_height);
-                    }
-                });
+            move |bin| {
+                if let (Some(root), Some(pending_mode)) = (root.upgrade(), pending_mode.upgrade()) {
+                    fit_height_once_styled(bin, &root, &pending_mode, &steady_height, false);
+                }
             }
         });
         let breakpoint = |below: f64| {
@@ -710,8 +728,13 @@ impl Header {
                 adw::LengthUnit::Sp,
             )));
         }
-        self.steady_height.set(0);
-        self.fit_height();
+        fit_height_once_styled(
+            &self.bin,
+            &self.root,
+            &self.pending_mode,
+            &self.steady_height,
+            true,
+        );
     }
 
     pub fn set_pending_mode(&self, pending: Option<Mode>) {

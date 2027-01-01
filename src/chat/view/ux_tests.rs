@@ -148,6 +148,55 @@ fn native_header_agent_chip_stays_pill_shaped() {
     }
 }
 
+/// Checks that the header grows with its content while the main loop is never idle.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_the_header_is_fitted_while_the_main_loop_is_busy() {
+    use adw::prelude::BreakpointBinExt;
+    let ctx = crate::testutil::native_init();
+    for (from, to) in [
+        ((977, 1.0), (720, crate::style::TEXT_SCALE_RANGE.1)),
+        ((360, 1.0), (360, 2.0)),
+        ((360, 2.0), (360, 1.0)),
+    ] {
+        let (window, view) = shown_view(from.0, &[], &ctx);
+        let inner = view.inner().expect("view");
+        let header = &inner.header;
+        view.apply(&Envelope::new(Event::TurnStarted { model: None }));
+        view.apply(&Envelope::new(Event::ModeChanged {
+            mode: Mode::AcceptEdits,
+        }));
+        view.set_text_scale(from.1);
+        settle(&ctx);
+        let before = header.mode.height();
+        let strip = header.bin.child().expect("the strip");
+        let needs = || crate::testutil::min_size(&strip, gtk4::Orientation::Vertical);
+        let busy =
+            glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
+        view.set_text_scale(to.1);
+        window.set_default_size(to.0, 760);
+        let fitted = crate::testutil::pump_until(&ctx, 5, || {
+            let asked = header.bin.height_request();
+            window.width() == to.0
+                && header.is_narrow()
+                && header.mode.height() != before
+                && (asked == needs() || (from.0 != to.0 && asked > needs()))
+        });
+        assert!(
+            fitted,
+            "{from:?} to {to:?}: {} wide, narrow {}, mode picker {before} to {}, asks {} for {}",
+            window.width(),
+            header.is_narrow(),
+            header.mode.height(),
+            header.bin.height_request(),
+            needs()
+        );
+        busy.remove();
+        view.set_text_scale(1.0);
+        window.destroy();
+    }
+}
+
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_ux_matrix() {

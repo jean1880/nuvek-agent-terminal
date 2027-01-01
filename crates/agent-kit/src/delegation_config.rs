@@ -251,7 +251,7 @@ fn repair(repairs: &[Repair]) -> Result<(), String> {
             )
         };
         let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        if r.mode & libc::S_IFMT == libc::S_IFDIR {
+        if r.mode as libc::mode_t & libc::S_IFMT == libc::S_IFDIR {
             flags |= libc::O_DIRECTORY;
         }
         let file = OpenOptions::new()

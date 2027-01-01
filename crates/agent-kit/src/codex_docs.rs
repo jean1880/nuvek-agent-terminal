@@ -1,5 +1,4 @@
 use std::io::Read;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use agent_core::redact::redact;
@@ -143,9 +142,9 @@ fn read_from(file: std::fs::File, cap: usize) -> Option<String> {
 
 /// Reads the start of a regular file if it lies under `root`.
 fn read_inside(path: &Path, root: &Path) -> Option<String> {
-    let (file, _) = crate::fsutil::open_regular(path).ok()?;
-    let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
-    if !opened.starts_with(root) {
+    let target = path.canonicalize().ok()?;
+    let file = crate::review_check::open_resolved_inside(root, &target).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     read_from(file, READ_CAP)
@@ -325,6 +324,22 @@ mod tests {
             ),
         );
         assert_eq!(read(&wt), ProjectInstructions::default());
+    }
+
+    #[test]
+    fn a_link_to_a_file_of_the_repository_is_read_and_a_pipe_is_not() {
+        let (_dir, _home, _repo, wt) = tree();
+        let wt = wt.canonicalize().expect("canonical");
+        write(&wt.join("docs.md"), "kept in one place");
+        std::os::unix::fs::symlink("docs.md", wt.join("linked.md")).expect("link");
+        assert_eq!(
+            read_inside(&wt.join("linked.md"), &wt).as_deref(),
+            Some("kept in one place")
+        );
+        let pipe = wt.join("pipe");
+        let name = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).expect("path");
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_inside(&pipe, &wt), None);
     }
 
     #[test]

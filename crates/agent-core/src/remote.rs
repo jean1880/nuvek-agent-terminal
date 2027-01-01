@@ -1090,6 +1090,17 @@ mod tests {
         }
     }
 
+    /// Lets the owner run `file`.
+    #[cfg(unix)]
+    fn make_executable(file: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Does nothing where a file has no executable bit.
+    #[cfg(not(unix))]
+    fn make_executable(_file: &std::path::Path) {}
+
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -1170,8 +1181,7 @@ mod tests {
             "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$PATH\"\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\n",
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        make_executable(&cli);
         let folder = RemoteFolder::new("box", canonical.to_str().unwrap()).unwrap();
         let probe = RemoteProbe {
             shell: "/bin/sh".into(),
@@ -1433,8 +1443,7 @@ mod tests {
             std::fs::create_dir_all(&bin).unwrap();
             let fake = bin.join("claude");
             std::fs::write(&fake, "#!/bin/sh\n").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+            make_executable(&fake);
             let path = format!("{}:/usr/bin:/bin", bin.display());
             let out = std::process::Command::new("sh")
                 .arg("-c")

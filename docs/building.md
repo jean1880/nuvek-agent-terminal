@@ -21,14 +21,22 @@ make package       # a .deb, via cargo-deb
 
 ## Building on macOS
 
-Agent Terminal can be compiled on macOS without Linux-specific components (`vte4` terminal tabs and systemd `journald` logging):
+The macOS build leaves out the Linux-specific components (`vte4` terminal tabs and systemd `journald` logging):
 
 ```bash
 brew install gtk4 libadwaita gtksourceview5 pkg-config
 cargo build --no-default-features --release
 ```
 
-All chat thread features, multi-agent switching, approvals, diff panels, and git checkpoints work natively.
+The storage, git and file code (`crates/agent-kit` and `crates/agent-core`) is known to compile and
+link for Apple silicon. Nothing has been run on a Mac, and the app with its window has not been
+checked there.
+
+Three things refuse on macOS, because the protections they rely on are only written for Linux:
+
+- the Local agent does not start;
+- the Local agent's MCP servers do not start;
+- a file that cannot be replaced is not written in place, and the write fails.
 
 Development checks (CI runs the same):
 

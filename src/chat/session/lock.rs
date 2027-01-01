@@ -12,8 +12,8 @@ use super::{Inner, PendingStart, QueuedPrompt};
 use crate::agent_proc::{AgentEnv, SpawnSpec};
 
 pub const LOCKED_NOTICE: &str = "This thread's agent runs in the system lock: it can write only \
-    in the project folder, and open web connections only to port 443. Settings says what the lock \
-    does not stop.";
+    in the project folder, and open web connections only to port 443. It cannot commit: do that in \
+    the Changes panel. Settings says what the lock does not stop.";
 pub const ASKS_NOTICE: &str = "This thread asks before every command.";
 pub const ASKS_REFUSES_MODE: &str = "The system lock could not start for this thread, so it asks \
     before every command and that mode is not available. Fix what stopped the lock, or turn the \
@@ -137,22 +137,36 @@ impl Wanted {
     /// Writes the private copies and proves the lock holds, blocking.
     fn build(&self) -> Result<(Vec<String>, Vec<crate::agent_proc::KeyFileHold>), Refusal> {
         const LEAST_SIGN_IN_MS: i64 = 5 * 60 * 1_000;
-        use agent_kit::agent_lock::{check, prepare, Request, SIGN_IN_FILE};
+        use agent_core::agent_lock::{
+            claude_settings, claude_sign_in, claude_state, sign_in_variable, state_holds_key,
+        };
+        use agent_kit::agent_lock::{check, prepare, Request, SETTINGS_FILE, SIGN_IN_FILE};
         let home = self.variable("HOME").map(PathBuf::from);
         let home = home.ok_or_else(|| "there is no home folder ($HOME)".to_owned())?;
         let own_config = self.variable("CLAUDE_CONFIG_DIR").map(PathBuf::from);
         let state_file = own_config.as_ref().unwrap_or(&home).join(".claude.json");
         let config = own_config.unwrap_or_else(|| home.join(".claude"));
         let copy = |text: &str| crate::agent_proc::write_private_copy(&self.copies, text);
+        let gone = || "a private copy is gone".to_owned();
         let read = |path: &std::path::Path| match std::fs::read_to_string(path) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{} could not be read: {e}", path.display())),
         };
+        let by_variable = sign_in_variable(|name| self.variable(name).map(str::to_owned)).is_some();
+        let state = read(&state_file)?.unwrap_or_else(|| "{}".to_owned());
         let sign_in = match read(&config.join(SIGN_IN_FILE))? {
+            _ if by_variable => None,
+            None if state_holds_key(&state) => {
+                return Err(
+                    "Claude signs in with an API key it keeps in its own state file; \
+                     give the key to the profile as ANTHROPIC_API_KEY instead"
+                        .to_owned()
+                        .into(),
+                )
+            }
             Some(text) => {
-                let sign_in =
-                    agent_core::agent_lock::claude_sign_in(&text).map_err(str::to_owned)?;
+                let sign_in = claude_sign_in(&text).map_err(str::to_owned)?;
                 let now = glib::real_time() / 1_000;
                 if sign_in
                     .expires_at_ms
@@ -164,18 +178,27 @@ impl Wanted {
             }
             None => None,
         };
-        let state = read(&state_file)?.map(|text| copy(&text)).transpose()?;
+        let settings = match read(&config.join(SETTINGS_FILE))? {
+            Some(text) => Some(copy(&claude_settings(&text)?)?),
+            None => None,
+        };
+        let folder = std::fs::canonicalize(&self.folder).unwrap_or_else(|_| self.folder.clone());
+        let state = claude_state(&state, &folder.to_string_lossy()).map_err(str::to_owned)?;
+        let (state, empty) = (copy(&state)?, copy("")?);
         let plan = prepare(&Request {
             folder: &self.folder,
             home: &home,
             config: &config,
             state_file: &state_file,
             helper: &self.helper,
+            empty: empty.path().ok_or_else(gone)?,
             sign_in_copy: sign_in.as_ref().and_then(|copy| copy.path()),
-            state_copy: state.as_ref().and_then(|copy| copy.path()),
+            settings_copy: settings.as_ref().and_then(|copy| copy.path()),
+            state_copy: state.path().ok_or_else(gone)?,
         })?;
         check(&plan, &self.argv, &self.environ)?;
-        let copies = sign_in.into_iter().chain(state).collect();
+        let copies = [Some(state), Some(empty), sign_in, settings];
+        let copies = copies.into_iter().flatten().collect();
         Ok((plan.argv(&self.argv, false), copies))
     }
 }
@@ -195,6 +218,11 @@ async fn lock(spec: &mut SpawnSpec) -> Result<(), String> {
     let folder = spec.cwd.clone().ok_or("the thread has no folder")?;
     for (name, value) in agent_core::agent_lock::SET_VARIABLES {
         spec.env.push((name.to_owned(), value.to_owned()));
+    }
+    spec.env
+        .retain(|(name, _)| !agent_core::agent_lock::SIGN_IN_VARIABLES.contains(&name.as_str()));
+    if let Some((name, value)) = agent_core::agent_lock::sign_in_variable(|n| as_is.lookup(n)) {
+        spec.env.push((name.to_owned(), value));
     }
     let wanted = Wanted {
         argv: agent_core::agent_lock::claude_arguments(spec.argv.clone())?,

@@ -300,20 +300,33 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 starts a Claude thread's agent inside limits the system enforces. They hold for every command,
 including one you approved. It needs `bubblewrap` and applies when a thread's agent next starts.
 
-- **Writing:** only the project folder, its git repository and Claude's own record of the
-  thread. Git's settings and hooks are read-only, so `git config` fails and commits work.
-  Package caches can be used, but what is added to them is dropped when the agent stops.
+- **Writing:** only the project folder and Claude's own record of the thread. Package caches can
+  be used, but what is added to them is dropped when the agent stops.
+- **Git:** `git status`, `diff` and `log` work. The repository itself is read-only, so commits,
+  branches and stashes are made outside the lock: commit in the **Changes** panel. Files in the
+  project that git's settings name (a hooks folder such as `.husky`, an included settings file, a
+  filter's script) and the repositories already inside the project are read-only too.
 - **Reading:** everything except keys, sign-ins, browser profiles, other agents' folders,
-  network drives and running services' sockets.
+  network drives and running services' sockets. Of Claude's own folder the thread sees your
+  instructions, rules, skills, agents, commands, output styles and hooks, a copy of your settings
+  that leaves out secrets, and this project's sessions. A project that is itself on a network
+  drive can be read and written, because you opened it.
+- **Signing in:** the thread gets a copy of Claude's sign-in that cannot renew itself. If you sign
+  in through `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, it gets that
+  one variable instead. Variables you set in the agent's profile are passed on; of the rest only
+  a fixed list is.
 - **Network:** port 443 on any site, and name lookup. A server on another port cannot be
   reached, including one a test starts on this computer.
 - **If the lock cannot start,** the thread says why and asks before every command, whatever
   your rules allow.
 - **What it does not stop:** sending what the agent reads to any site on port 443, sending UDP,
-  reading Claude's own sign-in, and leaving code in the project that you or a tool run later,
-  outside the lock.
-- **What does not work in it:** sub-agents in other apps, `git push`, signed commits, and tool
-  servers or hooks that need another port or write outside the project. A thread open for longer
+  reading Claude's own sign-in, which also opens the connectors of your Claude account, and
+  leaving code in the project, a new repository included, that you or a tool run later, outside
+  the lock. A service's socket that appears in the project after the start can be reached, unless
+  the kernel's Landlock has a rule for sockets.
+- **What does not work in it:** sub-agents in other apps, commits and `git push`, tool servers
+  from your own Claude configuration, installed plugins, and hooks that need another port or write
+  outside the project. Claude cannot change your `CLAUDE.md` or its memory. A thread open for longer
   than Claude's sign-in lasts (some hours) has to start its agent again.
 
 Agents on another machine, sub-agents, and the other agents are not locked.

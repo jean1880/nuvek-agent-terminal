@@ -893,7 +893,8 @@ impl AgentTerminalWindow {
              lock cannot start, the thread says why and asks before every command. Still \
              possible: sending what it reads to any site on port 443, sending UDP, reading \
              Claude's own sign-in, and leaving code in the project that runs later outside the \
-             lock. A locked thread has no sub-agents in other apps and cannot push to git.",
+             lock. A locked thread has no sub-agents in other apps, no tool servers or plugins of \
+             yours, and cannot commit or push: commit in the Changes panel.",
             |c| c.agent_lock,
             SaveWhen::Now(|c, on| c.agent_lock = on),
             |_, on| crate::chat::session::set_agent_lock_enabled(on),

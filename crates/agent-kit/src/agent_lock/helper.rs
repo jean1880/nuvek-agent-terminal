@@ -185,6 +185,17 @@ fn limit_reach() -> Result<(), String> {
     }
 }
 
+/// Returns whether a path is missing, or is read and found empty.
+fn holds_nothing(path: &Path) -> bool {
+    let empty = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path).map(|mut all| all.next().is_none()),
+        Ok(meta) if meta.is_file() => std::fs::read(path).map(|bytes| bytes.is_empty()),
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    };
+    empty.unwrap_or_else(|e| e.kind() == ErrorKind::NotFound)
+}
+
 /// Checks the folders: each writable one is the one checked outside, the rest is closed.
 fn check_folders(orders: &Orders) -> Result<(), String> {
     for folder in &orders.folders {
@@ -201,13 +212,7 @@ fn check_folders(orders: &Orders) -> Result<(), String> {
         return Err(format!("{path} is writable in the lock"));
     }
     for path in &orders.hidden {
-        let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-        let empty = if meta.is_dir() {
-            std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
-        } else {
-            std::fs::read(path).map_or(true, |bytes| bytes.is_empty())
-        };
-        if !empty {
+        if !holds_nothing(Path::new(path)) {
             return Err(format!("{path} is not hidden in the lock"));
         }
     }
@@ -328,6 +333,29 @@ mod tests {
             libc::SYS_socket,
             [family as u64, kind as u64, protocol as u64, 0, 0, 0],
         )
+    }
+
+    #[test]
+    fn only_an_empty_or_missing_path_counts_as_hidden() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let at = |name: &str| tmp.path().join(name);
+        std::fs::write(at("empty"), "").expect("file");
+        std::fs::write(at("full"), "x").expect("file");
+        std::fs::write(at("closed"), "x").expect("file");
+        std::fs::set_permissions(at("closed"), std::fs::Permissions::from_mode(0)).expect("chmod");
+        std::fs::create_dir(at("folder")).expect("dir");
+        for (name, hidden) in [
+            ("missing", true),
+            ("empty", true),
+            ("folder", true),
+            ("full", false),
+            ("closed", false),
+        ] {
+            assert_eq!(holds_nothing(&at(name)), hidden, "{name}");
+        }
+        assert!(!holds_nothing(tmp.path()), "a folder with files");
+        assert!(!holds_nothing(Path::new("/dev/null")), "a device");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 pub const LOCK_ARG: &str = "--agent-lock";
 pub const READY: &str = "the agent lock holds";
@@ -75,10 +75,102 @@ const VARIABLES: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_DATA_DIRS",
+    "API_TIMEOUT_MS",
+    "MAX_THINKING_TOKENS",
+    "DISABLE_TELEMETRY",
+    "DISABLE_ERROR_REPORTING",
+    "CLAUDE_CONFIG_DIR",
 ];
-const VARIABLE_PREFIXES: &[&str] = &["LC_", "CLAUDE_", "ANTHROPIC_"];
+const CLAUDE_VARIABLES: &[&str] = &[
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+const VARIABLE_PREFIX: &str = "LC_";
+pub const SIGN_IN_VARIABLES: [&str; 3] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
 
-pub const SET_VARIABLES: [(&str, &str); 3] = [
+pub const CONFIG_SHOWN: [&str; 7] = [
+    "CLAUDE.md",
+    "rules",
+    "skills",
+    "agents",
+    "commands",
+    "output-styles",
+    "hooks",
+];
+const SIGN_IN_KEYS: [&str; 5] = [
+    "accessToken",
+    "expiresAt",
+    "scopes",
+    "subscriptionType",
+    "rateLimitTier",
+];
+const STATE_KEYS: [&str; 7] = [
+    "hasCompletedOnboarding",
+    "lastOnboardingVersion",
+    "installMethod",
+    "migrationVersion",
+    "numStartups",
+    "firstStartTime",
+    "userID",
+];
+const ACCOUNT_KEYS: [&str; 9] = [
+    "accountUuid",
+    "organizationUuid",
+    "organizationType",
+    "organizationRateLimitTier",
+    "userRateLimitTier",
+    "billingType",
+    "seatTier",
+    "hasExtraUsageEnabled",
+    "subscriptionCreatedAt",
+];
+const TRUST_KEYS: [&str; 3] = [
+    "hasTrustDialogAccepted",
+    "hasClaudeMdExternalIncludesApproved",
+    "hasClaudeMdExternalIncludesWarningShown",
+];
+const SETTINGS_KEYS: [&str; 10] = [
+    "permissions",
+    "model",
+    "effortLevel",
+    "alwaysThinkingEnabled",
+    "language",
+    "outputStyle",
+    "attribution",
+    "includeCoAuthoredBy",
+    "respectGitignore",
+    "cleanupPeriodDays",
+];
+const PERMISSION_KEYS: [&str; 5] = [
+    "allow",
+    "ask",
+    "deny",
+    "defaultMode",
+    "additionalDirectories",
+];
+
+pub const SET_VARIABLES: [(&str, &str); 5] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1"),
     ("DISABLE_AUTOUPDATER", "1"),
     ("RUSTC_WRAPPER", ""),
     ("RUSTC_WORKSPACE_WRAPPER", ""),
@@ -86,7 +178,16 @@ pub const SET_VARIABLES: [(&str, &str); 3] = [
 
 /// Returns whether a locked agent is given an inherited variable.
 pub fn keeps_variable(name: &str) -> bool {
-    VARIABLES.contains(&name) || VARIABLE_PREFIXES.iter().any(|p| name.starts_with(p))
+    VARIABLES.contains(&name)
+        || CLAUDE_VARIABLES.contains(&name)
+        || name.starts_with(VARIABLE_PREFIX)
+}
+
+/// Returns the one variable Claude would sign in with, if one is set.
+pub fn sign_in_variable(value: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    SIGN_IN_VARIABLES
+        .into_iter()
+        .find_map(|name| Some((name, value(name).filter(|v| !v.is_empty())?)))
 }
 
 /// Returns why an agent with these variables cannot run in the lock, if it cannot.
@@ -129,6 +230,22 @@ impl Step {
             at: path,
         }
     }
+
+    /// Returns where the step's result is seen.
+    fn at(&self) -> &String {
+        match self {
+            Self::Layer(at)
+            | Self::Private(at)
+            | Self::Folder(at)
+            | Self::Scratch(at)
+            | Self::Open(at)
+            | Self::HideFolder(at)
+            | Self::HideFile(at)
+            | Self::Show { at, .. }
+            | Self::Place { at, .. }
+            | Self::Link { at, .. } => at,
+        }
+    }
 }
 
 /// A writable folder and the identity it had when it was checked.
@@ -161,6 +278,7 @@ impl Pinned {
 pub struct Plan {
     pub bwrap: String,
     pub folder: String,
+    pub empty: String,
     pub steps: Vec<Step>,
     pub writable: Vec<Pinned>,
 }
@@ -185,6 +303,7 @@ impl Plan {
         ]);
         let mut closed = Vec::new();
         for step in &self.steps {
+            closed.retain(|path| *path != step.at());
             match step {
                 Step::Layer(path) => {
                     push(&["--overlay-src", path, "--tmp-overlay", path]);
@@ -200,7 +319,7 @@ impl Plan {
                 Step::Place { from, at } => push(&["--bind", from, at]),
                 Step::Open(path) => push(&["--bind", path, path]),
                 Step::Link { to, at } => push(&["--symlink", to, at]),
-                Step::HideFile(path) => push(&["--ro-bind", "/dev/null", path]),
+                Step::HideFile(path) => push(&["--ro-bind", &self.empty, path]),
             }
         }
         for path in closed {
@@ -365,29 +484,115 @@ pub struct SignIn {
     pub expires_at_ms: Option<i64>,
 }
 
-/// Removes every refresh token from a JSON value.
-fn drop_refresh_tokens(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.retain(|key, _| !matches!(key.as_str(), "refreshToken" | "refresh_token"));
-            map.values_mut().for_each(drop_refresh_tokens);
-        }
-        Value::Array(list) => list.iter_mut().for_each(drop_refresh_tokens),
-        _ => {}
-    }
+/// Returns an object with only the listed keys of another, objects and lists left out.
+fn plain_keys(from: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .filter_map(|key| Some(((*key).to_owned(), from.get(key)?.clone())))
+        .filter(|(_, value)| !value.is_object() && !value.is_array())
+        .collect()
 }
 
-/// Returns Claude's sign-in file without what could renew it.
+/// Returns the strings of a JSON list.
+fn strings(list: &Value) -> Option<Value> {
+    let list = list.as_array()?.iter().filter(|v| v.is_string());
+    Some(list.cloned().collect())
+}
+
+/// Returns Claude's own sign-in, without what could renew it and without other services'.
 pub fn claude_sign_in(text: &str) -> Result<SignIn, &'static str> {
-    let mut value: Value =
+    let value: Value =
         serde_json::from_str(text).map_err(|_| "Claude's sign-in file could not be read")?;
-    drop_refresh_tokens(&mut value);
+    let own = value
+        .get("claudeAiOauth")
+        .filter(|own| own.get("accessToken").is_some_and(Value::is_string))
+        .ok_or("Claude's sign-in file holds no sign-in")?;
+    let mut kept = plain_keys(own, &SIGN_IN_KEYS);
+    if let Some(scopes) = own.get("scopes").and_then(strings) {
+        kept.insert("scopes".to_owned(), scopes);
+    }
     Ok(SignIn {
-        expires_at_ms: value
-            .pointer("/claudeAiOauth/expiresAt")
-            .and_then(Value::as_i64),
-        text: value.to_string(),
+        expires_at_ms: own.get("expiresAt").and_then(Value::as_i64),
+        text: json!({ "claudeAiOauth": kept }).to_string(),
     })
+}
+
+/// Returns whether Claude's state file holds an API key it signs in with.
+pub fn state_holds_key(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| v.get("primaryApiKey").is_some())
+}
+
+/// Returns the part of Claude's state file a locked start in `folder` needs.
+pub fn claude_state(text: &str, folder: &str) -> Result<String, &'static str> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| "Claude's state file could not be read")?;
+    let mut kept = plain_keys(&value, &STATE_KEYS);
+    if let Some(account) = value.get("oauthAccount") {
+        let account = plain_keys(account, &ACCOUNT_KEYS);
+        kept.insert("oauthAccount".to_owned(), account.into());
+    }
+    if let Some(project) = value.get("projects").and_then(|all| all.get(folder)) {
+        let trust = plain_keys(project, &TRUST_KEYS);
+        kept.insert("projects".to_owned(), json!({ folder: trust }));
+    }
+    Ok(Value::Object(kept).to_string())
+}
+
+/// Returns the hooks of a settings file that are commands, without any other field.
+fn command_hooks(hooks: &Value) -> Option<Value> {
+    const HOOK_KEYS: [&str; 4] = ["type", "command", "timeout", "async"];
+    let events = hooks.as_object()?.iter().filter_map(|(event, groups)| {
+        let groups = groups.as_array()?.iter().filter_map(|group| {
+            let commands: Vec<Value> = group
+                .get("hooks")?
+                .as_array()?
+                .iter()
+                .filter(|hook| hook.get("type").and_then(Value::as_str) == Some("command"))
+                .map(|hook| plain_keys(hook, &HOOK_KEYS).into())
+                .collect();
+            let mut kept = plain_keys(group, &["matcher"]);
+            kept.insert("hooks".to_owned(), commands.into());
+            Some(Value::Object(kept))
+        });
+        Some((event.clone(), groups.collect::<Value>()))
+    });
+    Some(Value::Object(events.collect()))
+}
+
+/// Returns the part of the user's Claude settings a locked agent is given.
+pub fn claude_settings(text: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| "Claude's settings file could not be read".to_owned())?;
+    let env = value.get("env");
+    let set = |name: &str| {
+        env.and_then(|env| env.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    if let Some(why) = variables_rule_out(set) {
+        return Err(why.replace("its profile", "Claude's settings file"));
+    }
+    if sign_in_variable(set).is_some() || value.get("apiKeyHelper").is_some() {
+        return Err(
+            "Claude's settings file signs in by itself, which the lock does not cover".to_owned(),
+        );
+    }
+    let mut kept = plain_keys(&value, &SETTINGS_KEYS);
+    if let Some(permissions) = value.get("permissions") {
+        let mut rules = plain_keys(permissions, &PERMISSION_KEYS);
+        for key in PERMISSION_KEYS {
+            if let Some(list) = permissions.get(key).and_then(strings) {
+                rules.insert(key.to_owned(), list);
+            }
+        }
+        kept.insert("permissions".to_owned(), rules.into());
+    }
+    if let Some(hooks) = value.get("hooks").and_then(command_hooks) {
+        kept.insert("hooks".to_owned(), hooks);
+    }
+    if let Some(env) = env {
+        kept.insert("env".to_owned(), plain_keys(env, CLAUDE_VARIABLES).into());
+    }
+    Ok(Value::Object(kept).to_string())
 }
 
 /// Returns a Claude command line with its own sandbox off, which cannot start in the lock.
@@ -409,11 +614,13 @@ mod tests {
         Plan {
             bwrap: "/usr/bin/bwrap".to_owned(),
             folder: "/home/u/p".to_owned(),
+            empty: "/r/empty".to_owned(),
             steps: vec![
                 Step::show("/usr"),
                 Step::Folder("/run".to_owned()),
                 Step::Scratch("/tmp".to_owned()),
                 Step::Layer("/home/u".to_owned()),
+                Step::Layer("/home/u/.cargo".to_owned()),
                 Step::Private("/home/u/.cargo".to_owned()),
                 Step::Open("/home/u/p".to_owned()),
                 Step::show("/home/u/p/.git/config"),
@@ -445,7 +652,7 @@ mod tests {
         assert_eq!(binds, ["/home/u/p"]);
         let hidden = at(&argv, &["--tmpfs", "/home/u/.ssh"]);
         assert!(hidden > at(&argv, &["--bind", "/home/u/p", "/home/u/p"]));
-        assert!(at(&argv, &["--ro-bind", "/dev/null", "/home/u/.netrc"]) > hidden);
+        assert!(at(&argv, &["--ro-bind", "/r/empty", "/home/u/.netrc"]) > hidden);
         for closed in ["/", "/run", "/home/u", "/home/u/.ssh"] {
             assert!(at(&argv, &["--remount-ro", closed]) > hidden);
         }
@@ -531,8 +738,80 @@ mod tests {
             "AWS_SECRET_ACCESS_KEY",
             "LD_PRELOAD",
             "TMPDIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_SOMETHING_NEW",
         ] {
             assert!(!keeps_variable(dropped), "{dropped}");
+        }
+    }
+
+    #[test]
+    fn one_sign_in_variable_is_chosen_as_claude_chooses_it() {
+        let set = |names: &'static [&'static str]| {
+            sign_in_variable(|n| names.contains(&n).then(|| format!("v-{n}")))
+        };
+        assert_eq!(set(&["PATH"]), None);
+        let both = set(&["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]);
+        assert_eq!(both.expect("one").0, "ANTHROPIC_API_KEY");
+        assert_eq!(sign_in_variable(|_| Some(String::new())), None);
+    }
+
+    #[test]
+    fn the_state_copy_holds_nothing_of_other_services_or_projects() {
+        let text = json!({
+            "userID": "u", "numStartups": 3, "installMethod": {"odd": "s-1"},
+            "mcpServers": {"m": {"headers": {"Authorization": "s-2"}}},
+            "customApiKeyResponses": {"approved": ["s-3"]},
+            "oauthAccount": {"accountUuid": "a", "emailAddress": "s-4"},
+            "projects": {
+                "/p": {"hasTrustDialogAccepted": true, "mcpServers": {"m": {"env": {"T": "s-5"}}}},
+                "/other": {"hasTrustDialogAccepted": true, "s-6": 1}
+            }
+        });
+        let copy = claude_state(&text.to_string(), "/p").expect("copy");
+        assert!(!copy.contains("s-"), "{copy}");
+        let copy: Value = serde_json::from_str(&copy).expect("json");
+        assert_eq!(copy["userID"], "u");
+        assert_eq!(copy["oauthAccount"]["accountUuid"], "a");
+        assert_eq!(copy["projects"]["/p"]["hasTrustDialogAccepted"], true);
+        assert!(copy["projects"].get("/other").is_none());
+        assert!(claude_state("{", "/p").is_err());
+    }
+
+    #[test]
+    fn the_settings_copy_keeps_rules_and_guards_but_no_value_that_signs_in() {
+        let text = json!({
+            "model": "m", "cleanupPeriodDays": 99,
+            "env": {"GITHUB_TOKEN": "s-1", "ANTHROPIC_MODEL": "x", "ANTHROPIC_CUSTOM_HEADERS": "s-2"},
+            "permissions": {"deny": ["Read(~/k)", {"odd": "s-3"}], "defaultMode": "plan"},
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "guard", "env": {"T": "s-4"}},
+                {"type": "http", "url": "https://example.com", "headers": {"A": "s-5"}}
+            ]}]},
+            "mcpServers": {"m": "s-6"}, "pluginConfigs": {"p": "s-7"}
+        });
+        let copy = claude_settings(&text.to_string()).expect("copy");
+        assert!(!copy.contains("s-"), "{copy}");
+        let copy: Value = serde_json::from_str(&copy).expect("json");
+        assert_eq!(copy["cleanupPeriodDays"], 99);
+        assert_eq!(copy["env"], json!({"ANTHROPIC_MODEL": "x"}));
+        assert_eq!(
+            copy["permissions"],
+            json!({"deny": ["Read(~/k)"], "defaultMode": "plan"})
+        );
+        assert_eq!(
+            copy["hooks"]["PreToolUse"],
+            json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": "guard"}]}])
+        );
+        for other in [
+            json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}}),
+            json!({"env": {"ANTHROPIC_AUTH_TOKEN": "t"}}),
+            json!({"apiKeyHelper": "sh"}),
+        ] {
+            assert!(claude_settings(&other.to_string()).is_err(), "{other}");
         }
     }
 
@@ -555,7 +834,8 @@ mod tests {
         assert_eq!(copy.expires_at_ms, Some(5));
         let value: Value = serde_json::from_str(&copy.text).expect("json");
         assert_eq!(value["claudeAiOauth"]["accessToken"], "a");
-        assert_eq!(value["mcpOAuth"]["s"]["accessToken"], "b");
+        assert!(value.get("mcpOAuth").is_none(), "another service's sign-in");
+        assert!(claude_sign_in(r#"{"mcpOAuth":{}}"#).is_err());
         assert!(!copy.text.to_lowercase().contains("refresh"));
         assert!(claude_sign_in("{").is_err());
     }

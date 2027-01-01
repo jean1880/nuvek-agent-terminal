@@ -174,6 +174,48 @@ fn a_lock_that_cannot_start_says_why_and_asks_before_every_command() {
 }
 
 #[test]
+fn a_thread_that_skips_approvals_asks_when_its_lock_cannot_start() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let (session, _seen) = place.start("cat > \"$D/stdin.log\"", Mode::Bypass);
+        let args = place.project.join("args.log");
+        assert!(pump_until(ctx, 20, || !lines(args.clone()).is_empty()));
+        assert_eq!(session.status().mode, Mode::Ask);
+        let started = lines(args).remove(0);
+        assert!(started.contains("--permission-mode default"), "{started}");
+        assert!(!started.contains("bypassPermissions"), "{started}");
+        assert!(!session.inner.gate_approval(command_card("r1"), None).1);
+        session.shutdown(false);
+    });
+}
+
+#[test]
+fn a_file_that_cannot_be_copied_for_the_lock_is_a_failed_start() {
+    in_loop(|ctx| {
+        for (file, text) in [
+            (".claude.json", "{"),
+            (".claude.json", r#"{"primaryApiKey":"k"}"#),
+            (".claude/settings.json", "{"),
+            (".claude/settings.json", r#"{"apiKeyHelper":"sh"}"#),
+        ] {
+            let place = Place::new();
+            let _lock = LockGuard::on(place.helper(HELPER));
+            std::fs::write(place.home.join(file), text).expect("file");
+            let (session, seen) = place.start("cat > \"$D/stdin.log\"", Mode::Ask);
+            assert!(pump_until(ctx, 20, || running(&session)), "{file}: {text}");
+            let told = notices(&seen);
+            assert!(
+                told.iter().any(|t| t.ends_with(ASKS_NOTICE)),
+                "{file}: {told:?}"
+            );
+            assert_eq!(place.copies(), 0, "{file}");
+            session.shutdown(false);
+        }
+    });
+}
+
+#[test]
 fn with_the_lock_off_nothing_is_added_to_a_start() {
     in_loop(|ctx| {
         let place = Place::new();
@@ -231,7 +273,7 @@ fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
         assert!(!place.home.join("beside").exists());
         assert_eq!(lines(project.join("env.log")), [""]);
         assert!(lines(project.join("args.log"))[0].contains(r#""sandbox":{"enabled":false}"#));
-        assert_eq!(place.copies(), 1, "the state file's copy");
+        assert_eq!(place.copies(), 2, "the state file's copy and an empty file");
         session.inner.stop_current();
         assert!(
             pump_until(ctx, 10, || project.join("stopped").exists()),

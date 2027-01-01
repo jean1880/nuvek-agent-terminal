@@ -1141,9 +1141,14 @@ Architectural mandates, standards, and workflows for this codebase.
   with a Landlock and seccomp layer inside (`agent_core::agent_lock`, `agent_kit::agent_lock`,
   `chat/session/lock.rs`). `prepare` builds the mounts, hidden paths last, from the user's folders
   and git's own files only; nothing in the project may widen it. The binary's own `--agent-lock`
-  helper checks every writable mount from the inside, then becomes the agent. Package caches and
-  Claude's configuration are private overlays, and its sign-in is a copy that cannot renew itself.
-  A readable folder is an overlay, not a bind, because a socket in a bind can be connected to.
+  helper checks every writable mount from the inside, then becomes the agent. Package caches are
+  private overlays. Claude's configuration is an empty folder in memory with `CONFIG_SHOWN` in it
+  and copies of the sign-in, settings and state that hold only listed keys; a copy that cannot be
+  made is a failed start. Every repository in the project is read-only, and so is what its
+  effective settings name there (`agent_lock/repository.rs`, with each folder on the way held in
+  place); a name that cannot be closed is a failed start, and commits are made in the Changes
+  panel. A readable folder is an overlay, not a bind, because a socket in a bind can be connected
+  to; git's folders are binds, so that a commit made outside is seen, and their sockets are hidden.
   A new path that is writable, a new socket, or a new inherited variable needs a probe that fails
   in the lock and a control that succeeds outside it (`tests/agent_lock.rs`). When `check` fails,
   the thread says why, leaves Accept edits, refuses Accept edits and dangerous permissive mode, and

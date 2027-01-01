@@ -136,12 +136,23 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     ".config/Cursor",
     ".config/opencode",
     ".local/share/opencode",
+    ".config/Claude",
     ".config/goose",
     ".local/share/goose",
     ".config/agent-terminal",
     ".local/state/agent-terminal",
     ".local/share/agent-terminal",
 ];
+
+/// Returns whether a folder in a home folder is named as one that holds credentials.
+pub fn names_credentials_folder(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let bare = name.trim_start_matches('.');
+    let hidden = bare.len() < name.len();
+    let words = ["secret", "credential", "passw", "token"];
+    (hidden && words.iter().any(|word| bare.contains(word)))
+        || ["secrets", "credentials", "passwords", "tokens", "vault"].contains(&bare)
+}
 
 /// Returns whether a hidden file in a home folder is named as one that holds credentials.
 pub fn names_credentials(name: &str) -> bool {
@@ -163,6 +174,16 @@ pub fn names_credentials(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_credential_folder_is_known_by_its_name_and_a_toolchain_is_not_one() {
+        for name in [".secrets", "Secrets", ".my-tokens", ".vault", "credentials"] {
+            assert!(names_credentials_folder(name), "{name}");
+        }
+        for name in [".pyenv", ".venv", ".cargo", "tokenizer", "git"] {
+            assert!(!names_credentials_folder(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_listed_name_or_a_workflow_anywhere_is_sensitive() {

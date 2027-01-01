@@ -3,10 +3,10 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use agent_core::agent_lock::{
-    bound_sockets, claude_project_name, mounts, Mount, Pinned, Plan, Step, HELPER_PATH,
-    PRIVATE_FOLDERS, PRIVATE_FOLDERS_ALWAYS, READY,
+    bound_sockets, claude_project_name, mounts, Mount, Pinned, Plan, Step, CONFIG_SHOWN,
+    HELPER_PATH, PRIVATE_FOLDERS, PRIVATE_FOLDERS_ALWAYS, READY,
 };
-use agent_core::sensitive::{names_credentials, CREDENTIAL_PATHS};
+use agent_core::sensitive::{names_credentials, names_credentials_folder, CREDENTIAL_PATHS};
 
 mod helper;
 mod repository;
@@ -39,8 +39,10 @@ pub struct Request<'a> {
     pub config: &'a Path,
     pub state_file: &'a Path,
     pub helper: &'a Path,
+    pub empty: &'a Path,
     pub sign_in_copy: Option<&'a Path>,
-    pub state_copy: Option<&'a Path>,
+    pub settings_copy: Option<&'a Path>,
+    pub state_copy: &'a Path,
 }
 
 /// Returns a path as text, or why it cannot be used.
@@ -103,32 +105,29 @@ fn project(request: &Request, home: &Path) -> Result<PathBuf, String> {
     {
         return Err(format!("{} belongs to the system", folder.display()));
     }
-    if let Some(hidden) = CREDENTIAL_PATHS
-        .iter()
-        .find(|p| folder.starts_with(home.join(p)))
-    {
-        return Err(format!(
-            "the folder is inside ~/{hidden}, which the lock hides"
-        ));
-    }
     Ok(folder)
 }
 
 /// Adds the steps that show a folder with its sockets dead and its disks included.
 fn view(path: &Path, mounted: &[Mount], steps: &mut Vec<Step>) -> Result<(), String> {
-    if steps.len() > MOST_STEPS {
-        return Err("there are too many folders and drives to show in the lock".to_owned());
-    }
     let Some(at) = path.to_str() else {
         return Ok(());
     };
     let below =
         |mount: &&Mount| Path::new(&mount.at) != path && Path::new(&mount.at).starts_with(path);
-    if !mounted.iter().any(|m| below(&m)) {
-        steps.push(Step::Layer(at.to_owned()));
-        return Ok(());
+    if mounted.iter().any(|m| below(&m)) {
+        return view_entries(path, mounted, steps);
     }
-    steps.push(Step::Folder(at.to_owned()));
+    steps.push(Step::Layer(at.to_owned()));
+    Ok(())
+}
+
+/// Adds the steps that show a folder's present entries one by one, and no later one.
+fn view_entries(path: &Path, mounted: &[Mount], steps: &mut Vec<Step>) -> Result<(), String> {
+    if steps.len() > MOST_STEPS {
+        return Err("there are too many folders and drives to show in the lock".to_owned());
+    }
+    steps.push(Step::Folder(text(path)?));
     let Ok(entries) = std::fs::read_dir(path) else {
         return Ok(());
     };
@@ -178,7 +177,10 @@ fn show_system(mounted: &[Mount], steps: &mut Vec<Step>) -> Result<(), String> {
         }
     }
     for path in SYSTEM_LAYERED {
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let away = mounted
+            .iter()
+            .any(|m| m.at == path && !DISKS.contains(&m.kind.as_str()));
+        if !away && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
             view(Path::new(path), mounted, steps)?;
         }
     }
@@ -233,38 +235,70 @@ fn open_sessions(plan: &mut Plan, config: &Path, folder: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Adds the steps that hide what holds credentials, and every socket in a writable folder.
-fn hide(plan: &mut Plan, home: &Path, config: &Path, state_file: &Path) -> Result<(), String> {
-    let mut hidden: Vec<PathBuf> = CREDENTIAL_PATHS.iter().map(|p| home.join(p)).collect();
-    hidden.retain(|p| !config.starts_with(p) && p != state_file);
-    let entries = std::fs::read_dir(home).map_err(|e| format!("your home folder: {e}"))?;
-    for entry in entries.flatten() {
-        let named = entry.file_name().to_str().is_some_and(|name| {
-            names_credentials(name) || crate::git::is_secret_path(Path::new(name))
-        });
-        let file = entry.file_type().is_ok_and(|kind| !kind.is_dir());
-        if named && file && !hidden.contains(&entry.path()) {
-            hidden.push(entry.path());
+/// Shows the parts of Claude's configuration a thread needs in an otherwise empty folder.
+fn show_config(config: &Path, mounted: &[Mount], steps: &mut Vec<Step>) -> Result<(), String> {
+    steps.push(Step::Scratch(text(config)?));
+    for name in CONFIG_SHOWN {
+        let path = config.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_symlink() {
+            if let Ok(to) = std::fs::canonicalize(&path) {
+                steps.push(Step::Link {
+                    to: text(&to)?,
+                    at: text(&path)?,
+                });
+            }
+        } else if meta.is_dir() {
+            view(&path, mounted, steps)?;
+        } else if meta.is_file() {
+            steps.push(Step::show(text(&path)?));
         }
     }
+    Ok(())
+}
+
+/// Returns what in a home folder holds credentials or belongs to another agent.
+fn credentials(home: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found: Vec<PathBuf> = CREDENTIAL_PATHS.iter().map(|p| home.join(p)).collect();
+    let entries = std::fs::read_dir(home).map_err(|e| format!("your home folder: {e}"))?;
+    for entry in entries.flatten() {
+        let folder = entry.path().is_dir();
+        let named = entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with(".claude")
+                || crate::git::is_secret_path(Path::new(name))
+                || if folder {
+                    names_credentials_folder(name)
+                } else {
+                    names_credentials(name)
+                }
+        });
+        if named {
+            found.push(entry.path());
+        }
+    }
+    let mut real: Vec<PathBuf> = found
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .filter(|path| !path.starts_with("/dev"))
+        .collect();
+    real.sort();
+    real.dedup();
+    Ok(real)
+}
+
+/// Adds the steps that hide credentials, and every socket in a folder shown as it is.
+fn hide(plan: &mut Plan, mut hidden: Vec<PathBuf>, live: &[PathBuf]) -> Result<(), String> {
     let table = std::fs::read_to_string("/proc/net/unix").unwrap_or_default();
     hidden.extend(
         bound_sockets(&table)
             .into_iter()
             .map(PathBuf::from)
-            .filter(|p| plan.writable.iter().any(|w| p.starts_with(&w.path)))
+            .filter(|p| live.iter().any(|folder| p.starts_with(folder)))
             .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket())),
     );
     for path in hidden {
-        let Ok(path) = std::fs::canonicalize(path) else {
-            continue;
-        };
-        if path.starts_with("/dev")
-            || config.starts_with(&path)
-            || plan.writable.iter().any(|w| Path::new(&w.path) == path)
-        {
-            continue;
-        }
         let at = text(&path)?;
         plan.steps.push(if path.is_dir() {
             Step::HideFolder(at)
@@ -287,12 +321,29 @@ pub fn prepare(request: &Request) -> Result<Plan, String> {
     if folder.starts_with(&config) || config.starts_with(&folder) {
         return Err("the folder is Claude's own configuration folder, or holds it".to_owned());
     }
+    let state_file = real(request.state_file).unwrap_or_else(|_| request.state_file.to_owned());
+    let mut hidden = credentials(&home)?;
+    hidden.retain(|path| *path != config && *path != state_file);
+    for path in &hidden {
+        if folder.starts_with(path) || config.starts_with(path) {
+            let what = if folder.starts_with(path) {
+                "the folder"
+            } else {
+                "Claude's configuration folder"
+            };
+            return Err(format!(
+                "{what} is inside {}, which the lock hides",
+                path.display()
+            ));
+        }
+    }
     let table = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| format!("the mounted drives could not be read: {e}"))?;
     let mounted = mounts(&table);
     let mut plan = Plan {
         bwrap: bwrap.to_owned(),
         folder: text(&folder)?,
+        empty: text(request.empty)?,
         steps: Vec::new(),
         writable: Vec::new(),
     };
@@ -301,29 +352,34 @@ pub fn prepare(request: &Request) -> Result<Plan, String> {
         from: text(request.helper)?,
         at: HELPER_PATH.to_owned(),
     });
-    view(&home, &mounted, &mut plan.steps)?;
+    view_entries(&home, &mounted, &mut plan.steps)?;
     keep_caches_private(&home, &mounted, &mut plan.steps)?;
-    plan.steps.push(Step::Private(text(&config)?));
+    show_config(&config, &mounted, &mut plan.steps)?;
     open(&mut plan, &folder)?;
-    repository::open(&mut plan, &folder, &home)?;
+    let mut live = vec![folder.clone()];
+    live.extend(repository::close(&mut plan, &folder, &home)?);
     open_sessions(&mut plan, &config, &folder)?;
-    hide(&mut plan, &home, &config, request.state_file)?;
-    if let Some(copy) = request.sign_in_copy {
-        plan.steps.push(Step::Show {
-            from: text(copy)?,
-            at: text(&config.join(SIGN_IN_FILE))?,
-        });
+    hide(&mut plan, hidden, &live)?;
+    for (copy, name) in [
+        (request.sign_in_copy, SIGN_IN_FILE),
+        (request.settings_copy, SETTINGS_FILE),
+    ] {
+        if let Some(copy) = copy {
+            plan.steps.push(Step::Show {
+                from: text(copy)?,
+                at: text(&config.join(name))?,
+            });
+        }
     }
-    if let Some(copy) = request.state_copy {
-        plan.steps.push(Step::Place {
-            from: text(copy)?,
-            at: text(&real(request.state_file)?)?,
-        });
-    }
+    plan.steps.push(Step::Place {
+        from: text(request.state_copy)?,
+        at: text(&state_file)?,
+    });
     Ok(plan)
 }
 
 pub const SIGN_IN_FILE: &str = ".credentials.json";
+pub const SETTINGS_FILE: &str = "settings.json";
 
 /// Starts the lock once without the agent and returns why it does not hold, if it does not.
 pub fn check(plan: &Plan, command: &[String], env: &[(OsString, OsString)]) -> Result<(), String> {
@@ -363,10 +419,24 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let home = std::fs::canonicalize(tmp.path()).expect("real").join("u");
         let folder = home.join("git/app");
-        for dir in [".claude", ".ssh", ".config/gh", "git/app"] {
+        for dir in [
+            ".claude/skills",
+            ".claude/backups",
+            ".secrets",
+            ".ssh",
+            ".config/gh",
+            "git/app",
+        ] {
             std::fs::create_dir_all(home.join(dir)).expect("dir");
         }
-        for file in [".claude.json", ".work_env", ".netrc", "notes.md"] {
+        for file in [
+            ".claude.json",
+            ".claude.json.backup",
+            ".claude/settings.json",
+            ".work_env",
+            ".netrc",
+            "notes.md",
+        ] {
             std::fs::write(home.join(file), "x").expect("file");
         }
         Home {
@@ -383,8 +453,10 @@ mod tests {
             config: &home.home.join(".claude"),
             state_file: &home.home.join(".claude.json"),
             helper: Path::new("/usr/bin/true"),
+            empty: Path::new("/r/empty"),
             sign_in_copy: None,
-            state_copy: None,
+            settings_copy: None,
+            state_copy: Path::new("/r/state"),
         })
     }
 
@@ -408,11 +480,44 @@ mod tests {
             plan.steps.contains(&Step::HideFolder(at.clone()))
                 || plan.steps.contains(&Step::HideFile(at))
         };
-        for name in [".ssh", ".config/gh", ".work_env", ".netrc"] {
+        for name in [
+            ".ssh",
+            ".secrets",
+            ".config/gh",
+            ".work_env",
+            ".netrc",
+            ".claude.json.backup",
+        ] {
             assert!(hides(name), "{name}");
         }
-        for name in [".claude", ".claude.json", "notes.md"] {
-            assert!(!hides(name), "{name}");
+        assert!(!hides("notes.md"));
+        let at = |name: &str| home.home.join(name).to_str().expect("utf-8").to_owned();
+        assert!(plan.steps.contains(&Step::Scratch(at(".claude"))));
+        assert!(plan.steps.contains(&Step::Layer(at(".claude/skills"))));
+        assert!(plan.steps.contains(&Step::Place {
+            from: "/r/state".to_owned(),
+            at: at(".claude.json")
+        }));
+        let named = format!("{:?}", plan.steps);
+        for name in [".claude/backups", ".claude/settings.json"] {
+            assert!(!named.contains(&at(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_network_drive_at_a_system_folder_is_left_out() {
+        let mounted = |kind: &str| {
+            [Mount {
+                at: "/opt".to_owned(),
+                writable: true,
+                kind: kind.to_owned(),
+            }]
+        };
+        for (kind, shown) in [("cifs", false), ("nfs4", false), ("ext4", true)] {
+            let mut steps = Vec::new();
+            show_system(&mounted(kind), &mut steps).expect("steps");
+            let found = steps.contains(&Step::Layer("/opt".to_owned()));
+            assert_eq!(found, shown && Path::new("/opt").is_dir(), "{kind}");
         }
     }
 
@@ -428,6 +533,7 @@ mod tests {
             home.home.clone(),
             home.home.parent().expect("parent").to_owned(),
             home.home.join(".config/gh"),
+            home.home.join(".secrets"),
             home.home.join(".claude"),
             link,
             PathBuf::from("/"),

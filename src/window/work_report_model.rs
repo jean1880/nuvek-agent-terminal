@@ -340,7 +340,7 @@ fn tokens_words(tokens: TaskTokens) -> String {
 
 fn total_words(items: &[TaskTokens], outside: usize) -> String {
     if items.is_empty() && outside == 0 {
-        return "Tokens used: none".to_owned();
+        return "Tokens used by these tasks: none".to_owned();
     }
     let unknown = outside + items.iter().filter(|t| t.reported_turns == 0).count();
     let partly = items
@@ -350,14 +350,15 @@ fn total_words(items: &[TaskTokens], outside: usize) -> String {
         .iter()
         .fold(0u64, |sum, t| sum.saturating_add(t.known));
     if unknown == items.len() + outside {
-        return "Tokens used: unknown".to_owned();
+        return "Tokens used by these tasks: unknown".to_owned();
     }
     let least = if partly { "at least " } else { "" };
     let rest = match unknown {
         0 => String::new(),
         n => format!(", unknown for {}", counted(n, "task", "tasks")),
     };
-    format!("Tokens used: {least}{}{rest}", format_tokens(known))
+    let known = format_tokens(known);
+    format!("Tokens used by these tasks: {least}{known}{rest}")
 }
 
 /// Says where a branch stands in a merge queue.
@@ -467,6 +468,10 @@ fn unqueued_standing(task: &WorkTask) -> (Standing, String) {
         Some(BranchWork::Gone) => (Standing::NothingToMerge, "and its branch is gone"),
         Some(BranchWork::Uncommitted) => (Standing::NotQueued, "with changes it did not commit"),
         Some(BranchWork::Committed) => (Standing::NotQueued, "but not added to a merge queue"),
+        Some(BranchWork::Unbased) => (
+            Standing::NotQueued,
+            "but not added to a merge queue; where its branch began is unknown",
+        ),
         Some(BranchWork::Unread) => (
             Standing::NotQueued,
             "but not added to a merge queue; its branch could not be read",
@@ -502,28 +507,62 @@ fn as_it_is_now(mut task: WorkTask, live: &Live) -> (WorkTask, bool) {
     (task, state == Some(AgentState::Background))
 }
 
-/// Returns when a task, or a running sub-agent it may be waiting for, was last active.
-fn heard_at(task: &WorkTask, tasks: &[WorkTask]) -> i64 {
-    let mut heard = task.last_at;
-    let mut seen: HashSet<&str> = task.worker.as_deref().into_iter().collect();
-    let running = |t: &&WorkTask| t.run == TaskRun::Active && t.worker.is_some();
-    if task.worker.is_none() {
-        let mut own = tasks
-            .iter()
-            .filter(running)
-            .filter(|t| t.thread == task.thread);
-        return own.by_ref().map(|t| t.last_at).fold(heard, i64::max);
-    }
+/// Returns the sub-agents under a task, however deep.
+fn sub_agents<'a>(task: &WorkTask, tasks: &'a [WorkTask]) -> Vec<&'a WorkTask> {
+    let workers = tasks.iter().filter(|t| t.worker.is_some());
+    let Some(worker) = task.worker.as_deref() else {
+        return workers.filter(|t| t.thread == task.thread).collect();
+    };
+    let workers: Vec<&WorkTask> = workers.collect();
+    let mut seen = HashSet::from([worker]);
+    let mut found = Vec::new();
     loop {
-        let next = tasks.iter().filter(running).find(|t| {
+        let next = workers.iter().find(|t| {
             let under = t.parent.as_deref().is_some_and(|p| seen.contains(p));
             under && t.worker.as_deref().is_some_and(|w| !seen.contains(w))
         });
         let Some(next) = next else {
-            return heard;
+            return found;
         };
-        heard = heard.max(next.last_at);
         seen.extend(next.worker.as_deref());
+        found.push(*next);
+    }
+}
+
+/// Says where a task's agent stands, with the sub-agents it may be waiting for.
+fn standing_with_sub_agents(
+    task: &WorkTask,
+    tasks: &[WorkTask],
+    clock: &Clock,
+) -> Option<(Standing, String)> {
+    let under = sub_agents(task, tasks);
+    if task.run == TaskRun::Active && !task.asks && under.iter().any(|t| t.asks) {
+        let reason = "it waits for a sub-agent that asked you something";
+        return Some((Standing::Working, reason.to_owned()));
+    }
+    let running = under.iter().filter(|t| t.run == TaskRun::Active);
+    let heard_at = running.map(|t| t.last_at).fold(task.last_at, i64::max);
+    agent_standing(task, heard_at, clock)
+}
+
+/// Says where a task's branch stands in a queue, which its folder may have left behind since.
+fn queued_standing(
+    task: &WorkTask,
+    queue: &WorkQueue,
+    entry: &WorkEntry,
+    clock: &Clock,
+) -> (Standing, String) {
+    let (standing, reason) = entry_standing(queue, entry, clock);
+    match task.branch.as_ref().map(|branch| branch.work) {
+        Some(BranchWork::Uncommitted) if standing == Standing::Merged => (
+            Standing::NotQueued,
+            "its commits were merged, but its folder has changes it did not commit".to_owned(),
+        ),
+        Some(BranchWork::Unread) if standing == Standing::Merged => (
+            standing,
+            format!("{reason}; its folder could not be checked for later changes"),
+        ),
+        _ => (standing, reason),
     }
 }
 
@@ -562,7 +601,7 @@ fn task_items(
     let agent = if in_background && !task.asks {
         Some((Standing::Working, "its background work goes on".to_owned()))
     } else {
-        agent_standing(task, heard_at(task, tasks), clock)
+        standing_with_sub_agents(task, tasks, clock)
     };
     let newest = entries.iter().map(|(_, entry)| entry.queued_at).max();
     let goes_on = task.asks || task.run == TaskRun::Active;
@@ -571,7 +610,7 @@ fn task_items(
         _ if entries.is_empty() => vec![item(unqueued_standing(task))],
         _ => entries
             .into_iter()
-            .map(|(queue, entry)| item(entry_standing(queue, entry, clock)))
+            .map(|(queue, entry)| item(queued_standing(task, queue, entry, clock)))
             .collect(),
     }
 }
@@ -691,7 +730,9 @@ const SECTIONS: [(&str, &[Standing]); 6] = [
 
 fn headline(items: &[Item], since: &str) -> String {
     if items.is_empty() {
-        return format!("No agent worked and no branch was queued since {since}.");
+        return format!(
+            "No sub-agent or worktree thread worked, and no branch was queued, since {since}."
+        );
     }
     let count = |wanted: fn(Standing) -> bool| items.iter().filter(|i| wanted(i.standing)).count();
     let mut parts = vec![match count(Standing::needs_user) {
@@ -991,7 +1032,7 @@ pub(crate) mod tests {
             report.collected[0].result,
             "Tests passed at 03:10 · 1 merged, 1 set aside, 1 waiting"
         );
-        assert_eq!(report.tokens, "Tokens used: 4.5k");
+        assert_eq!(report.tokens, "Tokens used by these tasks: 4.5k");
     }
 
     #[test]
@@ -1079,6 +1120,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_parent_is_not_stalled_while_a_sub_agent_below_it_waits_for_the_user() {
+        let silent = |id: &str, parent: &str| WorkTask {
+            parent: Some(parent.into()),
+            run: TaskRun::Active,
+            last_at: morning().now_ms - 5 * HOUR,
+            ..worker(id)
+        };
+        let lead = WorkTask {
+            worker: None,
+            name: "Lead".into(),
+            ..silent("w_x", "")
+        };
+        let tree = vec![
+            lead,
+            silent("w_a", "w_root"),
+            silent("w_b", "w_a"),
+            silent("w_c", "w_b"),
+        ];
+        let live = Live {
+            workers: HashMap::from([("w_c".to_owned(), AgentState::Waiting)]),
+            threads: HashMap::from([("lead".to_owned(), AgentState::Running)]),
+            waiting: Vec::new(),
+        };
+        let report = told(tree.clone(), vec![], &live);
+        assert_eq!(report.headline, "1 needs you · 3 still working");
+        assert_eq!(report.sections[0].items[0].title, "Task w_c");
+        for item in &report.sections[1].items {
+            assert_eq!(
+                item.reason,
+                "it waits for a sub-agent that asked you something"
+            );
+        }
+        let answered = Live {
+            workers: HashMap::new(),
+            ..live
+        };
+        let report = told(tree, vec![], &answered);
+        assert_eq!(report.headline, "4 need you");
+    }
+
+    #[test]
     fn an_agent_cut_off_failed_or_never_started_says_so() {
         let lost = WorkTask {
             run: TaskRun::Lost,
@@ -1122,6 +1204,7 @@ pub(crate) mod tests {
             (None, Standing::NothingToMerge),
             (Some(BranchWork::Empty), Standing::NothingToMerge),
             (Some(BranchWork::Gone), Standing::NothingToMerge),
+            (Some(BranchWork::Unbased), Standing::NotQueued),
             (Some(BranchWork::Committed), Standing::NotQueued),
             (Some(BranchWork::Uncommitted), Standing::NotQueued),
             (Some(BranchWork::Unread), Standing::NotQueued),
@@ -1208,6 +1291,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_merged_branch_with_uncommitted_files_left_is_not_called_merged() {
+        let of = |work: BranchWork| {
+            let mut task = worker("w_a");
+            task.branch = task.branch.map(|b| TaskBranch { work, ..b });
+            only(
+                vec![task],
+                vec![queue(vec![entry(&worker_branch("w_a"), "merged")])],
+            )
+        };
+        let item = of(BranchWork::Uncommitted);
+        assert_eq!(item.standing, Standing::NotQueued);
+        assert!(item.reason.contains("did not commit"), "{}", item.reason);
+        let item = of(BranchWork::Unread);
+        assert_eq!(item.standing, Standing::Merged);
+        assert!(
+            item.reason.contains("could not be checked"),
+            "{}",
+            item.reason
+        );
+        for work in [BranchWork::Committed, BranchWork::Empty, BranchWork::Gone] {
+            assert_eq!(of(work).reason, "into sprint at 03:10");
+        }
+    }
+
+    #[test]
     fn a_stopped_queue_and_one_that_does_not_move_need_the_user() {
         let mut stopped = queue(vec![entry("b", "queued")]);
         stopped.stopped = true;
@@ -1257,11 +1365,14 @@ pub(crate) mod tests {
         assert_eq!(tokens_words(TaskTokens::default()), "Tokens unknown");
         assert_eq!(tokens_words(silent), "Tokens unknown");
         assert_eq!(tokens_words(partly), "At least 2k tokens");
-        assert_eq!(total_words(&[], 0), "Tokens used: none");
-        assert_eq!(total_words(&[silent], 1), "Tokens used: unknown");
+        assert_eq!(total_words(&[], 0), "Tokens used by these tasks: none");
+        assert_eq!(
+            total_words(&[silent], 1),
+            "Tokens used by these tasks: unknown"
+        );
         assert_eq!(
             total_words(&[tokens(1_000), partly, silent], 1),
-            "Tokens used: at least 3k, unknown for 2 tasks"
+            "Tokens used by these tasks: at least 3k, unknown for 2 tasks"
         );
     }
 
@@ -1271,9 +1382,9 @@ pub(crate) mod tests {
         assert!(report.is_empty());
         assert_eq!(
             report.headline,
-            "No agent worked and no branch was queued since yesterday 18:00."
+            "No sub-agent or worktree thread worked, and no branch was queued, since yesterday 18:00."
         );
-        assert!(report.text().contains("Tokens used: none"));
+        assert!(report.text().contains("Tokens used by these tasks: none"));
     }
 
     #[test]

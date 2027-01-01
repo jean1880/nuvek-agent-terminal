@@ -652,9 +652,9 @@ mod tests {
         )));
         assert!(says(
             &dialog,
-            "No agent worked and no branch was queued since yesterday 18:00."
+            "No sub-agent or worktree thread worked, and no branch was queued, since yesterday 18:00."
         ));
-        assert!(says(&dialog, "Tokens used: none"));
+        assert!(says(&dialog, "Tokens used by these tasks: none"));
         assert!(named(&dialog, "Copy Report as Text").is_sensitive());
         stage.capture("empty");
 

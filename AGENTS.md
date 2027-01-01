@@ -1806,6 +1806,10 @@ Architectural mandates, standards, and workflows for this codebase.
   `fail_worker` revokes its tree and leaves it running unbound, said in the thread. A root
   launched on another agent than its supervisor record names is judged as the agent it runs
   (`Hooks::binding` corrects the record and starts it unbound).
+- **A message no process was sent is kept**: one that waits in a start (`PendingStart`) or in the
+  adapter (`Adapter::queued_prompts`, held beside it in `Inner::unwritten`) when the process ends
+  goes back to the front of the thread's queue (`keep_unsent_prompts`), which the thread says; one
+  already written is never sent again.
 - **Reference integrity**: GTK signal handlers use weak references
   (`glib::clone!` with `#[weak]`) to avoid reference cycles.
 - **Config writes are atomic**: write to a temp file, `sync_all`, then rename.

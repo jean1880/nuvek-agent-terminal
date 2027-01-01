@@ -178,6 +178,7 @@ struct Inner {
     provider_thread: RefCell<ProviderThreadId>,
     sink: EnvelopeSink,
     starting: RefCell<Option<PendingStart>>,
+    unwritten: RefCell<Vec<QueuedPrompt>>,
     factory: RefCell<Option<AdapterFactory>>,
     switch_target: RefCell<Option<SwitchTarget>>,
     launched_profile: RefCell<Option<String>>,
@@ -843,6 +844,7 @@ impl ChatSession {
             provider_thread: RefCell::new(provider_thread),
             sink,
             starting: RefCell::new(None),
+            unwritten: RefCell::new(Vec::new()),
             factory: RefCell::new(None),
             switch_target: RefCell::new(None),
             launched_profile: RefCell::new(None),
@@ -1233,7 +1235,8 @@ impl ChatSession {
             .borrow()
             .as_ref()
             .is_some_and(|p| p.prompts.iter().any(|q| q.for_switch));
-        self.inner.switch_marked() > 0 || starting
+        let unwritten = self.inner.unwritten.borrow().iter().any(|q| q.for_switch);
+        self.inner.switch_marked() > 0 || starting || unwritten
     }
 
     pub fn shutdown(&self, keep_read: bool) {
@@ -2305,7 +2308,7 @@ impl Inner {
             });
             self.limit_asking(generation);
         } else {
-            self.flush_start_writes(generation, writes);
+            self.flush_start_writes(generation, writes, prompts);
         }
     }
 
@@ -2316,6 +2319,9 @@ impl Inner {
         }
         let kept = prompts.len();
         self.state.borrow_mut().running_turn = false;
+        if !self.state.borrow().alive {
+            self.adapter.borrow_mut().discard_queued_prompts();
+        }
         for queued in prompts.into_iter().rev() {
             self.hold_queued_prompt(queued);
         }
@@ -2327,18 +2333,16 @@ impl Inner {
             }
             return;
         }
-        self.deliver(&Envelope::new(Event::Notice {
-            text: if kept == 1 {
-                "Your message did not reach the agent. It is kept, and goes first when the agent \
-                 next starts."
-                    .to_owned()
-            } else {
-                format!(
-                    "Your {kept} messages did not reach the agent. They are kept, and go first \
-                     when the agent next starts."
-                )
-            },
-        }));
+        self.notice(if kept == 1 {
+            "Your message did not reach the agent. It is kept, and goes first when the agent next \
+             starts."
+                .to_owned()
+        } else {
+            format!(
+                "Your {kept} messages did not reach the agent. They are kept, and go first when \
+                 the agent next starts."
+            )
+        });
         self.announce_failed_switch();
     }
 
@@ -2351,8 +2355,12 @@ impl Inner {
         }
     }
 
-    fn flush_start_writes(&self, generation: u64, writes: Vec<String>) {
+    /// Writes what a start held to its process, and keeps the messages the adapter still holds.
+    fn flush_start_writes(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
         if self.generation.get() == generation {
+            if self.adapter.borrow().queued_prompts() > 0 {
+                self.unwritten.borrow_mut().extend(prompts);
+            }
             if let Some(proc) = self.proc.borrow().as_ref().filter(|p| p.is_alive()) {
                 for line in &writes {
                     proc.write_line(line);
@@ -2803,6 +2811,28 @@ impl Inner {
             }
         }
         self.drain_outbox();
+        self.settle_unwritten();
+    }
+
+    /// Forgets the messages the adapter has now written, and keeps those its agent refused.
+    fn settle_unwritten(&self) {
+        if self.unwritten.borrow().is_empty() || self.adapter.borrow().queued_prompts() > 0 {
+            return;
+        }
+        if self.provider_session_up.get() != Some(self.generation.get()) {
+            let refused = self.unwritten.take();
+            self.keep_unsent_prompts(refused);
+        } else if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
+            self.unwritten.borrow_mut().clear();
+        }
+    }
+
+    /// Takes the messages the adapter never wrote, unless it holds other prompts for its next start.
+    fn take_unwritten(&self) -> Vec<QueuedPrompt> {
+        if self.adapter.borrow().queued_prompts() > self.unwritten.borrow().len() {
+            return Vec::new();
+        }
+        self.unwritten.take()
     }
 
     /// Ends whatever was shown or held under a request id that a new request takes over.
@@ -3673,14 +3703,14 @@ impl Inner {
     /// Closes out the current process.
     fn finish_process(&self, code: Option<i32>, deliberate: bool, failed_turn: Option<&str>) {
         self.provider_session_up.set(None);
-        let unsent = self.starting.borrow_mut().take().map(|p| {
-            if !self.carrying_task.get() {
-                return p.prompts;
-            }
-            let (carried, rest): (Vec<_>, Vec<_>) = p.prompts.into_iter().partition(|q| q.stored);
+        let mut unsent = self.take_unwritten();
+        let held = self.starting.borrow_mut().take();
+        unsent.extend(held.into_iter().flat_map(|p| p.prompts));
+        if self.carrying_task.get() {
+            let (carried, rest): (Vec<_>, Vec<_>) = unsent.into_iter().partition(|q| q.stored);
             self.carried_unsent.borrow_mut().extend(carried);
-            rest
-        });
+            unsent = rest;
+        }
         self.abandon_unspawned_binding();
         let proc = self.proc.borrow_mut().take();
         drop(proc);
@@ -3736,9 +3766,7 @@ impl Inner {
                     .cancel_generation(ProcessGeneration(process_generation));
             }
         }
-        if let Some(unsent) = unsent {
-            self.keep_unsent_prompts(unsent);
-        }
+        self.keep_unsent_prompts(unsent);
     }
 
     /// Forgets an in-flight agy transcript read.
@@ -4230,6 +4258,13 @@ impl Inner {
             })
             .item(item.clone()),
         );
+        let queued = QueuedPrompt {
+            item_id: item,
+            text: text.to_owned(),
+            images: input.images.clone(),
+            stored,
+            for_switch: false,
+        };
         if self.root_prompt_allowed() {
             let accepted = self.command(Command::Steer {
                 attachments: input.wire(),
@@ -4237,16 +4272,14 @@ impl Inner {
             });
             if accepted {
                 self.remember_pre_init_prompt(text, None, &input.images);
+                self.note_unspawned_prompt(queued);
                 return;
             }
         }
-        self.deliver(&user_message_started(&item, true, &input.images));
+        self.deliver(&user_message_started(&queued.item_id, true, &input.images));
         self.queued_prompts.borrow_mut().push_back(QueuedPrompt {
-            item_id: item,
-            text: text.to_owned(),
-            images: input.images.clone(),
-            stored,
             for_switch: self.switch_reading.get(),
+            ..queued
         });
     }
 
@@ -4343,10 +4376,12 @@ impl Inner {
         }
     }
 
-    /// Keeps a message written into a start that holds its writes.
+    /// Keeps an accepted message that no process was sent yet.
     fn note_unspawned_prompt(&self, queued: QueuedPrompt) {
         if let Some(pending) = self.starting.borrow_mut().as_mut() {
             pending.prompts.push(queued);
+        } else if self.adapter.borrow().queued_prompts() > 0 {
+            self.unwritten.borrow_mut().push(queued);
         }
     }
 
@@ -4359,7 +4394,7 @@ impl Inner {
     }
 
     fn hold_queued_prompt(&self, queued: QueuedPrompt) {
-        let started = user_message_started(&queued.item_id, true, &queued.images);
+        let started = user_message_waits(&queued);
         self.queued_prompts.borrow_mut().push_front(queued);
         self.prompt_in_flight.set(false);
         self.deliver(&started);
@@ -4557,7 +4592,7 @@ impl Inner {
                 &queued.images,
             ));
             if generation != self.generation.get() || self.state.borrow().running_turn {
-                let started = user_message_started(&queued.item_id, true, &queued.images);
+                let started = user_message_waits(&queued);
                 self.queued_prompts.borrow_mut().push_front(queued);
                 self.deliver(&started);
                 return;
@@ -6766,6 +6801,18 @@ fn user_message_started(item: &str, queued: bool, images: &[PromptImage]) -> Env
     .item(item)
 }
 
+/// Builds the `ItemStarted` of a message that waits again, in its place if the thread has it.
+fn user_message_waits(queued: &QueuedPrompt) -> Envelope {
+    let mut started = user_message_started(&queued.item_id, true, &queued.images);
+    if let Event::ItemStarted {
+        input: Some(input), ..
+    } = &mut started.event
+    {
+        input["kept"] = queued.stored.into();
+    }
+    started
+}
+
 fn handoff_seeded(handoff: &Handoff) -> Envelope {
     Envelope::new(Event::HandoffSeeded {
         summary: handoff.summary.clone(),
@@ -7144,6 +7191,7 @@ pub(crate) mod tests {
     mod fault_tests;
     mod faults;
     mod handoff_tests;
+    mod kept_message_tests;
     #[cfg(target_os = "linux")]
     mod lock_tests;
     mod remote_tests;

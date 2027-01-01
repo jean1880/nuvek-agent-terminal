@@ -2583,6 +2583,10 @@ impl Adapter for CodexAdapter {
         !text.trim().eq_ignore_ascii_case("/compact")
     }
 
+    fn queued_prompts(&self) -> usize {
+        self.queued.len()
+    }
+
     fn discard_queued_prompts(&mut self) {
         self.queued.clear();
     }
@@ -5486,7 +5490,9 @@ mod tests {
                 .is_empty());
         }
         assert!(a.drain_outbox().is_empty());
+        assert_eq!(a.queued_prompts(), 2);
         a.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"m"}}"#);
+        assert_eq!(a.queued_prompts(), 0);
         let flushed = writes(&a.drain_outbox().actions);
         let texts: Vec<&str> = flushed
             .iter()

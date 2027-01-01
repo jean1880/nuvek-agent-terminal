@@ -424,7 +424,7 @@ impl Inner {
         if !self.awaits_asking() {
             let held = self.starting.borrow_mut().take();
             if let Some(held) = held {
-                self.flush_start_writes(held.generation, held.writes);
+                self.flush_start_writes(held.generation, held.writes, held.prompts);
             }
         }
         true

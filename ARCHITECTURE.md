@@ -222,7 +222,7 @@ own doc comment has the detail.
 | `delegation_client`, `delegation_config` | The runner's side of delegation. |
 | `attachments` | Image normalisation and the content-addressed blob store. |
 | `provider_key`, `provider_models` | Per-process API-key files; listing a model server's models. |
-| `exec`, `fsutil`, `paths` | Child processes with timeouts and process groups; careful file helpers. |
+| `exec`, `fsutil`, `paths`, `platform` | Child processes with timeouts and process groups; careful file helpers; the calls that differ between Linux and macOS. |
 | `update`, `uninstall`, `remote` | Update check; what uninstall removes; remote probes. |
 
 ### `src/`: the GTK app

@@ -9,6 +9,8 @@ use std::time::Duration;
 use agent_core::local_agent::Tool;
 use serde_json::Value;
 
+use crate::platform::PASS_THROUGH;
+
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_COMMAND_OUTPUT: usize = 256 * 1024;
 const DEFAULT_READ_LINES: usize = 2000;
@@ -301,12 +303,7 @@ pub(crate) fn open_below(base: OwnedFd, rel: &Path, leaf: libc::c_int) -> std::i
     let mut dir = base;
     for name in folders {
         let name = CString::new(name.as_bytes()).map_err(invalid)?;
-        dir = open_at(
-            Some(&dir),
-            &name,
-            libc::O_DIRECTORY | libc::O_PATH | libc::O_NOFOLLOW,
-            0,
-        )?;
+        dir = open_at(Some(&dir), &name, PASS_THROUGH | libc::O_NOFOLLOW, 0)?;
     }
     let name = CString::new(last.as_bytes()).map_err(invalid)?;
     open_at(Some(&dir), &name, leaf | libc::O_NOFOLLOW, 0)
@@ -321,13 +318,8 @@ fn open_for_read(
 ) -> Result<OwnedFd, String> {
     let opened = match open_inside(ws, target, leaf) {
         Some(opened) => opened,
-        None => open_at(
-            None,
-            &cstring(OsStr::new("/"))?,
-            libc::O_DIRECTORY | libc::O_PATH,
-            0,
-        )
-        .and_then(|root| open_below(root, target.strip_prefix("/").unwrap_or(target), leaf)),
+        None => open_at(None, &cstring(OsStr::new("/"))?, PASS_THROUGH, 0)
+            .and_then(|root| open_below(root, target.strip_prefix("/").unwrap_or(target), leaf)),
     };
     opened.map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) {
@@ -362,7 +354,7 @@ fn entries_of(dir: &OwnedFd) -> std::io::Result<Vec<(std::ffi::OsString, Kind)>>
     let mut out = Vec::new();
     let result = loop {
         let ent = unsafe {
-            *libc::__errno_location() = 0;
+            *crate::platform::errno() = 0;
             libc::readdir(stream)
         };
         if ent.is_null() {
@@ -669,7 +661,7 @@ fn write_in_place_via(
 ) -> std::io::Result<()> {
     use std::io::Write;
     let changed = || std::io::Error::other("it changed since it was checked");
-    let reference = open_at(Some(dir), name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let reference = crate::platform::open_reference(dir, name)?;
     if !same_single_file(&stat_fd(&reference)?, was) {
         return Err(changed());
     }
@@ -768,7 +760,9 @@ fn write_at_with(
             } else {
                 st.st_mode & 0o700
             };
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            #[allow(clippy::unnecessary_cast)]
+            let mode = std::fs::Permissions::from_mode(mode as u32);
+            file.set_permissions(mode)?;
         }
         file.sync_all()
     })();

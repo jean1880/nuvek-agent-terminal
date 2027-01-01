@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use agent_core::adapter::Driver;
 use agent_core::event::{ItemKind, Question};
 use serde_json::{Map, Value};
 
@@ -270,6 +271,7 @@ pub fn tool_title(
     raw_title: &str,
     input: Option<&Value>,
     input_text: &str,
+    agent: Option<Driver>,
 ) -> agent_core::tool_title::ToolTitle {
     let parsed;
     let val = match input {
@@ -279,7 +281,7 @@ pub fn tool_title(
             parsed.as_ref()
         }
     };
-    agent_core::tool_title::classify(kind, raw_title, val)
+    agent_core::tool_title::classify(kind, raw_title, val, agent)
 }
 
 /// Returns the card header's (action, target) pair for a tool call.
@@ -288,8 +290,9 @@ pub fn card_title_and_summary(
     raw_title: &str,
     input: Option<&Value>,
     input_text: &str,
+    agent: Option<Driver>,
 ) -> (String, String) {
-    let title = tool_title(kind, raw_title, input, input_text);
+    let title = tool_title(kind, raw_title, input, input_text, agent);
     (title.action, title.target)
 }
 
@@ -639,7 +642,7 @@ mod tests {
     fn tool_summaries() {
         let cmd = json!({"command": "cargo test\n--all"});
         assert_eq!(
-            tool_title(ItemKind::Command, "Bash", Some(&cmd), "").text(),
+            tool_title(ItemKind::Command, "Bash", Some(&cmd), "", None).text(),
             "Run cargo test…"
         );
         assert_eq!(
@@ -647,13 +650,14 @@ mod tests {
                 ItemKind::FileRead,
                 "Read",
                 None,
-                r#"{"file_path":"src/a.rs"}"#
+                r#"{"file_path":"src/a.rs"}"#,
+                None
             )
             .text(),
             "Read src/a.rs"
         );
         assert_eq!(
-            tool_title(ItemKind::FileRead, "Read", None, "{\"file_pa").text(),
+            tool_title(ItemKind::FileRead, "Read", None, "{\"file_pa", None).text(),
             "Read"
         );
         assert_eq!(
@@ -673,6 +677,7 @@ mod tests {
             "/work/repo/calc.py",
             Some(&json!({"AbsolutePath": "/work/repo/calc.py"})),
             "",
+            None,
         );
         assert_eq!(action, "Read");
         assert_eq!(target, "/work/repo/calc.py");
@@ -682,6 +687,7 @@ mod tests {
             "list_dir",
             Some(&json!({"DirectoryPath": "src/chat/view"})),
             "",
+            None,
         );
         assert_eq!(action, "Read");
         assert_eq!(target, "src/chat/view");
@@ -691,6 +697,7 @@ mod tests {
             "grep_search",
             Some(&json!({"SearchPath": "src", "pattern": "diff"})),
             "",
+            None,
         );
         assert_eq!(action, "Search");
         assert_eq!(target, "diff in src");
@@ -700,6 +707,7 @@ mod tests {
             "/work/repo/calc.py",
             Some(&json!({"TargetFile": "/work/repo/calc.py"})),
             "",
+            None,
         );
         assert_eq!(action, "Edit");
         assert_eq!(target, "/work/repo/calc.py");
@@ -709,6 +717,7 @@ mod tests {
             "write_to_file",
             Some(&json!({"TargetFile": "src/new.rs", "CodeContent": "fn main() {}"})),
             "",
+            None,
         );
         assert_eq!(action, "Create");
         assert_eq!(target, "src/new.rs");
@@ -718,6 +727,7 @@ mod tests {
             "false",
             Some(&json!({"CommandLine": "cargo test"})),
             "",
+            None,
         );
         assert_eq!(action, "Run");
         assert_eq!(target, "cargo test");
@@ -727,6 +737,7 @@ mod tests {
             "read_url_content",
             Some(&json!({"url": "https://example.test"})),
             "",
+            None,
         );
         assert_eq!(action, "Fetch");
         assert_eq!(target, "https://example.test");
@@ -736,6 +747,7 @@ mod tests {
             "call_mcp_tool",
             Some(&json!({"ServerName": "example", "ToolName": "list_items"})),
             "",
+            None,
         );
         assert_eq!(action, "example/list_items");
         assert_eq!(
@@ -748,6 +760,7 @@ mod tests {
             "/usr/bin/zsh -lc 'ls -la'",
             Some(&json!({"command": "/usr/bin/zsh -lc 'ls -la'", "cwd": "/w"})),
             "",
+            None,
         );
         assert_eq!((action.as_str(), target.as_str()), ("Run", "ls -la"));
     }

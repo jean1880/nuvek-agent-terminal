@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_core::adapter::Driver;
 use agent_core::attachment::AttachmentRef;
 use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, StreamKind};
 use agent_core::redact::redact;
@@ -3996,6 +3997,7 @@ impl TranscriptFold {
 /// What a tool item was asked to do.
 struct ToolInput {
     kind: ItemKind,
+    agent: Option<Driver>,
     name: String,
     input: Option<Value>,
     streamed: String,
@@ -4014,10 +4016,11 @@ impl ToolInput {
             None => Some(None),
         };
         let (Some(name), Some(input)) = (name, input) else {
-            let bare = agent_core::tool_title::classify(self.kind, "", None);
+            let bare = agent_core::tool_title::classify(self.kind, "", None, self.agent);
             return bare.kind.verb().unwrap_or("Tool").to_owned();
         };
-        redact(&agent_core::tool_title::classify(self.kind, &name, input.as_ref()).text())
+        let title = agent_core::tool_title::classify(self.kind, &name, input.as_ref(), self.agent);
+        redact(&title.text())
     }
 }
 
@@ -4110,6 +4113,7 @@ fn apply_to_transcript(
             if role_of(&name) == "tool" {
                 let tool = tools.entry(item.clone()).or_insert_with(|| ToolInput {
                     kind,
+                    agent: origin.agent.as_deref().and_then(Driver::from_key),
                     name: String::new(),
                     input: None,
                     streamed: String::new(),
@@ -4887,6 +4891,27 @@ mod tests {
             branch: "feat/x".into(),
             main_toplevel: PathBuf::from("/r/main"),
             base: Some("main".into()),
+        }
+    }
+
+    /// Checks that a history title reads the fields of the agent that made the call.
+    #[test]
+    fn a_history_title_reads_the_fields_of_its_calls_agent() {
+        let s = store();
+        for (driver, want) in [("agy", "Run ls"), ("claude", "Run rm x")] {
+            let thread = s.create_thread("/w", None).unwrap();
+            let provider = s.add_provider_thread(&thread, driver, "default").unwrap();
+            let env = Envelope::new(Event::ItemStarted {
+                kind: ItemKind::Command,
+                title: "ls".into(),
+                input: Some(serde_json::json!({"command": "rm x", "CommandLine": "ls",
+                    "tool_name": "run_command"})),
+                parent: None,
+            })
+            .item("c1");
+            s.append_event(&thread, Some(&provider), &env).unwrap();
+            let messages = s.transcript_messages(&thread).unwrap();
+            assert_eq!(messages[0].title, want, "{driver}");
         }
     }
 

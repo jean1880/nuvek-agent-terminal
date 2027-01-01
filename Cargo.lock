@@ -26,6 +26,7 @@ dependencies = [
  "agent-core",
  "base64",
  "image",
+ "jsonschema",
  "landlock",
  "libc",
  "rmcp",

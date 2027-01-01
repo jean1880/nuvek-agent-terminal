@@ -52,6 +52,8 @@ jobs:
         id: gate
         env:
           NEXTEST_PROFILE: ci
+          # The display tests' parallel parts: two fit a small runner.
+          DISPLAY_PARTS: 2
         run: |
           tested=$(git rev-parse HEAD)
           make check
@@ -84,6 +86,6 @@ jobs:
           name: ux-gate-${{ github.sha }}
           path: |
             target/qa-artifacts/
-            target/nextest/ci/junit.xml
+            target/nextest/ci/junit*.xml
           if-no-files-found: warn
           retention-days: 14

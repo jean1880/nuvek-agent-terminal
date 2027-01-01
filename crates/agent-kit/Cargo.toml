@@ -32,7 +32,13 @@ landlock = "=0.4.8"
 # default; enable it only from `[dev-dependencies]`, never in a shipped build.
 test-support = []
 
+[[example]]
+name = "agent_fit"
+path = "examples/agent_fit/main.rs"
+test = true
+
 [dev-dependencies]
+jsonschema = { version = "=0.63.2", default-features = false }
 tempfile = "3"
 # The statement-cache test counts preparations through the authorizer.
 rusqlite = { version = "0.43", features = ["hooks"] }

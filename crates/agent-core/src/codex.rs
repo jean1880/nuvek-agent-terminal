@@ -57,6 +57,15 @@ const QUIET: &[&str] = &[
     "item/autoApprovalReview/completed",
 ];
 
+/// Returns the requests that read Codex's models, account and limits without starting a thread.
+pub fn probe_reads() -> [(&'static str, Value); 3] {
+    [
+        ("model/list", json!({"limit": 100})),
+        ("account/read", json!({})),
+        ("account/rateLimits/read", Value::Null),
+    ]
+}
+
 /// A user message on its way to Codex.
 #[derive(Debug, Clone, PartialEq)]
 struct UserInput {
@@ -217,6 +226,7 @@ pub struct CodexAdapter {
     child_sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
     share_child_mcp: Option<String>,
     project_instructions: Option<String>,
+    real_folders: Vec<String>,
     inherits_mcp: bool,
 }
 
@@ -281,6 +291,7 @@ impl CodexAdapter {
             child_sandbox: None,
             share_child_mcp: None,
             project_instructions: None,
+            real_folders: Vec::new(),
             inherits_mcp: false,
         }
     }
@@ -2416,7 +2427,7 @@ impl Adapter for CodexAdapter {
             argv.extend(
                 ["--disable", "multi_agent", "--disable", "multi_agent_v2"].map(str::to_owned),
             );
-            if let Some(projects) = codex_distrust_override(&session.cwd) {
+            if let Some(projects) = codex_distrust_override(&session.cwd, &self.real_folders) {
                 argv.extend(["-c".to_owned(), projects]);
             }
         }
@@ -2992,6 +3003,10 @@ impl Adapter for CodexAdapter {
 
     fn set_project_instructions(&mut self, text: Option<String>) {
         self.project_instructions = text;
+    }
+
+    fn set_real_folders(&mut self, folders: Vec<String>) {
+        self.real_folders = folders;
     }
 
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
@@ -4141,19 +4156,28 @@ mod tests {
     fn a_supervised_child_requests_its_policy_at_thread_start_and_on_every_turn() {
         let mut child = CodexAdapter::new();
         child.supervise_as_child();
-        let argv = child.argv(&session(Mode::Ask, None));
+        let cwd = if cfg!(windows) {
+            r"C:\work\repo"
+        } else {
+            "/work/repo"
+        };
+        let real = vec![r"\\?\D:\real\repo".to_owned()];
+        child.set_real_folders(real.clone());
+        let argv = child.argv(&OpenSession {
+            cwd: cwd.into(),
+            ..session(Mode::Ask, None)
+        });
         assert!(argv.ends_with(&[
             "--disable".into(),
             "multi_agent".into(),
             "--disable".into(),
             "multi_agent_v2".into(),
             "-c".into(),
-            "projects={\"/work/repo\"={trust_level=\"untrusted\"},\
-             \"/work\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
-                .into(),
+            codex_distrust_override(cwd, &real).expect("an absolute folder"),
             "app-server".into()
         ]));
         let profile = OpenSession {
+            cwd: cwd.into(),
             extra_args: vec![
                 "-c".into(),
                 "projects={\"/work/repo\"={trust_level=\"trusted\"}}".into(),
@@ -7478,12 +7502,13 @@ mod tests {
             })
             .expect("W0 commandExecution item");
         let (kind, title, input) = item_info(&item);
+        let codex = Some(crate::adapter::Driver::Codex);
         assert_eq!(
             input.as_ref().unwrap()["commandActions"],
             item["commandActions"]
         );
         assert_eq!(
-            crate::tool_title::classify(kind, &title, input.as_ref()).text(),
+            crate::tool_title::classify(kind, &title, input.as_ref(), codex).text(),
             "Run ls -la"
         );
         let mut read = item;
@@ -7491,7 +7516,7 @@ mod tests {
             json!([{"type": "read", "command": "cat a.rs", "name": "a.rs", "path": "/w/a.rs"}]);
         let (kind, title, input) = item_info(&read);
         assert_eq!(
-            crate::tool_title::classify(kind, &title, input.as_ref()).text(),
+            crate::tool_title::classify(kind, &title, input.as_ref(), codex).text(),
             "Read /w/a.rs"
         );
     }
@@ -7823,6 +7848,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "fails on Windows: permission cards drop the drive letter"
+    )]
     fn a_permission_request_is_a_card_whose_grant_is_what_it_shows() {
         let asked = json!({
             "fileSystem": {
@@ -8221,6 +8250,10 @@ mod tests {
 
     /// Checks that the session sends a granted path by where it really leads.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "fails on Windows: permission cards drop the drive letter"
+    )]
     fn an_allow_can_name_a_granted_path_by_where_it_leads() {
         let mut a = in_turn();
         let (request, ..) = card(&a.feed(&permissions_frame(

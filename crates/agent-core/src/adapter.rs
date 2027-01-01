@@ -496,6 +496,8 @@ pub trait Adapter {
 
     /// Sets the repository instructions a supervised child's next process is told.
     fn set_project_instructions(&mut self, _text: Option<String>) {}
+    /// Sets where a supervised child's folder and the folders above it really are.
+    fn set_real_folders(&mut self, _folders: Vec<String>) {}
     /// Withdraws the child sandbox so the next start requests the ordinary child policy.
     fn withdraw_child_sandbox(&mut self) {}
     /// Returns whether the provider identifies this pending approval as the bridge.

@@ -1857,7 +1857,8 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    `fuzz/` crate: a workspace of its own on a dated nightly, targets for `agent-core`'s parsers
    and redaction) likewise runs only in CI (`fuzz.yml`, 2 GiB RSS a run); a new parser of
    untrusted text gets a target there. Details: `tests/qa/README.md`. `cross-platform.yml`
-   compiles `agent-core` for Apple silicon and Windows and runs its tests under Wine; a test known
+   links `agent-core` and `agent-kit` with their tests for Apple silicon (cargo-zigbuild, nothing
+   is run), compiles `agent-core` for Windows and runs its tests there under Wine; a test known
    to fail there carries `#[cfg_attr(windows, ignore = "fails on Windows: …")]` with the reason.
 6. **Installation**: do **NOT** run `make install` on developer/daily-driver
    machines. Deployment is the distribution packages built by the release workflow.

@@ -1,0 +1,62 @@
+name: Build cache
+
+# Saves the built dependencies that quality-gate.yml restores. A pull request reads only its own
+# caches and those of its base branch, so master has to save them. Does nothing while the cache
+# for this Cargo.lock is there.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  cache:
+    name: Dependencies (${{ matrix.cache }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cache: lint-deps
+            target: lint
+          - cache: test-deps
+            target: build-tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Look for the cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.cache }}-${{ hashFiles('**/Cargo.lock') }}
+          lookup-only: true
+      - name: Install the development libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
+            libgtksourceview-5-dev libglib2.0-dev-bin python3
+      - name: Install Rust checks
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: rustup component add rustfmt clippy
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          tool: cargo-nextest@0.9.150
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make ${{ matrix.target }} clean-own
+      - name: Save the cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}

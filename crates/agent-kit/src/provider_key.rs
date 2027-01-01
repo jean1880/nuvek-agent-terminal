@@ -14,7 +14,7 @@ pub fn key_root(xdg_runtime_dir: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Makes `path` a real `0700` folder of this user, creating it if absent.
-fn private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(path: &Path) -> std::io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

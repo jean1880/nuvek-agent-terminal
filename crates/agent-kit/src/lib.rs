@@ -27,6 +27,7 @@ pub mod mcp_transport;
 pub mod merge;
 pub mod merge_queue;
 pub mod native;
+mod own_folder;
 pub mod ownership;
 pub mod paths;
 mod platform;

@@ -1018,9 +1018,11 @@ fn look_into<T: Send>(
         let helpers: Vec<_> = (1..WALKERS.min(folders.len()))
             .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
             .collect();
-        let mut seen = work()?;
-        for helper in helpers {
-            seen.extend(helper.join().map_err(|_| UNLISTED)??);
+        let own = work();
+        let others: Vec<_> = helpers.into_iter().map(|helper| helper.join()).collect();
+        let mut seen = own?;
+        for other in others {
+            seen.extend(other.map_err(|_| UNLISTED)??);
         }
         Ok(seen)
     })
@@ -1037,6 +1039,7 @@ fn repositories_below(
     while !level.is_empty() {
         level.iter().try_for_each(|_| budget.entry())?;
         let looked = look_into(&level, |folder| {
+            in_time()?;
             let (mut holds_git, mut inner) = (false, Vec::new());
             for entry in entries(folder)?.into_iter().flatten() {
                 in_time()?;
@@ -1178,6 +1181,22 @@ mod tests {
         });
         assert_eq!(met.map(|met| met.len()), Ok(2));
         let refused = look_into(&folders, |_| Err::<(), _>(UNLISTED));
+        assert!(refused.is_err());
+    }
+
+    /// A helper that panics refuses the search, even when another folder was refused first.
+    #[test]
+    fn a_panic_beside_a_refusal_is_a_refusal() {
+        let folders = [PathBuf::from("a"), PathBuf::from("b")];
+        let (here, inside) = (std::thread::current().id(), AtomicUsize::new(0));
+        let refused = look_into(&folders, |_| {
+            inside.fetch_add(1, Ordering::SeqCst);
+            while inside.load(Ordering::SeqCst) < 2 {
+                std::thread::yield_now();
+            }
+            assert_eq!(std::thread::current().id(), here, "a helper");
+            Err::<(), _>(UNLISTED)
+        });
         assert!(refused.is_err());
     }
 

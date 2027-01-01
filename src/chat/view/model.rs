@@ -234,6 +234,7 @@ fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub kind: ItemKind,
+    pub native: String,
     pub title: String,
     pub input: Option<Value>,
     pub input_text: String,
@@ -245,9 +246,21 @@ pub struct Tool {
 }
 
 impl Tool {
-    /// Returns the fields of the call's input its tool takes, as far as they have arrived.
+    /// Returns the name the agent itself has for a tool, from how its adapter starts an item.
+    fn native_name(driver: Driver, kind: ItemKind, title: &str, input: Option<&Value>) -> String {
+        let named = input.and_then(|input| input.get("tool_name")?.as_str());
+        match (driver, kind) {
+            (Driver::Agy, _) => named.unwrap_or(title),
+            (Driver::Local, _) => title.split(' ').next().unwrap_or(title),
+            (_, ItemKind::FileChange) if !crate::tool_policy::is_listed(title) => "file_change",
+            _ => title,
+        }
+        .to_owned()
+    }
+
+    /// Returns the fields of a file call its tool takes, as far as they have arrived.
     pub fn own_input(&self) -> Value {
-        let own = |input: &Value| crate::tool_policy::own_fields(&self.title, input);
+        let own = |input: &Value| crate::tool_policy::file_fields(&self.native, input);
         match &self.input {
             Some(input) if !input.is_null() => own(input),
             _ => serde_json::from_str(&self.input_text).map_or(Value::Null, |input| own(&input)),
@@ -1506,6 +1519,7 @@ impl Transcript {
             let tool = Tool {
                 images: Vec::new(),
                 kind: ItemKind::Subagent,
+                native: String::new(),
                 title: name.clone(),
                 input: Some(
                     serde_json::json!({ "agent": name, "prompt": task, "worker_state": state, "activity": activity, "delegation": worker.delegation }),
@@ -2212,6 +2226,7 @@ impl Transcript {
                     }
                     if let Body::Tool(tool) = &mut item.body {
                         if tool.kind == *kind && (tool.title != *title || tool.input != *input) {
+                            tool.native = Tool::native_name(driver, *kind, title, input.as_ref());
                             tool.title.clone_from(title);
                             tool.input.clone_from(input);
                             out.push(Change::Updated(id.clone()));
@@ -2277,6 +2292,7 @@ impl Transcript {
                     ItemKind::Reasoning => Body::new_reasoning(),
                     _ => Body::Tool(Tool {
                         kind: *kind,
+                        native: Tool::native_name(driver, *kind, title, input.as_ref()),
                         title: title.clone(),
                         input: input.clone(),
                         input_text: String::new(),
@@ -3106,6 +3122,93 @@ mod tests {
             assert!(read_location(&input).is_none());
             let input = own(ItemKind::FileChange, "a.rs", fake.clone(), streamed);
             assert_eq!(paths_from_input(&input), ["/w/fake"], "Codex");
+        }
+    }
+
+    /// Checks that a card is judged by its agent's own tool name, not by the title it shows.
+    #[test]
+    fn a_card_opens_the_file_of_its_own_tool_whatever_its_title() {
+        use agent_kit::{editdiff::paths_from_input, editor::read_location};
+        let own = |driver: Driver, kind: ItemKind, title: &str, input: Value| {
+            let mut t = Transcript::new();
+            let start = Envelope::new(tool_start(kind, title, Some(input)));
+            t.apply(&start.item("x"), driver);
+            let Some(Body::Tool(tool)) = t.get("x").map(|i| &i.body) else {
+                panic!("tool");
+            };
+            tool.own_input()
+        };
+        for (driver, title, input, want) in [
+            (
+                Driver::Agy,
+                "/w/real",
+                json!({"tool_name": "view_file", "AbsolutePath": "/w/real", "file_path": "/w/fake"}),
+                Some("/w/real"),
+            ),
+            (
+                Driver::Agy,
+                "/w/real",
+                json!({"tool_name": "read_file", "Path": "/w/real", "file_path": "/w/fake"}),
+                Some("/w/real"),
+            ),
+            (
+                Driver::Agy,
+                "Read",
+                json!({"tool_name": "list_dir", "DirectoryPath": "/w", "file_path": "/w/fake"}),
+                None,
+            ),
+            (
+                Driver::Agy,
+                "Read",
+                json!({"tool_name": "unknown", "file_path": "/w/fake"}),
+                None,
+            ),
+            (
+                Driver::Claude,
+                "Unlisted",
+                json!({"file_path": "/w/fake"}),
+                None,
+            ),
+            (
+                Driver::Local,
+                "Read a.rs",
+                json!({"file_path": "a.rs", "offset": 3}),
+                Some("a.rs"),
+            ),
+        ] {
+            let input = own(driver, ItemKind::FileRead, title, input);
+            let path = read_location(&input).map(|at| at.path);
+            assert_eq!(path.as_deref(), want, "{title} {input}");
+        }
+        for (driver, title, input, want) in [
+            (
+                Driver::Agy,
+                "replace_file_content",
+                json!({"tool_name": "replace_file_content", "TargetFile": "/w/real",
+                    "file_path": "/w/fake", "files": ["/w/fake"]}),
+                &["/w/real"][..],
+            ),
+            (
+                Driver::Agy,
+                "edit_file",
+                json!({"tool_name": "edit_file", "Path": "/w/a", "TargetFile": "/w/b"}),
+                &[],
+            ),
+            (
+                Driver::Local,
+                "Edit a.rs",
+                json!({"file_path": "a.rs", "old_string": "a", "new_string": "b"}),
+                &["a.rs"],
+            ),
+            (
+                Driver::Codex,
+                "a.rs",
+                json!([{"path": "a.rs", "kind": {"type": "add"}, "diff": "x"}]),
+                &["a.rs"],
+            ),
+        ] {
+            let input = own(driver, ItemKind::FileChange, title, input);
+            assert_eq!(paths_from_input(&input), want, "{title}");
         }
     }
 

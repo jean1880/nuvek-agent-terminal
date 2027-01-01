@@ -560,6 +560,11 @@ pub(crate) mod tests {
                 serde_json::json!({"url": "https://example.com"}),
                 "Fetch https://example.com",
             ),
+            (
+                "run_command",
+                serde_json::json!({"CommandLine": "rm a"}),
+                "Run rm a",
+            ),
             ("Unlisted", serde_json::json!({}), "Unlisted git status"),
             ("mcp__example__list", serde_json::json!({}), "example/list"),
             (

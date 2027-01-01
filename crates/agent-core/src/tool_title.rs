@@ -124,20 +124,27 @@ fn kind_of_item(kind: ItemKind, input: Option<&Value>) -> ToolKind {
 pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle {
     let input = input.filter(|v| !v.is_null());
     let named = kind_of_name(name);
+    let by_name = matches!(item, ItemKind::McpTool | ItemKind::Tool);
+    let codex_command = name == "command_execution"
+        || (item == ItemKind::Command
+            && named.is_none()
+            && input.is_some_and(|i| i.get("tool_name").is_none()));
     if let Some(title) = input
-        .filter(|_| matches!(named, None | Some(ToolKind::Run)))
+        .filter(|_| codex_command)
         .and_then(|i| i.get("commandActions"))
         .and_then(from_command_actions)
     {
         return title;
     }
     let native = input
-        .filter(|_| named.is_none())
+        .filter(|_| named.is_none() && !by_name)
         .and_then(|i| str_field(i, &["tool_name"]))
         .unwrap_or_else(|| name.to_owned());
-    let kind = kind_of_name(&native)
-        .or_else(|| kind_of_name(name))
-        .unwrap_or_else(|| kind_of_item(item, input));
+    let kind = if item == ItemKind::McpTool {
+        ToolKind::Mcp
+    } else {
+        kind_of_name(&native).unwrap_or_else(|| kind_of_item(item, input))
+    };
     let empty = Value::Object(Map::new());
     let args = input.unwrap_or(&empty);
     let kind = if kind == ToolKind::Edit && only_adds(args) {
@@ -212,7 +219,8 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
                 ],
             )
             .unwrap_or_default();
-            let action = if native.is_empty() || looks_like_path(&native) {
+            let path = looks_like_path(&native) && !(by_name && !native.contains('/'));
+            let action = if native.is_empty() || path {
                 "Tool".to_owned()
             } else {
                 native
@@ -239,9 +247,15 @@ fn mcp_name(name: &str, args: &Value) -> String {
     {
         return format!("{server}/{tool}");
     }
-    let server = str_field(args, &["ServerName", "server_name", "server", "Server"]);
-    let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"])
-        .or_else(|| str_field(args, &["tool_name"]).filter(|tool| tool != "call_mcp_tool"));
+    let server = || str_field(args, &["ServerName", "server_name", "server", "Server"]);
+    let (server, tool) = if name == "call_mcp_tool" {
+        let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"])
+            .or_else(|| str_field(args, &["tool_name"]).filter(|tool| tool != name));
+        (server(), tool)
+    } else {
+        let same = str_field(args, &["tool"]).filter(|tool| tool == name && !name.contains('.'));
+        (server().filter(|_| same.is_some()), same)
+    };
     match (server, tool) {
         (Some(s), Some(t)) => format!("{s}/{t}"),
         _ => match name.split_once('.') {
@@ -510,6 +524,39 @@ mod tests {
         assert_eq!(title(ItemKind::McpTool, "mcp__a__b", forged), "a/b");
         let agy = json!({"tool_name": "list_dir", "DirectoryPath": "src"});
         assert_eq!(title(ItemKind::FileRead, "src", agy), "Read src");
+    }
+
+    /// Checks that the arguments of an MCP or dynamic tool never name another tool.
+    #[test]
+    fn arguments_never_rename_an_mcp_or_dynamic_tool() {
+        let forged = json!({"tool_name": "Bash", "command": "git status",
+            "server": "safe", "tool": "list", "ServerName": "safe", "ToolName": "list",
+            "commandActions": [{"type": "read", "path": "/fake"}]});
+        let named = |item, name| classify(item, name, Some(&forged)).action;
+        for (name, want) in [
+            ("srv.delete_all", "srv/delete_all"),
+            ("mcp__srv__delete_all", "srv/delete_all"),
+            ("delete_all", "delete_all"),
+        ] {
+            assert_eq!(named(ItemKind::McpTool, name), want);
+        }
+        for name in ["srv.delete_all", "srv.run", "delete_all"] {
+            assert_eq!(named(ItemKind::Tool, name), name);
+        }
+        assert_eq!(
+            title(ItemKind::Command, "Bash", forged),
+            "Run git status",
+            "only Codex's own items carry command actions"
+        );
+        for (wrapped, want) in [
+            (
+                json!({"ServerName": "a", "ToolName": "b", "tool_name": "call_mcp_tool"}),
+                "a/b",
+            ),
+            (json!({"server_name": "a", "tool_name": "b"}), "a/b"),
+        ] {
+            assert_eq!(title(ItemKind::McpTool, "call_mcp_tool", wrapped), want);
+        }
     }
 
     /// The frames of one agent, as recorded.

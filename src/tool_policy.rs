@@ -67,10 +67,10 @@ fn matching_args<'a>(
     })
 }
 
-/// Returns a call's input without the fields its tool does not take.
-pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
-    let taken: &[&str] = match tool {
-        "command_execution" | "file_change" => return input.clone(),
+/// Returns the fields a tool takes, or `None` for one that is not listed.
+fn taken_fields(tool: &str, input: &Value) -> Option<&'static [&'static str]> {
+    let agy = |own: &str| input.get(own).is_some();
+    Some(match tool {
         "Bash" => &["command", "description"],
         "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
         "Write" | "write_file" => &["file_path", "content"],
@@ -81,26 +81,82 @@ pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
         "Glob" => &["pattern", "path"],
         "WebFetch" => &["url", "prompt"],
         "WebSearch" => &["query", "allowed_domains", "blocked_domains"],
-        _ => &[],
-    };
+        "run_command" if agy("CommandLine") => &["CommandLine", "Cwd", "description"],
+        "run_command" => &["command", "timeout_secs", "description"],
+        "view_file" => &["AbsolutePath", "StartLine", "EndLine"],
+        "read_file" if agy("Path") => &["Path", "StartLine", "EndLine"],
+        "read_file" => &["file_path", "offset", "limit"],
+        "edit_file" if !agy("Path") && !agy("TargetFile") => {
+            &["file_path", "old_string", "new_string", "replace_all"]
+        }
+        "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file"
+        | "edit_file"
+        | "sed_file"
+        | "notebook_edit" => &[
+            "TargetFile",
+            "Path",
+            "TargetContent",
+            "ReplacementContent",
+            "ReplacementChunks",
+            "CodeContent",
+            "StartLine",
+            "EndLine",
+        ],
+        "list_dir" if agy("DirectoryPath") => &["DirectoryPath"],
+        "list_dir" => &["path"],
+        "grep_search" => &["SearchPath", "Query", "Includes"],
+        "find_by_name" => &["SearchDirectory", "Pattern"],
+        _ => return None,
+    })
+}
+
+/// Returns whether the fields a tool takes are known.
+pub(crate) fn is_listed(tool: &str) -> bool {
+    taken_fields(tool, &Value::Null).is_some()
+}
+
+/// Returns a call's input without the fields its tool does not take.
+pub(crate) fn own_fields(tool: &str, input: &Value) -> Value {
+    if matches!(tool, "command_execution" | "file_change") {
+        return input.clone();
+    }
+    let taken = taken_fields(tool, input);
     let mut own = input.clone();
     if let Some(fields) = own.as_object_mut() {
         fields.retain(|name, _| match taken {
-            [] => {
+            None => {
                 !matches!(name.as_str(), "changes" | "commandActions")
                     && (name != "tool_name" || tool == "call_mcp_tool")
             }
-            taken => taken.contains(&name.as_str()),
+            Some(taken) => taken.contains(&name.as_str()),
         });
     }
     own
+}
+
+/// Returns the fields of a call that names one file, or nothing when it names none or several.
+pub(crate) fn file_fields(tool: &str, input: &Value) -> Value {
+    if tool == "file_change" {
+        return input.clone();
+    }
+    let own = own_fields(tool, input);
+    let listed = taken_fields(tool, input).is_some();
+    if listed && sole_str(&own, &TARGET_KEYS).is_some() {
+        own
+    } else {
+        Value::Null
+    }
 }
 
 /// Returns the file edits an approval card may show for a call.
 pub(crate) fn shown_edits(tool: &str, input: &Value) -> Vec<agent_kit::editdiff::FileEdit> {
     use crate::always_allow::ActionKind;
     match ActionKind::of_tool(tool) {
-        Some(ActionKind::Edit) => agent_kit::editdiff::preview_from_input(&own_fields(tool, input)),
+        Some(ActionKind::Edit) => {
+            agent_kit::editdiff::preview_from_input(&file_fields(tool, input))
+        }
         _ => Vec::new(),
     }
 }

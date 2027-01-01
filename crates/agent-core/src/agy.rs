@@ -398,7 +398,7 @@ impl AgyAdapter {
             }
         }
         let title = match kind {
-            ItemKind::FileChange => name,
+            ItemKind::FileChange | ItemKind::McpTool | ItemKind::Tool => name,
             _ => tool_title(&name, params.as_ref()),
         };
         self.start_item_with(out, &id, kind, title, params);

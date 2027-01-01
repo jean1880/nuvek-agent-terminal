@@ -2551,6 +2551,7 @@ pub(crate) mod tests {
             Body::new_reasoning(),
             Body::Tool(model::Tool {
                 kind: agent_core::event::ItemKind::Command,
+                native: "command_execution".into(),
                 title: "cargo test".into(),
                 input: None,
                 input_text: String::new(),

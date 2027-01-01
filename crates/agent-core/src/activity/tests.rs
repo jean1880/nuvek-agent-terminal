@@ -667,7 +667,7 @@ fn every_agents_names_read_the_same() {
     a.apply_root(
         &started(
             "1",
-            ItemKind::Tool,
+            ItemKind::FileRead,
             "src/x.rs",
             json!({"tool_name": "view_file", "AbsolutePath": "/w/src/x.rs"}),
         ),

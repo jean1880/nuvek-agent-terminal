@@ -1304,7 +1304,8 @@ Architectural mandates, standards, and workflows for this codebase.
   (`rule_dirs`, `request_folder`, a decision for each driver): a local agent always runs in the
   thread's folder, and a folder a model wrote into its call counts for nothing. A call with two
   different command lines matches no rule, and a card shows no edit or folder from a field the
-  tool does not take (`tool_policy::own_fields`), nor opens a file from one (`Tool::own_input`).
+  tool does not take (`tool_policy::own_fields`), nor opens a file from one (`Tool::own_input`,
+  by the agent's own tool name, `Tool::native`; a tool without a field list offers no file).
   The request alone names the tool, only a tool that edits gets an edit preview, and the raw input
   is hidden only when the card shows all of it (`shown_whole`). Claude's permission request names
   none, so the adapter has Claude report it before each Bash call (a `PreToolUse` callback,

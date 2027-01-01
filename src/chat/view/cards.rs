@@ -2689,17 +2689,23 @@ fn shown_whole(tool: &str, input: &Value, text: &str) -> bool {
     let Some(Action::Shell { command }) = Action::of(tool, input) else {
         return false;
     };
-    let is_command = |name: &str| ["command", "CommandLine", "cmd"].contains(&name);
+    let mut left = input.as_object().cloned().unwrap_or_default();
+    let named = ["command", "CommandLine", "cmd"].map(|name| left.remove(name));
+    let mut whole = format!("$ {command}");
+    for (name, label) in [
+        (folder_field(tool), "Working directory"),
+        (Some("description"), "Action"),
+    ] {
+        match name.and_then(|name| left.remove(name)) {
+            Some(Value::String(value)) => whole.push_str(&format!("\n{label}: {value}")),
+            Some(_) => return false,
+            None => {}
+        }
+    }
     unwrap_shell_wrapper(&command).is_none()
-        && input.as_object().is_some_and(|fields| {
-            fields.keys().filter(|name| is_command(name)).count() == 1
-                && fields.iter().all(|(name, value)| {
-                    let taken = is_command(name)
-                        || name == "description"
-                        || folder_field(tool) == Some(name.as_str());
-                    taken && value.as_str().is_some_and(|value| text.contains(value))
-                })
-        })
+        && named.iter().flatten().count() == 1
+        && left.is_empty()
+        && whole == text
 }
 
 /// The first `max` lines of `text`, each cut to `width` characters.
@@ -4046,6 +4052,18 @@ pub(crate) mod tests {
                 "Bash",
                 serde_json::json!({"command": "ls", "dangerouslyDisableSandbox": true}),
             ),
+            (
+                "Bash",
+                serde_json::json!({"command": "echo 'a\nb'", "description": "a\nb"}),
+            ),
+            (
+                "run_command",
+                serde_json::json!({"CommandLine": "echo '/w\u{2028}x'", "Cwd": "/w\u{2028}x"}),
+            ),
+            (
+                "Bash",
+                serde_json::json!({"command": "ls", "description": " "}),
+            ),
             ("Bash", serde_json::json!({"command": "bash -c 'ls'"})),
             (
                 "command_execution",
@@ -4114,6 +4132,7 @@ pub(crate) mod tests {
     fn tool(title: &str, status: super::super::model::ToolStatus) -> Body {
         Body::Tool(super::super::model::Tool {
             kind: agent_core::event::ItemKind::Command,
+            native: "command_execution".into(),
             title: title.into(),
             input: None,
             input_text: String::new(),
@@ -4580,6 +4599,7 @@ pub(crate) mod tests {
             body: Body::Tool(super::super::model::Tool {
                 images: Vec::new(),
                 kind: ItemKind::Command,
+                native: "Bash".into(),
                 title: "Bash".into(),
                 input: None,
                 input_text: r#"{"command":"seq 100"}"#.into(),
@@ -4676,6 +4696,7 @@ pub(crate) mod tests {
             body: Body::Tool(super::super::model::Tool {
                 images: Vec::new(),
                 kind: ItemKind::Command,
+                native: "Bash".into(),
                 title: "Bash".into(),
                 input: Some(serde_json::json!({"command": "seq 100"})),
                 input_text: String::new(),
@@ -4738,6 +4759,7 @@ pub(crate) mod tests {
             body: Body::Tool(super::super::model::Tool {
                 images: Vec::new(),
                 kind: ItemKind::FileChange,
+                native: "file_change".into(),
                 title: "a.rs (+1 more)".into(),
                 input: Some(serde_json::json!([
                     {"path":"a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"},

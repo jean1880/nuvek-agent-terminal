@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{env, fs};
 
 const PREFIX: &str = "/ca/nuvek/AgentTerminal/icons";
@@ -27,13 +29,20 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let manifest = out_dir.join("icons.gresource.xml");
-    fs::write(&manifest, xml).expect("write the icon resource manifest");
+    write_dated_at_epoch(&manifest, &xml).expect("write the icon resource manifest");
 
     glib_build_tools::compile_resources(
         &["assets/icons", "assets"],
         manifest.to_str().expect("OUT_DIR is valid UTF-8"),
         "icons.gresource",
     );
+}
+
+/// Writes a file and dates it at the Unix epoch.
+fn write_dated_at_epoch(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.set_modified(SystemTime::UNIX_EPOCH)
 }
 
 /// Relative paths (forward slashes) of every `.svg` under `dir`.

@@ -484,7 +484,7 @@ fn approval_preview(tool: &str, input: &serde_json::Value) -> String {
         };
     }
     let own = crate::tool_policy::own_fields(tool, input);
-    let called = payload::tool_title(ItemKind::Tool, tool, Some(&own), "");
+    let called = payload::tool_title(ItemKind::Tool, tool, Some(&own), "", None);
     if !called.target.is_empty() || called.kind == agent_core::tool_title::ToolKind::Mcp {
         return called.text();
     }
@@ -526,7 +526,7 @@ pub(crate) mod tests {
         ];
         for ((tool, input), want) in cases.iter().zip(want) {
             assert_eq!(approval_preview(tool, input), want, "{tool}");
-            let title = payload::tool_title(ItemKind::Tool, tool, Some(input), "");
+            let title = payload::tool_title(ItemKind::Tool, tool, Some(input), "", None);
             assert_eq!(want, title.text(), "{tool}: same as the card");
         }
     }

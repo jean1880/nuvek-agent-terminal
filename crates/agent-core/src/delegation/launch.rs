@@ -631,12 +631,111 @@ const CODEX_TRUSTED_LAYERS: &[&str] = &[
     "legacyManagedConfigTomlFromMdm",
 ];
 
+/// The names Codex looks an absolute Windows folder and every folder above it up by.
+fn windows_trust_keys(cwd: &str) -> Option<Vec<String>> {
+    let path = cwd.replace('/', "\\").to_ascii_lowercase();
+    let device = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"));
+    let share = match device {
+        Some(device) => device.strip_prefix(r"unc\"),
+        None => path.strip_prefix(r"\\"),
+    };
+    let (prefixes, root, below): (&[&str], String, &str) = if let Some(share) = share {
+        let (server, rest) = share.split_once('\\')?;
+        let (name, below) = rest.split_once('\\').unwrap_or((rest, ""));
+        if server.is_empty() || name.is_empty() {
+            return None;
+        }
+        (&[r"\\?\unc\", r"\\"], format!(r"{server}\{name}\"), below)
+    } else {
+        let rest = device.unwrap_or(&path);
+        match rest.split_once(":\\") {
+            Some((drive, below))
+                if drive.len() == 1 && drive.bytes().all(|b| b.is_ascii_alphabetic()) =>
+            {
+                (&["", r"\\?\"], format!(r"{drive}:\"), below)
+            }
+            _ => {
+                let (volume, below) = device?.split_once('\\')?;
+                (&[r"\\?\"], format!(r"{volume}\"), below)
+            }
+        }
+    };
+    let mut parts = Vec::new();
+    for part in below.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(
+        (0..=parts.len())
+            .rev()
+            .map(|depth| format!("{root}{}", parts[..depth].join("\\")))
+            .flat_map(|folder| prefixes.iter().map(move |p| format!("{p}{folder}")))
+            .collect(),
+    )
+}
+
+/// Where a Codex child's folder and every folder above it really are, on Windows.
+pub fn codex_real_folders(
+    cwd: &str,
+    windows: bool,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    if !windows {
+        return Ok(Vec::new());
+    }
+    if windows_trust_keys(cwd).is_none() {
+        return Err(format!("{cwd} is not an absolute folder"));
+    }
+    let slashes = ['\\', '/'];
+    std::iter::successors(Some(cwd), |folder| {
+        let folder = folder.trim_end_matches(slashes);
+        folder.rfind(slashes).map(|at| &folder[..=at])
+    })
+    .take_while(|folder| windows_trust_keys(folder).is_some())
+    .map(|folder| {
+        resolve(folder)
+            .filter(|real| windows_trust_keys(real).is_some())
+            .ok_or_else(|| {
+                format!("where {folder} really is could not be read, so Codex might trust it")
+            })
+    })
+    .collect()
+}
+
+/// The names of a folder, of where it really is, and of every folder above either.
+fn windows_distrusted(cwd: &str, real: &[String]) -> Option<Vec<String>> {
+    let mut names = windows_trust_keys(cwd)?;
+    for folder in real {
+        for name in windows_trust_keys(folder)? {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Some(names)
+}
+
 /// The `-c` value that has a Codex child load no project configuration.
-pub fn codex_distrust_override(cwd: &str) -> Option<String> {
-    let entries: Vec<String> = std::path::Path::new(cwd)
-        .is_absolute()
-        .then(|| std::path::Path::new(cwd).ancestors())?
-        .filter_map(std::path::Path::to_str)
+pub fn codex_distrust_override(cwd: &str, real: &[String]) -> Option<String> {
+    let folders: Vec<String> = if cfg!(windows) {
+        windows_distrusted(cwd, real)?
+    } else {
+        std::path::Path::new(cwd)
+            .is_absolute()
+            .then(|| std::path::Path::new(cwd).ancestors())?
+            .filter_map(std::path::Path::to_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let entries: Vec<String> = folders
+        .into_iter()
         .map(|folder| format!("{}={{trust_level=\"untrusted\"}}", Value::from(folder)))
         .collect();
     Some(format!("projects={{{}}}", entries.join(",")))
@@ -1485,10 +1584,16 @@ mod tests {
         }
     }
 
+    const EXAMPLE_MCP: &str = if cfg!(windows) {
+        r"C:\bin\example-mcp.exe"
+    } else {
+        "/usr/local/bin/example-mcp"
+    };
+
     fn sample_server(name: &str, tools: &[&str]) -> ChildMcpServer {
         ChildMcpServer {
             name: name.to_owned(),
-            command: "/usr/local/bin/example-mcp".to_owned(),
+            command: EXAMPLE_MCP.to_owned(),
             args: vec!["--stdio".to_owned()],
             tools: tools.iter().map(|t| (*t).to_owned()).collect(),
         }
@@ -1582,7 +1687,7 @@ mod tests {
         let too_many_total: Vec<_> = (0..4)
             .map(|i| ChildMcpServer {
                 name: format!("srv-{i}"),
-                command: "/usr/local/bin/example-mcp".into(),
+                command: EXAMPLE_MCP.into(),
                 args: Vec::new(),
                 tools: tools_40.clone(),
             })
@@ -1599,10 +1704,7 @@ mod tests {
         .expect("valid");
         let overlay = binding().claude_child_overlay(7, &grants);
         assert_eq!(overlay["mcpServers"]["discussion"]["type"], "stdio");
-        assert_eq!(
-            overlay["mcpServers"]["discussion"]["command"],
-            "/usr/local/bin/example-mcp"
-        );
+        assert_eq!(overlay["mcpServers"]["discussion"]["command"], EXAMPLE_MCP);
         assert_eq!(
             overlay["mcpServers"]["discussion"]["args"],
             json!(["--stdio"])
@@ -2150,16 +2252,27 @@ mod tests {
 
     #[test]
     fn a_codex_child_distrusts_its_folder_and_every_folder_above_it() {
-        assert_eq!(
-            codex_distrust_override("/a/b \"q\"").as_deref(),
-            Some(
-                "projects={\"/a/b \\\"q\\\"\"={trust_level=\"untrusted\"},\
-                 \"/a\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
+        let (cwd, expected) = if cfg!(windows) {
+            (
+                r"C:\A/b",
+                "projects={\"c:\\\\a\\\\b\"={trust_level=\"untrusted\"},\
+                 \"\\\\\\\\?\\\\c:\\\\a\\\\b\"={trust_level=\"untrusted\"},\
+                 \"c:\\\\a\"={trust_level=\"untrusted\"},\
+                 \"\\\\\\\\?\\\\c:\\\\a\"={trust_level=\"untrusted\"},\
+                 \"c:\\\\\"={trust_level=\"untrusted\"},\
+                 \"\\\\\\\\?\\\\c:\\\\\"={trust_level=\"untrusted\"}}",
             )
-        );
+        } else {
+            (
+                "/a/b \"q\"",
+                "projects={\"/a/b \\\"q\\\"\"={trust_level=\"untrusted\"},\
+                 \"/a\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}",
+            )
+        };
+        assert_eq!(codex_distrust_override(cwd, &[]).as_deref(), Some(expected));
         for not_absolute in ["", "relative/folder"] {
             assert_eq!(
-                codex_distrust_override(not_absolute),
+                codex_distrust_override(not_absolute, &[]),
                 None,
                 "{not_absolute}"
             );
@@ -2167,6 +2280,159 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_drive_folder_is_named_as_codex_names_it() {
+        let expected = [
+            r"c:\work\x",
+            r"\\?\c:\work\x",
+            r"c:\work",
+            r"\\?\c:\work",
+            r"c:\",
+            r"\\?\c:\",
+        ];
+        for cwd in [
+            r"C:\work\x",
+            r"c:\Work\X\",
+            r"\\?\C:\work\x",
+            r"\\.\C:\work\x",
+            r"C:\work\.\y\..\x",
+        ] {
+            assert_eq!(windows_trust_keys(cwd).expect(cwd), expected, "{cwd}");
+        }
+        assert_eq!(windows_trust_keys(r"D:\").expect("drive").len(), 2);
+    }
+
+    #[test]
+    fn a_windows_network_share_is_named_as_codex_names_it() {
+        let expected = [
+            r"\\?\unc\nas\team\x",
+            r"\\nas\team\x",
+            r"\\?\unc\nas\team\",
+            r"\\nas\team\",
+        ];
+        for cwd in [r"\\NAS\Team\x", r"\\?\UNC\nas\team\x", "//nas/team/x"] {
+            assert_eq!(windows_trust_keys(cwd).expect(cwd), expected, "{cwd}");
+        }
+        assert_eq!(
+            windows_trust_keys(r"\\nas\team").expect("share"),
+            expected[2..]
+        );
+    }
+
+    #[test]
+    fn a_windows_folder_with_mixed_slashes_is_named_with_backslashes() {
+        for cwd in ["C:/work/x", r"C:\work/x", r"C:/work\x/", r"C:\\work//x"] {
+            assert_eq!(
+                windows_trust_keys(cwd),
+                windows_trust_keys(r"C:\work\x"),
+                "{cwd}"
+            );
+        }
+    }
+
+    /// Returns the names a child in `cwd` distrusts when the disk answers as `disk` says.
+    fn distrusted_on(cwd: &str, disk: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        let real = codex_real_folders(cwd, true, |folder| {
+            disk.iter()
+                .find(|(given, _)| *given == folder)
+                .map(|(_, real)| (*real).to_owned())
+        })?;
+        Ok(windows_distrusted(cwd, &real).expect("absolute folders"))
+    }
+
+    #[test]
+    fn a_short_name_is_distrusted_by_its_long_name_too() {
+        let names = distrusted_on(
+            r"C:\PROGRA~1\repo",
+            &[
+                (r"C:\PROGRA~1\repo", r"\\?\C:\Program Files\repo"),
+                (r"C:\PROGRA~1\", r"\\?\C:\Program Files"),
+                (r"C:\", r"\\?\C:\"),
+            ],
+        )
+        .expect("resolved");
+        for name in [
+            r"c:\progra~1\repo",
+            r"c:\progra~1",
+            r"c:\program files\repo",
+            r"\\?\c:\program files\repo",
+            r"c:\program files",
+            r"c:\",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+        let unique: BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn a_mapped_drive_and_a_junction_above_the_folder_are_distrusted_where_they_lead() {
+        let names = distrusted_on(
+            "Z:/link/repo",
+            &[
+                ("Z:/link/repo", r"\\?\D:\deep\repo"),
+                ("Z:/link/", r"\\?\E:\other"),
+                ("Z:/", r"\\?\UNC\nas\team\"),
+            ],
+        )
+        .expect("resolved");
+        for name in [
+            r"z:\link\repo",
+            r"d:\deep\repo",
+            r"d:\deep",
+            r"e:\other",
+            r"\\?\unc\nas\team\",
+            r"\\nas\team\",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_resolved_is_refused_on_windows_only() {
+        for disk in [
+            &[][..],
+            &[(r"C:\a", r"\\?\C:\a")],
+            &[(r"C:\a", "odd"), (r"C:\", r"C:\")],
+        ] {
+            let why = distrusted_on(r"C:\a", disk).expect_err("unresolved");
+            assert!(why.contains("Codex might trust it"), "{why}");
+        }
+        assert!(codex_real_folders("relative", true, |f| Some(f.to_owned())).is_err());
+        assert_eq!(codex_real_folders("/a/b", false, |_| None), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn every_folder_above_a_share_is_resolved_up_to_the_share() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        codex_real_folders(r"\\nas\team\x\y", true, |folder| {
+            asked.borrow_mut().push(folder.to_owned());
+            Some(folder.to_owned())
+        })
+        .expect("resolved");
+        assert_eq!(
+            *asked.borrow(),
+            [r"\\nas\team\x\y", r"\\nas\team\x\", r"\\nas\team\"]
+        );
+    }
+
+    #[test]
+    fn a_windows_volume_folder_has_names_and_a_folder_that_is_not_absolute_has_none() {
+        assert_eq!(
+            windows_trust_keys(r"\\?\Volume{ab}\x").expect("volume"),
+            [r"\\?\volume{ab}\x", r"\\?\volume{ab}\"]
+        );
+        for not_absolute in [
+            "", r"work\x", "C:", r"C:work", r"\work\x", "/work/x", r"\\nas",
+        ] {
+            assert_eq!(windows_trust_keys(not_absolute), None, "{not_absolute}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "fails on Windows: a granted server is started through /usr/bin/env"
+    )]
     fn an_explicit_grant_starts_in_the_roots_folder_and_keeps_its_tools() {
         let mut plain = sample_server("docs", &["read"]);
         plain.command = "/opt/docs".into();

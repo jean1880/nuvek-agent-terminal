@@ -9,6 +9,7 @@ Everything runs through the Makefile, with standard tools: `cargo nextest` for t
 | `make check` | fmt, Clippy, the no-default-features build, the suite, the display tests, and these scripts' unit tests | CI on every pull request once it is ready for review (`gate / check`, required), and a release |
 | `make coverage` | The suite and the display tests instrumented; HTML and lcov in `target/qa-artifacts/coverage`; fails under `COVERAGE_FLOOR` (Makefile) | CI on every push to master; a release requires it on the release commit |
 | `make test-one T=<name>` | The tests whose names contain `<name>`, display tests included, one at a time | You, rerunning one test |
+| `make test-ci T=<name>` | The same as `test-one`, in a container standing for CI's system (docker or podman; [building.md](../../docs/building.md)) | You, checking a test against CI's git and missing tools |
 | `make test-stress T=<name> [N=30]` | The tests whose names contain `<name>`, `N` times over, no retries, failures summarised at the end. Tests in each pass run in parallel, as in `make test`, so they load each other | You, proving a flaky test fixed (a fix needs a clean stress run, not one green CI) |
 | `make bench T=<name>` | The benchmarks and measurements whose names contain `<name>`, optimised build (`measure` profile: release without LTO), output shown, the `default-filter` exclusions included, one at a time | You, measuring a cost (`resize_cost`, `append_bench`, `stream_cost`) |
 | `make test-gdb T=<name>` | The test whose name contains `<name>` under gdb in batch mode: on a crash, the backtrace, the faulting instructions and the library (or JIT code) holding them, with the GTK renderer named | CI, when a gate or coverage run fails; you, when a test dies by a signal with no panic text |
@@ -22,8 +23,15 @@ system git config, so no test touches your settings, thread store or keyring. Th
 `cargo test` or `cargo nextest` fails with a message instead of opening windows on your desktop.
 
 **Display tests** present windows and measure layout. They are `#[ignore]`d so `make test`
-stays fast, and `make check` runs all of them (`--run-ignored only`) one at a time, so none
-is measured while another loads the machine. A new `#[ignore]`d test is picked up
+stays fast, and `make check` runs all of them (`--run-ignored only`). `make test-display`
+splits them into `DISPLAY_PARTS` parts that run at once (`tools/display_parts.py`; default half
+the CPUs, at most 8; CI sets 2). Each part has its own Xvfb display, D-Bus session, XDG
+directories under `target/test-home/part-N` and runtime directory, and runs one test at a time.
+Each part's output is in `target/qa-artifacts/display-parts/part-N.log`, a failing part is
+printed and named with its tests, and interrupting the run ends every part. The parts share your
+`HOME`. The run fails unless the parts together ran exactly the tests nextest selects. Cargo build
+flags go in `BUILD_ARGS`; `ARGS` refuses them. `make coverage`
+still runs them one at a time. A new `#[ignore]`d test is picked up
 automatically; the only ones never run are named in `.config/nextest.toml`'s
 `default-filter`, each with its reason (network, a benchmark, a measurement). Screenshots the
 layout tests take land in `target/qa-artifacts/screenshots`, which CI uploads.
@@ -122,6 +130,41 @@ parse inside/outside that sandbox. No SSH connection, assistant turn, credential
 or model inference occurs. A failed or unavailable runner is a failed probe;
 ordinary CI does not require Codex. The comparison represents an approved direct
 command, without changing application or global security settings.
+
+## New Claude Code and Codex releases
+
+`agent-releases.yml` runs every day, and by hand. For each agent it asks the npm registry for the
+latest version, says whether it is newer than the one pinned in `tests/qa/<agent>/package.json`,
+installs it in a temporary folder with install scripts off, and compares it with the app's adapters.
+It has no account, so no model is called and no quota is spent. It only reports: read the `RESULT`
+line of the job's log, and the `MISMATCH` lines above it, which name the version and what changed.
+
+```
+python3 tests/qa/agent_release.py claude
+python3 tests/qa/agent_release.py codex --version 0.172.0
+```
+
+It needs `npm`, and for Claude's sandboxed workers `bubblewrap` and `socat`. Exit status: 0 the
+release fits, 1 it does not, 2 something that can be checked was not (the registry or the download
+failed, this machine has no sandbox, or a request was refused for a reason the check does not know).
+Status 2 is never a pass.
+
+Started as root, as in a job's container, it downloads and runs the release as `nobody`, and refuses to
+start while that user can open root's home or the checkout's `.git`. That is all the isolation there is:
+the release is its vendor's own package, and it runs with network access and no sandbox around it.
+
+The comparison is the `agent_fit` example of `agent-kit`. The command lines, requests, tool names
+and parsers are the ones `agent-core` gives the app. Its only own list is the answers and refusals it
+expects without an account, in `examples/agent_fit/answers.rs`; an answer in any other shape is a
+mismatch.
+
+| | Checked without signing in | Out of reach |
+|---|---|---|
+| Claude | Every command line the app starts it with; every control request; the answer to `initialize`; `system/init`, with the tools `--tools` really gave | Messages, thinking, tool calls and approvals; an account's plan and usage |
+| Codex | The methods, requests and approval answers of the adapter against the protocol `codex app-server generate-json-schema` describes; every start up to an open thread; `model/list` and `account/read` | What its notifications carry during a turn; an account's plan and usage; resuming a thread |
+
+Claude describes its session only once it has a message, so the check sends one. It does so only after
+`initialize` said nobody is signed in, and the API address it is given leads nowhere.
 
 ## Recording real protocol frames
 

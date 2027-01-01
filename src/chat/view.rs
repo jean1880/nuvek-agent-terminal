@@ -215,7 +215,8 @@ fn reduce_history<'a>(
     alive: bool,
 ) {
     for (driver, env) in envs {
-        model.apply(env, driver.unwrap_or(current));
+        model.apply_recorded(env, driver.unwrap_or(current), driver);
+        activity.set_agent(driver);
         activity.apply_root(env, None);
     }
     if !alive && model.settle_stale() {
@@ -1083,6 +1084,7 @@ impl Inner {
         for id in model::begun(env, driver) {
             self.activity_panel.tell(activity_panel::News::Began(id));
         }
+        self.activity.borrow_mut().set_agent(Some(driver));
         self.activity
             .borrow_mut()
             .apply_root(env, Some(activity_map::now_ms()));
@@ -2552,6 +2554,7 @@ pub(crate) mod tests {
             Body::Tool(model::Tool {
                 kind: agent_core::event::ItemKind::Command,
                 native: "command_execution".into(),
+                driver: None,
                 title: "cargo test".into(),
                 input: None,
                 input_text: String::new(),
@@ -4974,6 +4977,69 @@ pub(crate) mod tests {
         assert_eq!(t.with_row("form:f", |r| r.widget()).as_ref(), Some(&card));
         assert_eq!(field.text(), "half-typed");
         window.destroy();
+    }
+
+    /// Returns a stored command item titled `title`.
+    fn stored_command(id: &str, title: &str, input: serde_json::Value) -> Envelope {
+        let kind = agent_core::event::ItemKind::Command;
+        Envelope::item_started(id, kind, title, Some(input), None)
+    }
+
+    /// Checks that a stored call with no recorded agent is titled as no agent's.
+    #[test]
+    fn a_replayed_call_with_no_recorded_agent_is_given_none() {
+        for (current, title, input, want) in [
+            (
+                Driver::Agy,
+                "Bash",
+                serde_json::json!({"command": "rm x", "tool_name": "run_command",
+                    "CommandLine": "Bash"}),
+                ("Run", "rm x"),
+            ),
+            (
+                Driver::Claude,
+                "cat a.rs",
+                serde_json::json!({"command": "cat a.rs",
+                    "commandActions": [{"type": "read", "path": "/w/a.rs"}]}),
+                ("Read", "/w/a.rs"),
+            ),
+        ] {
+            let envs = [(None, stored_command("c1", title, input))];
+            let replayed = Replayed::reduce(&envs, current, false);
+            let Some(model::Body::Tool(tool)) = replayed.model.get("c1").map(|i| &i.body) else {
+                panic!("tool");
+            };
+            let (action, target) = payload::card_title_and_summary(
+                tool.kind,
+                &tool.title,
+                tool.input.as_ref(),
+                &tool.input_text,
+                tool.driver,
+            );
+            assert_eq!((action.as_str(), target.as_str()), want, "{current:?}");
+            let step = &replayed.activity.steps[0];
+            assert_eq!(step.title, format!("{} {}", want.0, want.1), "{current:?}");
+        }
+    }
+
+    /// Checks that the map forgets an agent at the first event that records none.
+    #[test]
+    fn the_map_gives_no_call_the_agent_of_the_event_before_it() {
+        let input = serde_json::json!({"command": "rm x", "tool_name": "run_command",
+            "CommandLine": "ls"});
+        let envs = [
+            (Some(Driver::Agy), stored_command("c1", "ls", input.clone())),
+            (None, stored_command("c2", "Bash", input)),
+        ];
+        let replayed = Replayed::reduce(&envs, Driver::Agy, false);
+        let targets: Vec<_> = replayed
+            .activity
+            .steps
+            .iter()
+            .map(|s| s.target.clone())
+            .collect();
+        let command = |c: &str| agent_core::activity::Target::Command(c.to_owned());
+        assert_eq!(targets, [command("ls"), command("rm x")]);
     }
 
     /// Checks that history reduced on another thread matches the replay on the main thread.

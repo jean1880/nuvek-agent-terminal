@@ -1114,7 +1114,12 @@ Architectural mandates, standards, and workflows for this codebase.
   writing trust into the user's file. The user's own file, its servers and the launch's
   `approvalPolicy` and `sandbox` still apply. A project's `.codex/config.toml` (its `model`,
   effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
-  repository. The `-c` form with a dotted `projects."<path>"` key does not work.
+  repository. The `-c` form with a dotted `projects."<path>"` key does not work. On Windows the
+  keys are the two names Codex looks a folder up by (`windows_trust_keys`): lower case,
+  backslashes, plain and `\\?\`; any other spelling loses to the user's own trusted entry. The
+  folder and each one above it are also marked by where they really are (short names, junctions,
+  mapped drives: `codex_real_folders`, read before every launch), and a worker whose folder
+  cannot be resolved there is refused.
 - **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
   untrusted folder and has no setting for it (0.161), so before each process
   `Supervisor::load_project_instructions` reads them off the main thread
@@ -1536,7 +1541,8 @@ Architectural mandates, standards, and workflows for this codebase.
   run". History is sent and kept in whole exchanges. Its conversation is a `0600` file under
   `$XDG_STATE_HOME/agent-terminal/local`, which uninstall removes with the state folder. The
   runner makes itself non-dumpable first thing (`PR_SET_DUMPABLE` 0; it refuses to start
-  otherwise): its `/proc/<pid>/environ` and `mem` are closed to every other process of the user,
+  otherwise, and so always on macOS: `agent_kit::platform` holds each call that differs by
+  system, and one with no safe counterpart refuses there): its `/proc/<pid>/environ` and `mem` are closed to every other process of the user,
   its commands included, and non-root ptrace and core dumps are refused, since it holds the
   server key and the delegation capability. Removing the key variable once read only edits
   libc's copy (so commands do not inherit it); the kernel's copy of the starting environment
@@ -1828,6 +1834,13 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   never a delay or the gap a poll happens to leave; replacing a poll with a wait removes that gap.
   A flaky test is fixed only once it fails on demand (`cargo nextest run -p <crate> <test>
   --stress-count 200`, or `make test-one` again and again for the app) and the fix names why.
+- **A session's clock and agents can be swapped**: a `ChatSession` launches, and times what runs
+  on the main thread, only through its `Surroundings` (`session/surroundings.rs`), so a new timer
+  there asks `surroundings.clock`, never glib. `session/tests/simulator.rs` plays a recorded Claude session
+  (`crates/agent-core/tests/fixtures/claude-*.ndjson`) as the agent, on a clock the test moves;
+  `replay_tests` prove it starts no process. Work off the main thread (the git and ripgrep check,
+  Codex's permission check, the agy transcript read, a side process, and the thread read before a
+  switch, `with_thread_handoff`) still takes, and times out on, real time.
 
 ## 🛠️ Development Workflow
 
@@ -1850,7 +1863,10 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    resource-limited CI because mutants may allocate without bound. Fuzzing (`cargo fuzz`, the
    `fuzz/` crate: a workspace of its own on a dated nightly, targets for `agent-core`'s parsers
    and redaction) likewise runs only in CI (`fuzz.yml`, 2 GiB RSS a run); a new parser of
-   untrusted text gets a target there. Details: `tests/qa/README.md`.
+   untrusted text gets a target there. Details: `tests/qa/README.md`. `cross-platform.yml`
+   links `agent-core` and `agent-kit` with their tests for Apple silicon (cargo-zigbuild, nothing
+   is run), compiles `agent-core` for Windows and runs its tests there under Wine; a test known
+   to fail there carries `#[cfg_attr(windows, ignore = "fails on Windows: …")]` with the reason.
 6. **Installation**: do **NOT** run `make install` on developer/daily-driver
    machines. Deployment is the distribution packages built by the release workflow.
    A manual `make install` shadows the packaged install in PATH, so the machine silently keeps

@@ -97,6 +97,7 @@ pub enum ViewAction {
     StopQuickReplies,
     ReviewComment(CardComment),
     MergeWorker(String),
+    QueueWorker(String),
     Schedule {
         initial: Option<String>,
         has_images: bool,
@@ -205,6 +206,17 @@ impl Replayed {
             count: envs.len(),
         }
     }
+}
+
+/// Runs `work` soon, at the priority GTK redraws at, where neither waits for the other.
+fn once_beside_redraws(work: impl FnOnce() + 'static) {
+    let mut work = Some(work);
+    glib::idle_add_local_full(glib::Priority::from(120), move || {
+        if let Some(work) = work.take() {
+            work();
+        }
+        glib::ControlFlow::Break
+    });
 }
 
 fn reduce_history<'a>(
@@ -1219,7 +1231,7 @@ impl Inner {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
+        once_beside_redraws(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.flush_queued.set(false);
                 let ids: Vec<String> = std::mem::take(&mut *inner.dirty.borrow_mut());
@@ -5120,9 +5132,14 @@ pub(crate) mod tests {
             pause(50);
             let top = t.materialised();
             t.load_older(&inner.model.borrow());
-            assert!(crate::testutil::pump_until(&ctx, 20, || {
-                t.row_count() <= ROW_BUDGET && adj.value() > 0.0
-            }));
+            assert!(
+                crate::testutil::pump_until(&ctx, 20, || {
+                    t.row_count() <= ROW_BUDGET && adj.value() > 0.0
+                }),
+                "{} rows: {}",
+                t.row_count(),
+                t.scroll_debug()
+            );
             assert!(top > 0);
         }
         assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
@@ -5145,6 +5162,38 @@ pub(crate) mod tests {
         pause(200);
         assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
         assert!(!built("s0"), "the oldest went");
+        window.destroy();
+    }
+
+    /// Checks that the rows beyond the budget go while the main loop never runs idle.
+    #[test]
+    fn rows_beyond_the_budget_go_while_the_main_loop_is_busy() {
+        use transcript::ROW_BUDGET;
+        crate::testutil::adw_init().expect("libadwaita");
+        let ctx = glib::MainContext::default();
+        let (view, window, inner) = live_window();
+        let t = &inner.transcript;
+        for i in 0..1500 {
+            live_step(&view, &format!("s{i}"), None);
+        }
+        let (_, adj) = t.scroll_parts();
+        assert!(crate::testutil::pump_until(&ctx, 20, || {
+            adj.upper() > adj.page_size() + 1000.0
+                && adj.value() + adj.page_size() >= adj.upper() - 1.0
+        }));
+        let busy =
+            glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
+        adj.set_value(adj.upper() / 2.0);
+        while t.row_count() <= ROW_BUDGET {
+            t.load_older(&inner.model.borrow());
+        }
+        assert!(
+            crate::testutil::pump_until(&ctx, 20, || t.row_count() <= ROW_BUDGET),
+            "{} rows: {}",
+            t.row_count(),
+            t.scroll_debug()
+        );
+        busy.remove();
         window.destroy();
     }
 

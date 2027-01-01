@@ -226,15 +226,20 @@ fn with_prune_hint(err: String) -> String {
     }
 }
 
-/// Whether the worktree at `path` holds nothing that removing it would lose.
-pub fn is_clean(path: &Path) -> Result<bool, String> {
+/// Whether the worktree at `path` has changes or new files that no commit holds.
+pub fn has_uncommitted(path: &Path) -> Result<bool, String> {
     let status = git_raw(
         path,
         ["status", "--porcelain", "--untracked-files=normal"],
-        &[],
+        &[("PATH", crate::git::absolute_path())],
         QUERY_TIMEOUT_SECS,
     )?;
-    if !status.is_empty() {
+    Ok(!status.is_empty())
+}
+
+/// Whether the worktree at `path` holds nothing that removing it would lose.
+pub fn is_clean(path: &Path) -> Result<bool, String> {
+    if has_uncommitted(path)? {
         return Ok(false);
     }
     let ignored = git_raw(

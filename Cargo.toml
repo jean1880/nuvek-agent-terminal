@@ -109,6 +109,7 @@ license-file = ["LICENSE", "0"]
 # libvte-2.91-gtk4-0 and the rest with proper version constraints. Listing them by
 # hand as well only produced duplicate entries with weaker bounds.
 depends = "$auto"
+recommends = "bubblewrap"
 # Without this, cargo-deb uses README.md as the extended description and the whole
 # document — markdown, code fences and all — lands in the control file.
 extended-description = """
@@ -162,3 +163,6 @@ assets = [
 [package.metadata.generate-rpm.requires]
 libglvnd-gles = "*"
 libglvnd-egl = "*"
+
+[package.metadata.generate-rpm.recommends]
+bubblewrap = "*"

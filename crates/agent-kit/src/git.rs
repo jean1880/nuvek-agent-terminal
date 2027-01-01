@@ -28,11 +28,14 @@ pub const MAX_UNTRACKED_FILES: usize = 2_000;
 pub const MAX_CHECKPOINTS_PER_TAB: usize = 50;
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-const AUTHOR_NAME: &str = "agent-terminal";
+pub(crate) const AUTHOR_NAME: &str = "agent-terminal";
 pub(crate) const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
 const UPDATE_INDEX_BATCH: usize = 2_000;
 const UPDATE_INDEX_BYTES: usize = 64 * 1024;
 const MAX_SKIPPED_IN_MESSAGE: usize = 50;
+
+const SYSTEM_GIT: &str = "/usr/bin/git";
+const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 const REDIRECTING_VARS: &[&str] = &[
     "GIT_DIR",
@@ -53,12 +56,55 @@ const SNAPSHOT_CONFIG: &[&str] = &[
     "core.untrackedCache=false",
 ];
 
+/// The git this process runs, and a search path for it that no working folder can change.
+#[derive(Debug, PartialEq, Eq)]
+struct HostGit {
+    program: PathBuf,
+    path: OsString,
+}
+
+impl HostGit {
+    /// Finds git in the absolute folders of a search path.
+    fn in_path(path: &OsStr) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let runs = |file: &PathBuf| {
+            std::fs::metadata(file)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let dirs: Vec<PathBuf> = std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        Self {
+            program: dirs
+                .iter()
+                .map(|dir| dir.join("git"))
+                .find(runs)
+                .unwrap_or_else(|| PathBuf::from(SYSTEM_GIT)),
+            path: std::env::join_paths(dirs)
+                .ok()
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| SYSTEM_PATH.into()),
+        }
+    }
+}
+
+/// Returns the git found when this process first needed one.
+fn host_git() -> &'static HostGit {
+    static FOUND: std::sync::OnceLock<HostGit> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| HostGit::in_path(&std::env::var_os("PATH").unwrap_or_default()))
+}
+
+/// Returns this process's search path without its relative folders.
+pub(crate) fn absolute_path() -> &'static OsStr {
+    &host_git().path
+}
+
 fn command<I, S>(dir: &Path, args: I, env: &[(&str, &OsStr)]) -> Command
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(&host_git().program);
     cmd.args(args).current_dir(dir);
     for var in REDIRECTING_VARS {
         cmd.env_remove(var);
@@ -128,6 +174,19 @@ where
     crate::exec::run_command_in_group(command(dir, args, env), "git", timeout_secs)
 }
 
+/// Runs git as [`git_output_in_group`] does, finds its helpers only in absolute folders, and ends it when the app dies.
+pub(crate) fn git_output_with_app(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    let mut cmd = command(dir, args, env);
+    cmd.env("PATH", absolute_path()).env_remove("GIT_EXEC_PATH");
+    crate::exec::die_with_app(&mut cmd);
+    crate::exec::run_command_in_group(cmd, "git", timeout_secs)
+}
+
 /// Runs git in a directory and returns its raw stdout.
 pub fn git_raw<I, S>(
     dir: &Path,
@@ -164,7 +223,7 @@ fn trimmed(bytes: &[u8]) -> String {
 pub fn git_installed() -> bool {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INSTALLED.get_or_init(|| {
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(&host_git().program);
         cmd.arg("--version");
         let found = run_command(cmd, "git", QUERY_TIMEOUT_SECS).is_ok_and(|o| o.status.success());
         if !found {
@@ -1231,6 +1290,30 @@ mod tests {
             time,
             parent: None,
         }
+    }
+
+    #[test]
+    fn git_is_looked_for_in_absolute_folders_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let not_run = tmp.path().join("docs");
+        for (dir, mode) in [(&bin, 0o755), (&not_run, 0o644)] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("git"), "").unwrap();
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir.join("git"), mode).unwrap();
+        }
+        let (bin, not_run) = (bin.to_str().unwrap(), not_run.to_str().unwrap());
+        let found = HostGit::in_path(OsStr::new(&format!(".::rel/bin:{not_run}:{bin}:")));
+        assert_eq!(found.program, Path::new(bin).join("git"));
+        assert_eq!(found.path, OsString::from(format!("{not_run}:{bin}")));
+        for none in ["", ".:bin"] {
+            let found = HostGit::in_path(OsStr::new(none));
+            assert_eq!(found.program, Path::new(SYSTEM_GIT));
+            assert_eq!(found.path, SYSTEM_PATH);
+        }
+        assert!(host_git().program.is_absolute());
     }
 
     #[test]

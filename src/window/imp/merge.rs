@@ -692,7 +692,7 @@ impl PreflightSpec {
 
 impl AgentTerminalWindow {
     /// Every open tab other than the one whose panel is `own` and every live delegated.
-    fn seen_for_merge(
+    pub(super) fn seen_for_merge(
         &self,
         own: Option<&gtk4::Box>,
         own_thread_arg: Option<&str>,

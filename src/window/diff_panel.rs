@@ -698,6 +698,36 @@ type PrHandler = Rc<dyn Fn(PrState)>;
 type CommitHandler = Rc<dyn Fn(CommitAsk)>;
 type MergeHandler = Rc<dyn Fn()>;
 type SectionMergeHandler = Rc<dyn Fn(SectionMergeAsk)>;
+type QueueHandler = Rc<dyn Fn(Option<SectionMergeAsk>)>;
+
+/// Builds the button that adds a worktree's branch to the merge queue.
+fn queue_button(
+    handler: &Rc<RefCell<Option<QueueHandler>>>,
+    ask: Option<SectionMergeAsk>,
+) -> gtk4::Button {
+    let button = gtk4::Button::builder()
+        .label("Queue")
+        .valign(gtk4::Align::Center)
+        .css_classes(["pill", "diff-queue"])
+        .tooltip_text(
+            "Add this branch to the merge queue, which merges it into the collecting branch once \
+             the tests pass",
+        )
+        .build();
+    if ask.is_some() {
+        button.add_css_class("small");
+    }
+    button.update_property(&[gtk4::accessible::Property::Label("Add to Merge Queue")]);
+    let handler = Rc::clone(handler);
+    button.connect_clicked(move |_| {
+        let handler = handler.borrow().clone();
+        if let Some(handler) = handler {
+            handler(ask.clone());
+        }
+    });
+    button
+}
+
 /// A row's tick box, held weakly (its row owns it), with the row's path.
 type Tick = (glib::WeakRef<gtk4::CheckButton>, String);
 /// A hunk's tick box with its file path and identity key.
@@ -1133,6 +1163,7 @@ pub struct DiffPanel {
     others_open: Rc<RefCell<BTreeSet<PathBuf>>>,
     maybe_open: Rc<RefCell<BTreeSet<Option<PathBuf>>>>,
     section_merge_handler: Rc<RefCell<Option<SectionMergeHandler>>>,
+    queue_handler: Rc<RefCell<Option<QueueHandler>>>,
     sections_busy: Rc<RefCell<BTreeSet<PathBuf>>>,
     section_buttons: Rc<RefCell<Vec<SectionButton>>>,
     section_ids: Rc<RefCell<Vec<SectionId>>>,
@@ -1365,7 +1396,9 @@ impl DiffPanel {
             .margin_end(8)
             .visible(false)
             .build();
+        let queue_handler = Rc::new(RefCell::new(None));
         merge_bar.append(&merge_status);
+        merge_bar.append(&queue_button(&queue_handler, None));
         merge_bar.append(&merge_button);
 
         let retry = gtk4::Button::builder()
@@ -1673,6 +1706,7 @@ impl DiffPanel {
             others_open: Rc::new(RefCell::new(BTreeSet::new())),
             maybe_open: Rc::new(RefCell::new(BTreeSet::new())),
             section_merge_handler: Rc::new(RefCell::new(None)),
+            queue_handler,
             sections_busy: Rc::new(RefCell::new(BTreeSet::new())),
             section_buttons: Rc::new(RefCell::new(Vec::new())),
             section_ids: Rc::new(RefCell::new(Vec::new())),
@@ -2687,6 +2721,7 @@ impl DiffPanel {
                 title: section.title.clone(),
                 merge: merge.clone(),
             };
+            let queue = queue_button(&self.queue_handler, Some(ask.clone()));
             button.connect_clicked(move |_| {
                 let Some(handler) = handler.borrow().clone() else {
                     return;
@@ -2698,6 +2733,7 @@ impl DiffPanel {
                 handler(ask.clone());
             });
             actions.append(&button);
+            actions.append(&queue);
         }
         if actions.first_child().is_some() {
             body.append(&actions);
@@ -2800,6 +2836,11 @@ impl DiffPanel {
     /// Calls `merge` when a section's "Merge into …" is clicked.
     pub fn connect_section_merge(&self, merge: impl Fn(SectionMergeAsk) + 'static) {
         *self.section_merge_handler.borrow_mut() = Some(Rc::new(merge));
+    }
+
+    /// Calls `queue` when "Add to Merge Queue" is clicked, with the section it was clicked on or none for the thread's own worktree.
+    pub fn connect_queue(&self, queue: impl Fn(Option<SectionMergeAsk>) + 'static) {
+        *self.queue_handler.borrow_mut() = Some(Rc::new(queue));
     }
 
     /// The section of `path`'s Commit and Merge buttons, when offered (tests).
@@ -3761,6 +3802,25 @@ pub(crate) mod tests {
             }]
         );
         panel.set_section_busy(std::path::Path::new("/w/branch"), false);
+        let queued = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&queued);
+        panel.connect_queue(move |ask| seen.borrow_mut().push(ask));
+        let queue_beside = |button: &gtk4::Button| {
+            let actions = button.parent().expect("the section's actions");
+            crate::testutil::find_by_class::<gtk4::Button>(&actions, "diff-queue")
+        };
+        let detached_commit = commit_d.expect("a Commit on a detached worktree");
+        assert!(
+            queue_beside(&detached_commit).is_none(),
+            "no branch, no queue"
+        );
+        queue_beside(&merge_button)
+            .expect("the section queues its branch too")
+            .emit_clicked();
+        assert_eq!(
+            queued.borrow()[0].as_ref().map(|ask| ask.merge.clone()),
+            Some(merge.clone())
+        );
         assert!(!panel.undo_offered());
 
         panel.select_base(DiffBase::LastTurn);
@@ -4204,6 +4264,17 @@ pub(crate) mod tests {
         assert_eq!(presses.get(), 1, "not while a merge runs");
         panel.set_merging(false);
         assert_eq!(panel.merge_view().map(|v| (v.2, v.3)), Some((true, false)));
+
+        let queued = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&queued);
+        panel.connect_queue(move |ask| seen.borrow_mut().push(ask));
+        let queue = crate::testutil::find_by_class::<gtk4::Button>(
+            panel.merge_bar.upcast_ref(),
+            "diff-queue",
+        )
+        .expect("the merge bar queues the branch too");
+        queue.emit_clicked();
+        assert_eq!(queued.borrow().as_slice(), [None]);
     }
 
     /// Checks that the Activity page shows the thread's summary.

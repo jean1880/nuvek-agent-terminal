@@ -217,7 +217,8 @@ Architectural mandates, standards, and workflows for this codebase.
     (a worktree branch—or closed worker branch—merged back into its base via Merge commit,
     Squash and commit or Rebase and merge: the read-only `preflight`/`preflight_branch`, the one
     `commands_for` list the preview shows and the merge runs, and the abort-only
-    `merge_with_method`), `github` (a branch's pull-request state, the compare URL, the unforced push; it also gives
+    `merge_with_method`), `merge_queue` (finished branches merged one at a time
+    behind the project's tests), `github` (a branch's pull-request state, the compare URL, the unforced push; it also gives
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
@@ -300,8 +301,9 @@ Architectural mandates, standards, and workflows for this codebase.
     (`store/schema_v14.rs`) admits the `blocked` and `failure` message kinds the same way and adds
     `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
     upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
-    inbox reads through. Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
-    `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
+    inbox reads through. Schema v15 (`store/schema_v15.rs`) adds `merge_queues` and
+    `merge_queue_entries` (`store/merge_queue.rs`). Schema v11 adds `threads.pin_rank` and the
+    `thread_tags`, `search_items`, `search_state`, `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
     by the writer when first idle, or when a search asks first through
@@ -473,7 +475,9 @@ Architectural mandates, standards, and workflows for this codebase.
     suffix through the store, requires a completed matching reply, and rechecks it on click),
     `window/imp/merge.rs` (worktree-tab, thread-menu and delegated worker-branch merge previews,
     base-checkout and worktree blockers, Ask Agent / Commit First follow-ups, method choice and
-    result dialogs), `window/imp/ask_several.rs` (Ask Several parallel group creation,
+    result dialogs), `window/merge_queue_model.rs` / `window/imp/merge_queue.rs` (the merge
+    queue's settings dialog, its list, which polls while open and keeps the focus over a redraw,
+    and the runs), `window/imp/ask_several.rs` (Ask Several parallel group creation,
     Compare Group view, participant status/actions and persisted budgeted answer adoption;
     Keep reserves the source through its committed write, and unsent answer withdrawal only
     clears the same fence. Sidebar comparison parents are loaded with summaries, while
@@ -759,6 +763,57 @@ Architectural mandates, standards, and workflows for this codebase.
   `store::compare::tests::keep_archives_the_other_and_never_removes_a_dirty_worktree` that Keep
   This One archives, never deletes, is checked again in its transaction, and never has a dirty
   worktree removed.
+- **The merge queue moves one branch, and only to a commit whose tests passed**: `agent-kit`'s
+  `merge_queue` merges a queue's branches in turn (`Runner::run`, on a worker thread, writing
+  through the store writer; `join` queues the commit a branch is at, and that commit is what is
+  merged) onto its collecting branch. What a worker commits, and the repository's own
+  configuration and hooks, are untrusted. So the merge is made by `git merge-tree` and
+  `commit-tree`, and checked out, in a scratch repository of the queue's own (`scratch.rs`: no
+  hooks, no user, system or repository settings, so no filter or merge driver; the real one's
+  objects borrowed), outside the checkout. No git ever runs in the real repository with its
+  settings, because those can name hooks that `core.hooksPath` does not stop (`hook.<name>.command`,
+  git 2.54): `repo.rs` makes a git directory of its own, with its own settings and links to the
+  real refs, and reads the repository's `config` only as a file (`git config --file`). What is
+  checked out is read from the HEAD files of the main checkout and every worktree, whatever
+  `core.bare` says. Reftables and shallow clones are refused. The one ref write is
+  `update-ref --no-deref <branch> <merge> <before>`. No git runs in the scratch folder after the
+  tests have; it is removed however deep or locked, or else moved aside, so it never stops the
+  queue. The test command is the user's, kept in the store, never read from
+  a branch; but what it starts (a Makefile, a build script) is the merged tree's, so it runs only
+  in bubblewrap (`confine.rs`): no network, no environment, no host process, an empty home, the
+  system and the folders the user names read-only, the scratch tree alone writable. A named folder
+  is refused when it is or holds the home folder, when it is, holds or lies in a folder of
+  credentials, an agent's settings or `/run`, and when a socket lies directly in it (not when one
+  lies deeper, which the reference tells the user). Without a
+  bubblewrap that starts, the queue stops and tests nothing. A branch can still weaken the tests
+  it is judged by, and use the processor, memory and disk until the time limit. The collecting
+  branch is checked again before it moves: never the default branch (nor `main` or `master`, nor
+  any branch when git cannot tell which is the default), a symbolic ref, or one checked out,
+  rebased or bisected anywhere (each HEAD followed through every symbolic ref), nor one with a
+  second name, which git would let be checked out. While it moves, the queue claims it with a
+  linked worktree of its own (`claim.rs`), so git refuses to check it out. A claim is known by the
+  mark the queue writes in it and by the place it names, never by its name: a user's worktree
+  called like one is a checkout as any other. Git is found once, in the absolute folders of `PATH`
+  (`git::host_git`), because a relative one would be looked up among a branch's files, and the
+  queue's git calls end with the app (`exec::die_with_app`), so none moves a branch after
+  `recover` ended the claim. A checkout git let
+  through before the claim is waited for: the branch moves only when, half a second after the
+  claim, no checkout has it out, holds an `index.lock` or `HEAD.lock`, or has a fresh index. A move
+  is never undone, and no lock is ever deleted, only named. What remains is a checkout that stalls
+  for longer than that half second between releasing `index.lock` and taking `HEAD.lock` (in a
+  `post-index-change` hook, say), or between git's own check and taking `index.lock`. A claim left
+  by a crash ends with the next run or `merge_queue::recover`. A conflict, failed or late tests, or
+  a commit that cannot be merged sets the branch aside with the last 64 KiB of output, redacted
+  before it is cut, and the queue goes on; a fault of the machine stops the run and leaves the
+  entry waiting. After a stop anywhere, `Store::unfinished_merge_queues` names what to run again,
+  and git, not the store, says what has landed: a tested merge already in the branch is recorded,
+  anything else is merged and tested afresh. `merge_queue::tests` prove these. The app
+  (`window/imp/merge_queue.rs`) runs each queue on one named thread, at most one per queue,
+  recovers every queue and goes on with the unfinished ones after start-up, and leaves alone a
+  queue the user stopped (`merge_queues.stopped`) until they start it. A queue that could not be
+  recovered or read then shows why. A branch is checked for work going on or not committed when it
+  is asked for and again right before it joins. No wait holds a window: what is said afterwards
+  goes to the window if it is open still, or else to another open one.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

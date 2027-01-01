@@ -321,6 +321,7 @@ impl AgentTerminalWindow {
             ThreadAction::ContinueIn { thread, .. }
             | ThreadAction::SwitchTo { thread, .. }
             | ThreadAction::MergeWorktree(thread)
+            | ThreadAction::QueueMerge(thread)
             | ThreadAction::OpenFolder(thread)
             | ThreadAction::ReviewEnvironment(thread)
             | ThreadAction::Schedules(thread) => Some(thread.clone()),
@@ -359,6 +360,7 @@ impl AgentTerminalWindow {
                 }
             }
             ThreadAction::MergeWorktree(thread) => self.merge_worktree_thread(&thread),
+            ThreadAction::QueueMerge(thread) => self.queue_thread(&thread),
             ThreadAction::CompareForks(thread) => self.compare_with_fork(&thread),
             ThreadAction::CompareThreads(thread) => self.compare_with_thread(&thread),
             ThreadAction::CompareGroup(thread) => self.open_compare_group_for(&thread),

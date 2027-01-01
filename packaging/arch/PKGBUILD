@@ -8,6 +8,7 @@ url="https://github.com/jean1880/nuvek-agent-terminal"
 license=('MIT')
 depends=('gtk4' 'libadwaita' 'vte4' 'gtksourceview5' 'glib2' 'pango' 'cairo' 'gdk-pixbuf2'
          'graphene' 'gcc-libs' 'glibc')
+optdepends=('bubblewrap: run the tests of the merge queue')
 makedepends=('cargo' 'pkgconf')
 checkdepends=('git')
 options=('!lto' '!debug')

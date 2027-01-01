@@ -878,6 +878,52 @@ in a terminal instead. The branch and the worktree are always kept: afterwards t
 the command that deletes the branch, for you to run once the worktree is removed, and **Close
 Thread** closes the thread, which offers **Remove** as usual.
 
+#### The merge queue
+
+The merge queue collects finished branches in one branch of yours, and lets in only those whose
+merge passes your tests. Add a branch with **Add to Merge Queue** in a worktree thread's menu or
+in the inspector of an idle sub-agent with a worktree of its own, or with **Queue** in the Changes
+panel. A branch whose worktree has uncommitted changes, or an agent at work, is refused, also when
+that changes while you fill in the settings or choose a queue. When the project has more than one
+queue, the app asks which one. Projects whose folders have the same name are shown with their
+paths.
+
+The first branch of a project opens **Merge Queue Settings**:
+
+- **Collecting branch**: an existing local branch that is neither the default branch nor checked
+  out anywhere.
+- **Test command**: run with `sh` in a fresh checkout of each merge. It is only ever the one you
+  type here, never one read from the repository.
+- **Time limit**: how many minutes the tests of one branch may run.
+- **Folders the tests may read**: for toolchains or caches in your home folder, which the tests
+  cannot see otherwise. A folder with a socket directly in it is refused, because tests could
+  talk to the program behind it even though they cannot write. Sockets deeper inside are not
+  looked for: do not name a folder that holds one, such as a Docker socket, at any depth.
+
+The tests run in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap),
+without network access: tests that need the network, Git LFS files or submodules will fail.
+Without bubblewrap the queue does not run, and the app says how to install it (`sudo apt install
+bubblewrap`, `sudo dnf install bubblewrap` or `sudo pacman -S bubblewrap`).
+
+**Merge Queue…** in the main menu lists each queue and its branches: waiting, testing, merged, or
+set aside because of a conflict, failed tests or the time limit. Open a row to read the end of its
+output. A branch set aside does not hold up the next one; add it again once it is fixed.
+**Stop** ends the tests that run now, and their branch keeps its place; a stopped queue stays
+stopped, also after a restart, until you press **Start**. Any other queue goes on by itself when
+the app starts again, and no branch is merged twice. A queue that could not go on says why, and can
+be started again or stopped. The bin beside a branch takes it off the list once it is finished or
+the queue is stopped, and **Remove…** forgets a stopped queue; neither deletes a branch.
+
+The collecting branch moves only after the tests pass, and never while it is checked out: switch
+that checkout to another branch, then start the queue again. For the moment it moves, the queue
+holds it in a worktree entry of its own, so git refuses to check it out ("already used by
+worktree"). If git is at work in a checkout, the queue waits for up to a minute, then stops and
+names the lock file it found; it deletes no lock itself. One gap remains: when you check out the
+collecting branch just before it moves, and that checkout stalls for more than half a second
+before it takes `index.lock` or after it lets go of it, the queue cannot see it. The checkout then
+ends up on the new commit with the files of the one before. The queue runs no hooks, and deletes no branch and no
+worktree of yours.
+
 ### Messages from sub-agents
 
 A thread that starts sub-agents is told of them through its inbox: a finished run's final

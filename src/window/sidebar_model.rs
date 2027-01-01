@@ -1080,6 +1080,7 @@ pub enum ThreadAction {
     Fork(String),
     ForkInWorktree(String),
     MergeWorktree(String),
+    QueueMerge(String),
     CompareForks(String),
     CompareThreads(String),
     CompareGroup(String),
@@ -1135,6 +1136,7 @@ impl ThreadAction {
             Self::Fork(t) => simple("fork", t),
             Self::ForkInWorktree(t) => simple("fork-worktree", t),
             Self::MergeWorktree(t) => simple("merge-worktree", t),
+            Self::QueueMerge(t) => simple("queue-merge", t),
             Self::CompareForks(t) => simple("compare-forks", t),
             Self::CompareThreads(t) => simple("compare-threads", t),
             Self::CompareGroup(t) => simple("compare-group", t),
@@ -1191,6 +1193,7 @@ impl ThreadAction {
             "fork" => simple(Self::Fork(thread)),
             "fork-worktree" => simple(Self::ForkInWorktree(thread)),
             "merge-worktree" => simple(Self::MergeWorktree(thread)),
+            "queue-merge" => simple(Self::QueueMerge(thread)),
             "compare-forks" => simple(Self::CompareForks(thread)),
             "compare-threads" => simple(Self::CompareThreads(thread)),
             "compare-group" => simple(Self::CompareGroup(thread)),
@@ -1409,6 +1412,11 @@ pub fn thread_menu(input: &ThreadMenuInput) -> Vec<MenuEntry> {
                     _ => "Merge Back…".to_owned(),
                 },
                 action: ThreadAction::MergeWorktree(thread.clone()),
+                enabled: local,
+            }))
+            .chain(input.worktree_base.as_ref().map(|_| MenuEntry::Item {
+                label: "Add to Merge Queue".to_owned(),
+                action: ThreadAction::QueueMerge(thread.clone()),
                 enabled: local,
             }))
             .chain(input.forks.then(|| {
@@ -2485,6 +2493,7 @@ mod tests {
             ThreadAction::Fork("t".into()),
             ThreadAction::ForkInWorktree("t".into()),
             ThreadAction::MergeWorktree("t".into()),
+            ThreadAction::QueueMerge("t".into()),
             ThreadAction::CompareForks("t".into()),
             ThreadAction::CompareThreads("t".into()),
             ThreadAction::Compact("t".into()),

@@ -11,7 +11,7 @@ RUN apt-get update \
       ca-certificates curl git build-essential pkg-config \
       libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
       libgtksourceview-5-dev libglib2.0-dev-bin xvfb xauth dbus-x11 python3 \
-      mesa-utils gdb libxtst6 \
+      mesa-utils gdb libxtst6 bubblewrap \
  && rm -rf /var/lib/apt/lists/*
 
 RUN command -v cargo \

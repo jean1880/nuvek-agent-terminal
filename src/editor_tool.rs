@@ -312,8 +312,8 @@ mod tests {
         std::fs::write(
             &recorder,
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n",
-                log.display()
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{log}.part'; done\nmv '{log}.part' '{log}'\n",
+                log = log.display()
             ),
         )
         .expect("script");
@@ -336,11 +336,9 @@ mod tests {
 
     /// The recorder's log once it has written one.
     fn wait_for_log(log: &Path) -> Option<String> {
-        for _ in 0..100 {
+        for _ in 0..600 {
             if let Ok(text) = std::fs::read_to_string(log) {
-                if text.ends_with('\n') {
-                    return Some(text);
-                }
+                return Some(text);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }

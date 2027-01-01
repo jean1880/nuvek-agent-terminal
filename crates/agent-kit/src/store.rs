@@ -25,6 +25,7 @@ mod delegation_inbox;
 pub mod delegation_typed;
 mod health;
 mod images;
+mod merge_queue;
 pub mod ownership;
 mod pool;
 mod preflight;
@@ -34,6 +35,7 @@ mod schema_v11;
 mod schema_v12;
 mod schema_v13;
 mod schema_v14;
+mod schema_v15;
 mod schema_v8;
 mod search;
 mod spend;
@@ -44,6 +46,7 @@ pub use compare::{
 pub use delegation_inbox::Inbox;
 pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
+pub use merge_queue::{MergeEntry, MergeQueue, MergeQueueSettings, MergeState};
 #[cfg(any(test, feature = "test-support"))]
 pub use preflight::create_old_store;
 pub use preflight::{needs_upgrade, UpgradeStep, BACKUP_DIR, PRE_V4_BACKUP_KEY};
@@ -63,7 +66,7 @@ pub type ProviderThreadId = String;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const REBUILDING_STEPS: [i64; 6] = [3, 6, 7, 8, 9, 10];
 const SYNC_FULL: i64 = 2;
 const DISMISSED_KEY: &str = "dismissed_natives";
@@ -4546,6 +4549,9 @@ fn migrate_step(conn: &Connection, version: i64) -> Result<()> {
         14 => {
             schema_v14::migrate(conn)?;
         }
+        15 => {
+            conn.execute_batch(schema_v15::SCHEMA_V15)?;
+        }
         _ => {
             return Err(StoreError::Upgrade(format!(
                 "there is no migration step to schema v{version}"
@@ -7680,6 +7686,10 @@ mod tests {
             names(&EventCategory::ALL),
         );
         expected.insert(("schedules", "mode"), names(&TaskMode::ALL));
+        expected.insert(
+            ("merge_queue_entries", "state"),
+            MergeState::ALL.map(|s| s.as_str().to_owned()).into(),
+        );
         let not_enums = [
             ("delegation_roots", "task_state"),
             ("delegation_roots", "continuation_reserved"),
@@ -7692,6 +7702,7 @@ mod tests {
             ("spend_ledger", "billing"),
             ("spend_ledger", "delegated"),
             ("review_drafts", "side"),
+            ("merge_queues", "stopped"),
         ];
 
         let tables: Vec<(String, String)> = s

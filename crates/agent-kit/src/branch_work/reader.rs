@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::filediff::is_object_id;
@@ -12,7 +11,6 @@ use crate::git::{git_output_with_app, QUERY_TIMEOUT_SECS};
 use crate::merge::config_env;
 
 const LINK_FILE_CAP: u64 = 4096;
-const VIEW_TRIES: u32 = 100;
 const MOST_ASKED: usize = 200;
 const NO_HEAD: &str = "ref: refs/heads/none\n";
 
@@ -36,18 +34,7 @@ struct View(PathBuf);
 
 impl View {
     fn of(git_dir: &Path) -> std::io::Result<Self> {
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let mut tries = 0;
-        let view = loop {
-            let n = MADE.fetch_add(1, Ordering::Relaxed);
-            let name = format!("agent-terminal-report-{}-{n}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => break Self(dir),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < VIEW_TRIES => tries += 1,
-                Err(e) => return Err(e),
-            }
-        };
+        let view = Self(crate::own_folder::create("report")?);
         let dir = &view.0;
         std::fs::create_dir(dir.join("objects"))?;
         std::fs::create_dir(dir.join("info"))?;
@@ -167,8 +154,12 @@ impl Reader {
         let file = reader.git_dir.join("config");
         let listed = ["config", "--file", file.to_str()?, "--includes"];
         let view = reader.view.0.clone();
-        let own = pairs(&reader.ask(&view, &[&listed[..], &["--list", "-z"]].concat(), &[])?);
-        let users = reader.run(&view, &["config", "--includes", "--list", "-z"], &[], false);
+        let real = reader.git_dir.clone();
+        let real = [("GIT_DIR", real.as_os_str())];
+        let own = [&listed[..], &["--list", "-z"]].concat();
+        let own = pairs(&reader.ask(&view, &own, &real)?);
+        let users = ["config", "--includes", "--list", "-z"];
+        let users = reader.run(&view, &users, &real, false);
         let named = |key: &str| own.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         if named("extensions.refstorage").is_some_and(|kind| kind != "files") {
             return None;

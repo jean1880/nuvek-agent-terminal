@@ -312,6 +312,49 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_the_user_has_for_this_repository_alone_counts_and_runs_nothing() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        let (ignored, extra) = (planted.root.join("ignored"), planted.root.join("extra"));
+        let users = planted.root.join("users");
+        std::fs::write(&ignored, "*.log\n").expect("write");
+        let text = format!("[core]\n\texcludesFile = {}\n", ignored.display());
+        std::fs::write(&extra, text).expect("write");
+        let condition = format!("gitdir:{}/", planted.main.display());
+        let text = format!(
+            "[includeIf \"{condition}\"]\n\tpath = {}\n",
+            extra.display()
+        );
+        std::fs::write(&users, text).expect("write");
+        planted.plant(&planted.main, "core.fsmonitor");
+        planted.plant(&planted.main, "core.pager");
+        planted.plant(&planted.main, "alias.config");
+        planted.write("a.log", "x\n");
+        assert_eq!(planted.read(), BranchWork::Uncommitted);
+        let before = std::env::var_os("GIT_CONFIG_GLOBAL");
+        std::env::set_var("GIT_CONFIG_GLOBAL", &users);
+        let read = planted.read();
+        match before {
+            Some(before) => std::env::set_var("GIT_CONFIG_GLOBAL", before),
+            None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+        }
+        assert_eq!(read, BranchWork::Empty);
+    }
+
+    #[test]
+    fn a_project_with_a_separate_git_folder_is_unread() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        let moved = planted.root.join("kept.git");
+        std::fs::rename(planted.main.join(".git"), &moved).expect("move");
+        let text = format!("gitdir: {}\n", moved.display());
+        std::fs::write(planted.main.join(".git"), text).expect("write");
+        assert_eq!(planted.read(), BranchWork::Unread);
+    }
+
+    #[test]
     fn a_commit_with_uncommitted_files_beside_it_is_not_called_committed() {
         let Some(planted) = Planted::new() else {
             return;

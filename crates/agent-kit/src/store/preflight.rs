@@ -209,14 +209,14 @@ fn expect_same(path: &Path, expected: FileId, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns the process's effective uid, if it can be read.
+/// Returns the process's effective uid.
 fn effective_uid() -> Option<u32> {
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+    Some(crate::fsutil::effective_uid())
 }
 
-/// Returns the process's effective gid, if it can be read.
+/// Returns the process's effective gid.
 fn effective_gid() -> Option<u32> {
-    fs::metadata("/proc/self").ok().map(|m| m.gid())
+    Some(unsafe { libc::getegid() })
 }
 
 /// Returns the app's own canonical state directory, if it exists.
@@ -2156,6 +2156,18 @@ mod tests {
             assert_eq!(journal, "delete", "no WAL switch");
             assert!(!has_table(&c, "provider_threads"));
         }
+    }
+
+    #[test]
+    fn the_effective_ids_are_known_and_are_what_the_system_says() {
+        let said = |flag: &str| {
+            let out = std::process::Command::new("id").arg(flag).output();
+            let out = out.expect("id").stdout;
+            String::from_utf8_lossy(&out).trim().parse::<u32>().ok()
+        };
+        assert!(said("-u").is_some() && said("-g").is_some());
+        assert_eq!(effective_uid(), said("-u"));
+        assert_eq!(effective_gid(), said("-g"));
     }
 
     #[test]

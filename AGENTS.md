@@ -1541,7 +1541,8 @@ Architectural mandates, standards, and workflows for this codebase.
   run". History is sent and kept in whole exchanges. Its conversation is a `0600` file under
   `$XDG_STATE_HOME/agent-terminal/local`, which uninstall removes with the state folder. The
   runner makes itself non-dumpable first thing (`PR_SET_DUMPABLE` 0; it refuses to start
-  otherwise): its `/proc/<pid>/environ` and `mem` are closed to every other process of the user,
+  otherwise, and so always on macOS: `agent_kit::platform` holds each call that differs by
+  system, and one with no safe counterpart refuses there): its `/proc/<pid>/environ` and `mem` are closed to every other process of the user,
   its commands included, and non-root ptrace and core dumps are refused, since it holds the
   server key and the delegation capability. Removing the key variable once read only edits
   libc's copy (so commands do not inherit it); the kernel's copy of the starting environment

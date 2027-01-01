@@ -3,6 +3,8 @@ use std::path::{Component, Path, PathBuf};
 
 use agent_core::review::{locate, Checked, Unchecked};
 
+use crate::platform::PASS_THROUGH;
+
 pub const MAX_BYTES: u64 = crate::filediff::MAX_FILE_BYTES;
 
 /// One new-side comment to look for.
@@ -54,18 +56,19 @@ fn open_err(err: std::io::Error) -> Unchecked {
 }
 
 /// Opens `target_abs` inside `folder` without following links.
-fn open_resolved_inside(folder: &Path, target_abs: &Path) -> Result<std::fs::File, Unchecked> {
+pub(crate) fn open_resolved_inside(
+    folder: &Path,
+    target_abs: &Path,
+) -> Result<std::fs::File, Unchecked> {
     let rel = target_abs
         .strip_prefix(folder)
         .map_err(|_| Unchecked::Outside)?;
     let root_cstr = std::ffi::CString::new("/").map_err(|_| Unchecked::Outside)?;
-    let root_fd =
-        crate::local_tools::open_at(None, &root_cstr, libc::O_DIRECTORY | libc::O_PATH, 0)
-            .map_err(|_| Unchecked::Unreadable)?;
+    let root_fd = crate::local_tools::open_at(None, &root_cstr, PASS_THROUGH, 0)
+        .map_err(|_| Unchecked::Unreadable)?;
     let folder_rel = folder.strip_prefix("/").map_err(|_| Unchecked::Outside)?;
     let base_fd =
-        crate::local_tools::open_below(root_fd, folder_rel, libc::O_DIRECTORY | libc::O_PATH)
-            .map_err(open_err)?;
+        crate::local_tools::open_below(root_fd, folder_rel, PASS_THROUGH).map_err(open_err)?;
     let fd = crate::local_tools::open_below(base_fd, rel, libc::O_RDONLY | libc::O_NONBLOCK)
         .map_err(open_err)?;
     Ok(std::fs::File::from(fd))

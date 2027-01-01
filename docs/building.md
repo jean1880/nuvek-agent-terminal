@@ -29,6 +29,8 @@ cargo build --no-default-features --release
 ```
 
 All chat thread features, multi-agent switching, approvals, diff panels, and git checkpoints work natively.
+The Local agent and its MCP servers do not run on macOS yet: they refuse to start, because the
+protections they rely on are only written for Linux.
 
 Development checks (CI runs the same):
 

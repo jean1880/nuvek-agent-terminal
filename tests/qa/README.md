@@ -123,6 +123,34 @@ or model inference occurs. A failed or unavailable runner is a failed probe;
 ordinary CI does not require Codex. The comparison represents an approved direct
 command, without changing application or global security settings.
 
+## New Claude Code and Codex releases
+
+`agent-releases.yml` runs every day, and by hand. For each agent it asks the npm registry for the
+latest version, says whether it is newer than the one pinned in `tests/qa/<agent>/package.json`,
+installs it in a temporary folder with install scripts off, and compares it with the app's adapters.
+It has no account, so no model is called and no quota is spent. It only reports: read the `RESULT`
+line of the job's log, and the `MISMATCH` lines above it, which name the version and what changed.
+
+```
+python3 tests/qa/agent_release.py claude
+python3 tests/qa/agent_release.py codex --version 0.172.0
+```
+
+It needs `npm`, and for Claude's sandboxed workers `bubblewrap` and `socat`. Exit status: 0 the
+release fits, 1 it does not, 2 it could not be checked (the registry or the download failed, or this
+machine has no sandbox). Status 2 is never a pass.
+
+The comparison is the `agent_fit` example of `agent-kit`. It holds no list of its own: the command
+lines, requests, tool names and parsers are the ones `agent-core` gives the app.
+
+| | Checked without signing in | Out of reach |
+|---|---|---|
+| Claude | Every command line the app starts it with; every control request; the answer to `initialize`; `system/init`, with the tools `--tools` really gave | Messages, thinking, tool calls and approvals; an account's plan and usage |
+| Codex | The methods, requests and approval answers of the adapter against the protocol `codex app-server generate-json-schema` describes; every start up to an open thread; `model/list` and `account/read` | What its notifications carry during a turn; an account's plan and usage |
+
+Claude describes its session only once it has a message, so the check sends one. It does so only after
+`initialize` said nobody is signed in, and the API address it is given leads nowhere.
+
 ## Recording real protocol frames
 
 `tests/qa/record_frames.py` (stdlib only) spawns `claude` (stream-json with the

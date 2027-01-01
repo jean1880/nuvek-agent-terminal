@@ -1,0 +1,41 @@
+name: Agent releases
+
+on:
+  schedule:
+    - cron: "37 9 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fit:
+    name: Latest ${{ matrix.agent }} release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: [claude, codex]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install the sandbox Claude's workers need
+        if: matrix.agent == 'claude'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap socat
+      - name: Build the checker
+        run: cargo build --locked -p agent-kit --example agent_fit
+      - name: Check the latest release without an account
+        env:
+          AGENT: ${{ matrix.agent }}
+        run: python3 tests/qa/agent_release.py "$AGENT"

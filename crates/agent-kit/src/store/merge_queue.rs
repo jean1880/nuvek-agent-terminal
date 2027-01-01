@@ -235,6 +235,45 @@ impl Store {
         }
     }
 
+    /// Returns a text that changes whenever a queue or the state of one of its branches does.
+    pub fn merge_queues_mark(&self) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((SELECT group_concat(id || ' ' || stopped || ' ' || updated_at)
+                              FROM merge_queues), '')
+                 || '/' ||
+                 COALESCE((SELECT group_concat(id || ' ' || state || ' ' || COALESCE(merge_commit, ''))
+                           FROM merge_queue_entries), '')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Removes a queue the user stopped, with its list of branches.
+    pub fn remove_merge_queue(&self, id: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "DELETE FROM merge_queues WHERE id = ?1 AND stopped = 1",
+            params![id],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::NotFound(format!("stopped merge queue {id}")))
+        }
+    }
+
+    /// Removes a branch from its queue's list, once it is finished or the queue is stopped.
+    pub fn remove_merge_entry(&self, entry: i64) -> Result<()> {
+        let changed = self.conn.execute(
+            &format!(
+                "DELETE FROM merge_queue_entries WHERE id = ?1
+                     AND (NOT {UNFINISHED}
+                          OR queue_id IN (SELECT id FROM merge_queues WHERE stopped = 1))"
+            ),
+            params![entry],
+        )?;
+        one_entry(changed, entry)
+    }
+
     fn queues_where(&self, rest: &str) -> Result<Vec<MergeQueue>> {
         let sql = format!("SELECT {QUEUE_COLUMNS} FROM merge_queues {rest}");
         let mut stmt = self.conn.prepare(&sql)?;
@@ -453,6 +492,36 @@ mod tests {
         s.set_merge_queue_stopped(&q, false).expect("start");
         assert_eq!(s.unfinished_merge_queues().expect("read").len(), 1);
         assert!(s.set_merge_queue_stopped("gone", true).is_err());
+    }
+
+    #[test]
+    fn only_finished_branches_and_stopped_queues_are_removed_and_each_change_is_marked() {
+        let s = Store::open_in_memory().expect("store");
+        let mut marks = vec![s.merge_queues_mark().expect("mark")];
+        let mut changed = |s: &Store| {
+            let mark = s.merge_queues_mark().expect("mark");
+            assert!(!marks.contains(&mark), "{mark}");
+            marks.push(mark);
+        };
+        let q = s.save_merge_queue(&settings()).expect("save");
+        changed(&s);
+        let done = s.enqueue_merge(&q, "done", "aaa").expect("join");
+        let waits = s.enqueue_merge(&q, "waits", "bbb").expect("join");
+        changed(&s);
+        s.finish_unmoved(done, MergeState::Conflict, "ccc", None, "CONFLICT")
+            .expect("aside");
+        changed(&s);
+        assert!(s.remove_merge_entry(waits).is_err());
+        assert!(s.remove_merge_queue(&q).is_err());
+        s.remove_merge_entry(done).expect("finished");
+        changed(&s);
+        s.set_merge_queue_stopped(&q, true).expect("stop");
+        changed(&s);
+        s.remove_merge_entry(waits).expect("stopped");
+        s.enqueue_merge(&q, "again", "ddd").expect("join");
+        s.remove_merge_queue(&q).expect("stopped queue");
+        assert!(s.merge_queues().expect("list").is_empty());
+        assert!(s.merge_entries(&q).expect("entries").is_empty());
     }
 
     #[test]

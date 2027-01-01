@@ -882,8 +882,9 @@ Thread** closes the thread, which offers **Remove** as usual.
 
 The merge queue collects finished branches in one branch of yours, and lets in only those whose
 merge passes your tests. Add a branch with **Add to Merge Queue** in a worktree thread's menu or
-in a closed sub-agent's inspector, or with **Queue** in the Changes panel. A branch whose
-worktree has uncommitted changes, or an agent at work, is refused.
+in the inspector of an idle sub-agent with a worktree of its own, or with **Queue** in the Changes
+panel. A branch whose worktree has uncommitted changes, or an agent at work, is refused. When the
+project has more than one queue, the app asks which one.
 
 The first branch of a project opens **Merge Queue Settings**:
 
@@ -905,11 +906,18 @@ set aside because of a conflict, failed tests or the time limit. Open a row to r
 output. A branch set aside does not hold up the next one; add it again once it is fixed.
 **Stop** ends the tests that run now, and their branch keeps its place; a stopped queue stays
 stopped, also after a restart, until you press **Start**. Any other queue goes on by itself when
-the app starts again, and no branch is merged twice.
+the app starts again, and no branch is merged twice. A queue that could not go on says why, and can
+be started again or stopped. The bin beside a branch takes it off the list once it is finished or
+the queue is stopped, and **Remove…** forgets a stopped queue; neither deletes a branch.
 
-The collecting branch moves only after the tests pass. If you check it out meanwhile, it is left
-alone and the list says so. The queue runs no hooks, and deletes no branch and no worktree of
-yours.
+The collecting branch moves only after the tests pass, and never while it is checked out: switch
+that checkout to another branch, then start the queue again. For the moment it moves, the queue
+holds it in a worktree entry of its own, so git refuses to check it out ("already used by
+worktree"). If git is at work in a checkout, the queue waits for up to a minute, then stops and
+names the lock file it found; it deletes no lock itself. One gap remains: a checkout already under
+way that stalls for more than half a second just before or just after it holds `index.lock` can
+end up with the files of the commit before. The queue runs no hooks, and deletes no branch and no
+worktree of yours.
 
 ### Messages from sub-agents
 

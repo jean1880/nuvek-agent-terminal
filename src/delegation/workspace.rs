@@ -41,7 +41,7 @@ fn untrusted(message: impl Into<String>) -> ToolError {
 
 /// Returns the branch a worker's lease is on.
 fn lease_branch(worker: &WorkerId) -> String {
-    format!("agent-terminal/{worker}")
+    worktree::worker_branch(worker.as_str())
 }
 
 /// Returns whether `path` reaches no symlink.

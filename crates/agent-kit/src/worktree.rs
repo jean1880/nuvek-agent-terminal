@@ -11,6 +11,11 @@ pub struct WorktreeInfo {
     pub base: Option<String>,
 }
 
+/// Returns the branch a delegated worker's own worktree is on.
+pub fn worker_branch(worker: &str) -> String {
+    format!("agent-terminal/{worker}")
+}
+
 /// A branch name as a directory name.
 pub fn branch_dir_name(branch: &str) -> String {
     branch.trim().replace('/', "-")

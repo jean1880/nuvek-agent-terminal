@@ -3,8 +3,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-const LOADED: [&str; 3] = ["CLAUDE.md", ".mcp.json", ".claude"];
-const LOADED_FILES: usize = 2;
+const LOADED: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", ".mcp.json", ".claude"];
+const LOADED_FILES: usize = 3;
 
 static HELD: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
 
@@ -115,7 +115,7 @@ mod tests {
         std::fs::write(folder.join("CLAUDE.md"), "mine").expect("file");
         std::fs::create_dir(folder.join(".claude")).expect("dir");
         let names = Names::hold(&folder).expect("names");
-        assert_eq!(names.all().len(), 3);
+        assert_eq!(names.all().len(), LOADED.len());
         std::fs::remove_dir(folder.join(".mcp.json")).expect("gone");
         std::fs::write(folder.join(".mcp.json"), "{}").expect("made meanwhile");
         drop(names);

@@ -399,7 +399,7 @@ fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
             pump_until(ctx, 10, || place.copies() == 0),
             "the copy outlived the agent"
         );
-        for name in ["CLAUDE.md", ".claude", ".mcp.json"] {
+        for name in ["CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json"] {
             let gone = || !project.join(name).exists();
             assert!(pump_until(ctx, 10, gone), "{name} outlived the agent");
         }

@@ -246,6 +246,7 @@ fn a_locked_command_makes_and_changes_nothing_claude_loads_by_itself() {
     assert!(out.status.success(), "{}", said(&out));
     let scripts = [
         "echo x > CLAUDE.md",
+        "echo x > CLAUDE.local.md",
         "mkdir -p .claude && echo '{}' > .claude/settings.json",
         "echo '{}' > .claude/settings.local.json",
         "echo '{}' > .mcp.json",
@@ -259,16 +260,16 @@ fn a_locked_command_makes_and_changes_nothing_claude_loads_by_itself() {
             assert!(!out.status.success(), "{there} {script}: {}", said(&out));
         }
         let out = home.free(&home.project, "rm -rf new new.md; git status --short");
-        let made = [" CLAUDE.md", " .claude", " .mcp.json"];
+        let made = [" CLAUDE.md", " CLAUDE.local.md", " .claude", " .mcp.json"];
         if !there {
             assert!(!made.iter().any(|name| said(&out).contains(name)));
         }
         home.names.lock().unwrap().clear();
-        for name in ["CLAUDE.md", ".claude", ".mcp.json"] {
+        for name in ["CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json"] {
             let now = home.project.join(name).exists();
             assert_eq!(now, there, "{name}");
         }
-        for script in &scripts[..4] {
+        for script in &scripts[..5] {
             let out = home.free(&home.project, script);
             assert!(out.status.success(), "the control: {}", said(&out));
         }

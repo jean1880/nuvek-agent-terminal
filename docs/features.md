@@ -301,9 +301,10 @@ starts a Claude thread's agent inside limits the system enforces. They hold for 
 including one you approved. It needs `bubblewrap` and applies when a thread's agent next starts.
 
 - **Writing:** only the project folder and its own session records. Package caches can be used,
-  but what is added to them is dropped when the agent stops. `CLAUDE.md`, `.claude` and `.mcp.json`
-  at the top of the project are read-only, because Claude loads them by itself in the next
-  session. Where one is missing, an empty folder holds its place until the agent stops.
+  but what is added to them is dropped when the agent stops. `CLAUDE.md`,
+  `CLAUDE.local.md`, `.claude` and `.mcp.json` at the top of the project are read-only, because
+  Claude loads them by itself in the next session. Where one is missing, an empty folder holds its
+  place until the agent stops.
 - **Git:** `git status`, `diff` and `log` work. The repository itself is read-only, so commits,
   branches and stashes are made outside the lock: commit in the **Changes** panel. Files in the
   project that git's settings name (a hooks folder such as `.husky`, an included settings file, a
@@ -325,9 +326,9 @@ including one you approved. It needs `bubblewrap` and applies when a thread's ag
   write to, the agent does not start at all. A bare repository cannot be locked.
 - **What it does not stop:** sending what the agent reads to any site on port 443, sending UDP,
   and reading Claude's own sign-in, which also opens the connectors of your Claude account. Files
-  the agent leaves in the project, such as a `Makefile`, an `.envrc`, editor settings, other
-  instruction files or a new repository, take effect later with your rights, outside the lock:
-  look at the changes before you run anything. A service's socket that appears in the project
+  the agent leaves in the project, such as a `Makefile`, an `.envrc`, editor settings, an
+  `AGENTS.md`, instruction files in subfolders or a new repository, take effect later with your
+  rights, outside the lock: look at the changes before you run anything. A service's socket that appears in the project
   after the start can be reached, unless the kernel's Landlock has a rule for sockets.
 - **What does not work in it:** sub-agents in other apps, commits and `git push`, tool servers
   from your own Claude configuration, installed plugins, and hooks that need another port or write

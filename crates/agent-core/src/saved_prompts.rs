@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +74,15 @@ pub fn validate_folder(folder: &str) -> Result<(), String> {
     if !Path::new(folder).is_absolute() {
         return Err("The folder must be an absolute path".to_owned());
     }
+    if climbs(Path::new(folder)) {
+        return Err("The folder cannot contain ..".to_owned());
+    }
     Ok(())
+}
+
+/// Returns whether a path has a `..` part.
+fn climbs(path: &Path) -> bool {
+    path.components().any(|part| part == Component::ParentDir)
 }
 
 /// Returns each prompt's problem, in order.
@@ -226,7 +234,7 @@ pub fn copy_name(prompts: &[SavedPrompt], name: &str) -> String {
 
 /// Returns whether a prompt limited to a folder is offered in a directory.
 pub fn scope_matches(folder: &Path, dir: &Path) -> bool {
-    folder.is_absolute() && dir.starts_with(folder)
+    folder.is_absolute() && !climbs(folder) && !climbs(dir) && dir.starts_with(folder)
 }
 
 /// Returns the prompts offered in a directory, in typeahead order.
@@ -890,6 +898,34 @@ mod tests {
         assert!(!matches("/a/bc"));
         assert!(!matches("/a"));
         assert!(!scope_matches(Path::new("a/b"), Path::new("a/b")));
+    }
+
+    #[test]
+    fn a_folder_that_climbs_is_refused_and_is_never_inside_another() {
+        let climbing: &[&str] = if cfg!(windows) {
+            &[r"C:\repo\..\outside", "C:/repo/../outside", r"C:\repo/.."]
+        } else {
+            &["/repo/../outside", "/repo/.."]
+        };
+        let repo = absolute("/repo");
+        for folder in climbing {
+            let why = validate_folder(folder).expect_err(folder);
+            assert!(why.contains(".."), "{why}");
+            assert!(!scope_matches(Path::new(&repo), Path::new(folder)));
+            assert!(!scope_matches(Path::new(folder), Path::new(folder)));
+        }
+        assert_eq!(validate_folder(&absolute("/repo/..x")), Ok(()));
+    }
+
+    #[test]
+    fn a_stored_prompt_whose_folder_climbs_still_loads_and_is_reported() {
+        let stored: Vec<SavedPrompt> = serde_json::from_str(
+            r#"[{"name":"old","body":"b","folder":"/repo/../outside"},{"name":"ok","body":"b"}]"#,
+        )
+        .unwrap();
+        assert_eq!(stored[0].folder.as_deref(), Some("/repo/../outside"));
+        let found = problems(&stored, builtins(), same);
+        assert!(found[0].is_some() && found[1].is_none(), "{found:?}");
     }
 
     #[test]

@@ -1,11 +1,12 @@
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const LOADED: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", ".mcp.json", ".claude"];
+const OUR_MODE: u32 = 0o1700;
 const MOST_TRIES: usize = 100;
 const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 
@@ -29,6 +30,11 @@ fn flock(folder: &File, how: libc::c_int) -> std::io::Result<()> {
         return Ok(());
     }
     Err(std::io::Error::last_os_error())
+}
+
+/// Makes an empty folder with a mode that shows it is a placeholder.
+fn make(path: &Path) -> std::io::Result<()> {
+    DirBuilder::new().mode(OUR_MODE).create(path)
 }
 
 /// Returns what is at a path itself, if anything is.
@@ -67,14 +73,22 @@ impl Held {
         Ok(held.in_place()?.then_some(held))
     }
 
+    /// Returns whether the folder was made to hold a name.
+    fn is_ours(&self) -> std::io::Result<bool> {
+        Ok(self.folder.metadata()?.mode() & 0o1777 == OUR_MODE)
+    }
+
     /// Returns whether the path still names the folder that is open.
     fn in_place(&self) -> std::io::Result<bool> {
         let ours = self.folder.metadata()?;
         Ok(at(&self.path)?.is_some_and(|m| (m.dev(), m.ino()) == (ours.dev(), ours.ino())))
     }
 
-    /// Removes the folder if it is empty, still in place and held by nobody else.
+    /// Removes a placeholder that is empty, still in place and held by nobody else.
     fn let_go(&self) -> std::io::Result<()> {
+        if !self.is_ours()? {
+            return Ok(());
+        }
         flock(&self.folder, libc::LOCK_UN)?;
         flock(&self.folder, libc::LOCK_EX)?;
         if self.in_place()? {
@@ -114,7 +128,7 @@ impl Names {
                 }
                 Some(meta) if !meta.is_dir() => return Ok(()),
                 Some(_) => {}
-                None => match std::fs::create_dir(path) {
+                None => match make(path) {
                     Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(failed(e)),
                     _ => {}
                 },
@@ -265,10 +279,27 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_left_by_a_crash_is_taken_over() {
+    fn an_empty_folder_of_the_user_is_kept() {
         let (_tmp, folder) = project();
         for name in LOADED {
             std::fs::create_dir(folder.join(name)).expect("dir");
+        }
+        drop(Names::hold(&folder).expect("names"));
+        for name in LOADED {
+            assert!(folder.join(name).is_dir(), "{name}");
+        }
+        std::os::unix::fs::symlink("x", folder.join("link")).expect("link");
+        std::fs::remove_dir(folder.join(".claude")).expect("gone");
+        std::fs::rename(folder.join("link"), folder.join(".claude")).expect("link");
+        assert!(Names::hold(&folder).is_err());
+        assert!(folder.join("CLAUDE.md").is_dir(), "a failed start keeps it");
+    }
+
+    #[test]
+    fn a_folder_left_by_a_crash_is_taken_over() {
+        let (_tmp, folder) = project();
+        for name in LOADED {
+            make(&folder.join(name)).expect("dir");
         }
         drop(Names::hold(&folder).expect("names"));
         assert_eq!(std::fs::read_dir(&folder).expect("dir").count(), 0);

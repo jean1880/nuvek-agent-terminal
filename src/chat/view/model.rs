@@ -1031,8 +1031,10 @@ impl Transcript {
     pub fn remove_item(&mut self, id: &str) -> Vec<Change> {
         self.cuts.remove(id);
         if let Some(item) = self.items.remove(id) {
-            if matches!(&item.body, Body::User { queued: true, .. }) {
-                self.queued_count = self.queued_count.saturating_sub(1);
+            if matches!(&item.body, Body::User { queued: true, .. })
+                && is_pinned(&self.order, self.queued_count, id)
+            {
+                self.queued_count -= 1;
             }
             self.take_from_order(id);
             vec![Change::Removed(id.to_owned())]
@@ -2276,8 +2278,10 @@ impl Transcript {
                                 == Some(true);
                         if *queued != is_queued {
                             if *queued {
-                                self.queued_count = self.queued_count.saturating_sub(1);
-                            } else {
+                                if is_pinned(&self.order, self.queued_count, &id) {
+                                    self.queued_count -= 1;
+                                }
+                            } else if !kept_in_place(input.as_ref()) {
                                 self.queued_count += 1;
                             }
                             *queued = is_queued;
@@ -3062,6 +3066,16 @@ fn add_images(held: &mut Vec<AttachmentRef>, refs: &[AttachmentRef]) -> bool {
         }
     }
     held.len() != before
+}
+
+/// Whether a message that waits stays at its place in the thread.
+fn kept_in_place(input: Option<&Value>) -> bool {
+    input.is_some_and(|input| input["kept"] == true)
+}
+
+/// Whether the row `id` is one of the `queued` rows pinned to the end of `order`.
+fn is_pinned(order: &[ItemId], queued: usize, id: &str) -> bool {
+    order.iter().rev().take(queued).any(|row| row == id)
 }
 
 /// Returns whether a user message is the prompt a busy switch sent for the user.
@@ -6730,6 +6744,29 @@ mod tests {
 
         t.apply(&started("t3", ItemKind::FileRead, None), Driver::Agy);
         assert_eq!(t.order(), ["u1", "t1", "t2", "r1", "a1", "q1", "t3", "q2"]);
+    }
+
+    #[test]
+    fn a_message_that_waits_again_keeps_its_place() {
+        let mut t = Transcript::new();
+        let message = |id: &str, title: &str, input: Option<Value>| {
+            Envelope::item_started(id, ItemKind::UserMessage, title, input, None)
+        };
+        let kept = || message("u1", "queued", Some(json!({"queued": true, "kept": true})));
+        t.apply(&message("u1", "", None), Driver::Codex);
+        t.apply(&kept(), Driver::Codex);
+        t.apply(&started("t1", ItemKind::FileRead, None), Driver::Codex);
+        let pinned = message("q1", "queued", Some(json!({"queued": true})));
+        t.apply(&pinned, Driver::Codex);
+        t.apply(&started("t2", ItemKind::FileRead, None), Driver::Codex);
+        assert_eq!(t.order(), ["u1", "t1", "t2", "q1"]);
+        t.apply(&message("u1", "", None), Driver::Codex);
+        t.apply(&started("t3", ItemKind::FileRead, None), Driver::Codex);
+        assert_eq!(t.order(), ["u1", "t1", "t2", "t3", "q1"]);
+        t.apply(&kept(), Driver::Codex);
+        t.remove_item("u1");
+        t.apply(&started("t4", ItemKind::FileRead, None), Driver::Codex);
+        assert_eq!(t.order(), ["t1", "t2", "t3", "t4", "q1"]);
     }
 
     #[test]

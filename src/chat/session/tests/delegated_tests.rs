@@ -1636,6 +1636,25 @@ fn a_child_turn_model_change_and_usage_never_touch_the_root() {
     });
 }
 
+/// Checks that a child's message its process never got goes once with the next process.
+#[test]
+fn a_message_a_child_never_got_goes_once_with_its_next_process() {
+    in_loop(|ctx| {
+        let child = codex_child(Mode::Ask, TestGate::defer(false), |_| {});
+        child.session.send_prompt("success");
+        let generation = child.session.inner.generation.get();
+        child.session.inner.on_exit(generation, Some(1));
+        assert!(!child.session.status().alive);
+        assert_eq!(child.session.inner.queued_prompts.borrow().len(), 1);
+        child.session.rebind_start();
+        assert!(pump_until(ctx, 10, || !child.sent("turn/start").is_empty()));
+        assert!(pump_until(ctx, 10, || !child.session.status().running_turn));
+        assert_eq!(child.sent("turn/start").len(), 1);
+        assert!(child.session.inner.queued_prompts.borrow().is_empty());
+        child.session.shutdown(false);
+    });
+}
+
 /// One watch per generation, kept until that generation is seen to exit.
 #[test]
 fn every_generation_keeps_its_exit_watch_until_it_has_exited() {

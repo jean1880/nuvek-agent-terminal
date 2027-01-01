@@ -899,6 +899,8 @@ The first branch of a project opens **Merge Queue Settings**:
   cannot see otherwise. A folder with a socket directly in it is refused, because tests could
   talk to the program behind it even though they cannot write. Sockets deeper inside are not
   looked for: do not name a folder that holds one, such as a Docker socket, at any depth.
+- **Resolve conflicts with**: off, or the agent that tries to resolve conflicts (see
+  [below](#conflicts-an-agent-resolves)).
 
 The tests run in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap),
 without network access: tests that need the network, Git LFS files or submodules will fail.
@@ -923,6 +925,45 @@ collecting branch just before it moves, and that checkout stalls for more than h
 before it takes `index.lock` or after it lets go of it, the queue cannot see it. The checkout then
 ends up on the new commit with the files of the one before. The queue runs no hooks, and deletes no branch and no
 worktree of yours.
+
+##### Conflicts an agent resolves
+
+With an agent chosen under **Resolve conflicts with**, a branch that conflicts is not set aside at
+once. The same goes for a branch that merges cleanly but fails the tests, if they fail again on a
+second run and pass on each side alone. The choices are the agents you made available for
+delegation, except Codex, which reads files only by running commands.
+
+The agent works as a sub-agent in a thread of its own, called "Merge queue: … into …", and uses
+that agent's quota. It starts in a new worktree that holds the merge with its conflicts marked, and
+is told both sides, the tasks they were given as far as the app knows them, and the files that
+conflict. It may edit files there and nothing else. If it asks for something only you can answer
+or allow, or is not done after 30 minutes, it is stopped. The queue waits for it. The worktree and
+its branch `agent-terminal/…` stay when the agent changed something; remove them as you would any
+sub-agent's.
+
+The queue makes the merge commit from the files itself, and refuses an answer that:
+
+- leaves a conflict mark, changes nothing, or changes a file neither side changed;
+- removes, changes or adds a line in a test of either side, or hides one (an `#[ignore]`, a
+  `#[cfg]`, a comment around it). Tests are files that are tests by their name or folder, and the
+  `#[test]` and `#[cfg(test)]` items in Rust files;
+- fails the tests twice in the sandbox.
+
+After a refusal a second agent is told the reason and tries once more. Two tries are the limit: a
+first refusal is often a slip that the reason mends, and a third would mostly cost quota. Then the
+branch is set aside. Open its row to read the reason and what the agent changed in files with
+tests, which is also shown for an answer that was merged. If the tests also fail on one side alone,
+the answer is not blamed and not tried again, but it is not merged either: mend that side first. If
+both sides changed the same lines of a test, no agent is asked, because only you can say which are
+right. A try cut short by **Stop** or by closing the app counts as one.
+
+The check cannot see everything. Read what an agent resolved before you release it, above all:
+
+- code that behaves differently when it is tested;
+- settings of the test runner, or a manifest such as `Cargo.toml`, in a file one side changed;
+- tests written inside source files of languages other than Rust, and Rust doctests.
+
+It is also strict: an answer that rightly adapts a test to the other side is refused.
 
 ### Messages from sub-agents
 

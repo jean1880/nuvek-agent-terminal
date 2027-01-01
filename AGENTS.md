@@ -218,7 +218,8 @@ Architectural mandates, standards, and workflows for this codebase.
     Squash and commit or Rebase and merge: the read-only `preflight`/`preflight_branch`, the one
     `commands_for` list the preview shows and the merge runs, and the abort-only
     `merge_with_method`), `merge_queue` (finished branches merged one at a time
-    behind the project's tests), `github` (a branch's pull-request state, the compare URL, the unforced push; it also gives
+    behind the project's tests, and the answers of agents to their conflicts), `github` (a branch's
+    pull-request state, the compare URL, the unforced push; it also gives
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
@@ -302,7 +303,9 @@ Architectural mandates, standards, and workflows for this codebase.
     `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
     upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
     inbox reads through. Schema v15 (`store/schema_v15.rs`) adds `merge_queues` and
-    `merge_queue_entries` (`store/merge_queue.rs`). Schema v11 adds `threads.pin_rank` and the
+    `merge_queue_entries` (`store/merge_queue.rs`), and schema v16 (`store/schema_v16.rs`) their
+    columns for the agent that resolves conflicts (`resolver`, `resolve_*`, `resolving`). Schema v11
+    adds `threads.pin_rank` and the
     `thread_tags`, `search_items`, `search_state`, `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
@@ -814,6 +817,22 @@ Architectural mandates, standards, and workflows for this codebase.
   recovered or read then shows why. A branch is checked for work going on or not committed when it
   is asked for and again right before it joins. No wait holds a window: what is said afterwards
   goes to the window if it is open still, or else to another open one.
+- **An agent's answer to a conflict is files, never a commit or a word**: off unless the user chose
+  an agent for the queue (`MergeQueueSettings::resolver`). `merge_queue/resolve.rs` asks a
+  `Resolver` for a conflict, or for failures that both sides do not have alone, at most
+  `RESOLVE_TRIES` times, each counted in the store before the agent starts, so a crash spends the
+  try and never starts a second agent for it. The app's resolver (`delegation/queue_agent.rs`) starts
+  an ordinary sub-agent with `accept_edits` and the `edit` capability only, under a root thread
+  without a process, in a lease laid out without hooks or filters
+  (`workspace::create_lease_without_hooks`, `merge_queue::lay_out`); an open request, a time limit,
+  Stop or the app's end stops it, and nothing waits for a user. Codex is not offered: it reads only
+  through commands. `merge_queue/answer.rs` reads the worktree into a tree with the queue's own git
+  directory, and the queue makes the merge commit. `kept_tests.rs` is the rule for tests, which
+  trusts nothing the agent says: the lines of test files and of Rust's test items must be those git
+  itself merges, with both additions at a conflict, and nothing may be added that hides them. When
+  both sides changed the same test lines no agent is asked. A kept answer is tested in the same
+  sandbox as any merge and lands by the same `land`; a red tree never lands, also when a side alone
+  is as red. `resolve_tests` and `queue_agent_tests` prove these.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

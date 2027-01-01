@@ -216,6 +216,9 @@ fn reduce_history<'a>(
 ) {
     for (driver, env) in envs {
         model.apply(env, driver.unwrap_or(current));
+        if let Some(driver) = driver {
+            activity.set_agent(driver);
+        }
         activity.apply_root(env, None);
     }
     if !alive && model.settle_stale() {
@@ -1083,6 +1086,7 @@ impl Inner {
         for id in model::begun(env, driver) {
             self.activity_panel.tell(activity_panel::News::Began(id));
         }
+        self.activity.borrow_mut().set_agent(driver);
         self.activity
             .borrow_mut()
             .apply_root(env, Some(activity_map::now_ms()));
@@ -2552,6 +2556,7 @@ pub(crate) mod tests {
             Body::Tool(model::Tool {
                 kind: agent_core::event::ItemKind::Command,
                 native: "command_execution".into(),
+                driver: None,
                 title: "cargo test".into(),
                 input: None,
                 input_text: String::new(),

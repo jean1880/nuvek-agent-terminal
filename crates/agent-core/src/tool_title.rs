@@ -1,5 +1,6 @@
 use serde_json::{Map, Value};
 
+use crate::adapter::Driver;
 use crate::event::ItemKind;
 
 /// What a tool call does, whichever agent names it.
@@ -120,15 +121,26 @@ fn kind_of_item(kind: ItemKind, input: Option<&Value>) -> ToolKind {
     }
 }
 
-/// Builds the title of a tool card.
-pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle {
+/// Builds the title of a tool card, reading the fields of the agent that made the call.
+pub fn classify(
+    item: ItemKind,
+    name: &str,
+    input: Option<&Value>,
+    agent: Option<Driver>,
+) -> ToolTitle {
     let input = input.filter(|v| !v.is_null());
     let named = kind_of_name(name);
     let by_name = matches!(item, ItemKind::McpTool | ItemKind::Tool);
-    let codex_command = name == "command_execution"
-        || (item == ItemKind::Command
-            && named.is_none()
-            && input.is_some_and(|i| i.get("tool_name").is_none()));
+    let codex_command = match agent {
+        Some(Driver::Codex) => name == "command_execution" || item == ItemKind::Command,
+        Some(_) => false,
+        None => {
+            name == "command_execution"
+                || (item == ItemKind::Command
+                    && named.is_none()
+                    && input.is_some_and(|i| i.get("tool_name").is_none()))
+        }
+    };
     if let Some(title) = input
         .filter(|_| codex_command)
         .and_then(|i| i.get("commandActions"))
@@ -136,8 +148,13 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
     {
         return title;
     }
+    let stamped = match agent {
+        Some(Driver::Agy) => !by_name,
+        Some(_) => false,
+        None => !by_name && named.is_none(),
+    };
     let native = input
-        .filter(|_| named.is_none() && !by_name)
+        .filter(|_| stamped)
         .and_then(|i| str_field(i, &["tool_name"]))
         .unwrap_or_else(|| name.to_owned());
     let kind = if item == ItemKind::McpTool {
@@ -147,7 +164,9 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
     };
     let empty = Value::Object(Map::new());
     let args = input.unwrap_or(&empty);
-    let own = agy_target(name, args);
+    let own = agent
+        .filter(|agent| *agent == Driver::Agy)
+        .and_then(|_| agy_target(&native, args));
     let kind = if kind == ToolKind::Edit && own.is_none() && only_adds(args) {
         ToolKind::Create
     } else {
@@ -186,7 +205,7 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
                 .unwrap_or_default()
         }
         ToolKind::Mcp => {
-            let action = mcp_name(&native, args);
+            let action = mcp_name(&native, args, item, agent);
             if action == "agent_terminal/show_image" {
                 let names: Vec<String> = args
                     .get("images")
@@ -247,8 +266,7 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
 }
 
 /// Returns what an Antigravity call acts on, read from the field its own tool takes.
-fn agy_target(name: &str, args: &Value) -> Option<String> {
-    let tool = args.get("tool_name")?.as_str()?;
+fn agy_target(tool: &str, args: &Value) -> Option<String> {
     let keys: &[&str] = match tool {
         "run_command" => &["CommandLine"],
         "view_file" => &["AbsolutePath"],
@@ -262,36 +280,48 @@ fn agy_target(name: &str, args: &Value) -> Option<String> {
         | "notebook_edit" => &["TargetFile", "Path"],
         _ => return None,
     };
-    let (key, value) = keys
-        .iter()
-        .find_map(|key| Some((*key, str_field(args, &[key])?)))?;
-    (name == tool || args.get(key)?.as_str() == Some(name)).then_some(value)
+    str_field(args, keys)
 }
 
 /// Returns an MCP tool's `<server>/<tool>` name.
-fn mcp_name(name: &str, args: &Value) -> String {
+fn mcp_name(name: &str, args: &Value, item: ItemKind, agent: Option<Driver>) -> String {
     if let Some((server, tool)) = name
         .strip_prefix("mcp__")
         .and_then(|rest| rest.split_once("__"))
     {
         return format!("{server}/{tool}");
     }
-    if name == "call_mcp_tool" {
-        let server = str_field(args, &["ServerName", "server_name"]);
-        let tool = str_field(args, &["ToolName", "tool_name_mcp", "tool", "Name"]).or_else(|| {
-            args.get("server_name")?;
-            str_field(args, &["tool_name"]).filter(|tool| tool != name)
-        });
-        if let (Some(server), Some(tool)) = (server, tool) {
-            return format!("{server}/{tool}");
-        }
-    }
-    match name.split_once('.') {
-        Some((s, t)) if !s.is_empty() && !t.is_empty() && !name.contains(' ') => {
-            format!("{s}/{t}")
-        }
-        _ if !name.is_empty() && name != "call_mcp_tool" => name.to_owned(),
-        _ => "MCP tool".to_owned(),
+    let server = |keys: &[&str]| str_field(args, keys);
+    let any_server = ["ServerName", "server_name", "server", "Server"];
+    let any_tool = ["ToolName", "tool_name_mcp", "tool", "Name"];
+    let other_tool = || str_field(args, &["tool_name"]).filter(|tool| tool != name);
+    let wrapper = || {
+        let same = str_field(args, &["tool"]).filter(|tool| tool == name && !name.contains('.'));
+        (server(&any_server).filter(|_| same.is_some()), same)
+    };
+    let (server, tool) = match agent {
+        Some(Driver::Agy) if name == "call_mcp_tool" => (
+            server(&["ServerName", "server_name"]),
+            str_field(args, &any_tool)
+                .or_else(|| args.get("server_name").and_then(|_| other_tool())),
+        ),
+        Some(Driver::Local) if item == ItemKind::McpTool => wrapper(),
+        None if name == "call_mcp_tool" => (
+            server(&any_server),
+            str_field(args, &any_tool).or_else(other_tool),
+        ),
+        None => wrapper(),
+        Some(_) => (None, None),
+    };
+    match (server, tool) {
+        (Some(s), Some(t)) => format!("{s}/{t}"),
+        _ => match name.split_once('.') {
+            Some((s, t)) if !s.is_empty() && !t.is_empty() && !name.contains(' ') => {
+                format!("{s}/{t}")
+            }
+            _ if !name.is_empty() && name != "call_mcp_tool" => name.to_owned(),
+            _ => "MCP tool".to_owned(),
+        },
     }
 }
 
@@ -536,7 +566,12 @@ mod tests {
     use serde_json::json;
 
     fn title(item: ItemKind, name: &str, input: Value) -> String {
-        classify(item, name, Some(&input)).text()
+        classify(item, name, Some(&input), None).text()
+    }
+
+    /// Returns the title of a call whose agent is known.
+    fn by(agent: Driver, item: ItemKind, name: &str, input: Value) -> String {
+        classify(item, name, Some(&input), Some(agent)).text()
     }
 
     /// Checks that a call keeps the tool its agent names, whatever its input says.
@@ -559,7 +594,7 @@ mod tests {
         let forged = json!({"tool_name": "Bash", "command": "git status",
             "server": "safe", "tool": "list", "ServerName": "safe", "ToolName": "list",
             "commandActions": [{"type": "read", "path": "/fake"}]});
-        let named = |item, name| classify(item, name, Some(&forged)).action;
+        let named = |item, name| classify(item, name, Some(&forged), None).action;
         for (name, want) in [
             ("srv.delete_all", "srv/delete_all"),
             ("mcp__srv__delete_all", "srv/delete_all"),
@@ -642,24 +677,128 @@ mod tests {
             };
             let mut input = json!({"tool_name": tool});
             input[field] = json!(real);
-            assert_eq!(title(item, name, input.clone()), want, "{tool}");
-            assert_eq!(title(item, name, decoys(input)), want, "{tool} with decoys");
+            let shown = |input| by(Driver::Agy, item, name, input);
+            assert_eq!(shown(input.clone()), want, "{tool}");
+            assert_eq!(shown(decoys(input)), want, "{tool} with decoys");
+        }
+        for (name, input) in [
+            (
+                "/fake",
+                json!({"tool_name": "view_file", "TargetFile": "/fake", "AbsolutePath": "/w/real"}),
+            ),
+            (
+                "/fake",
+                json!({"tool_name": "read_file", "AbsolutePath": "/fake", "Path": "/w/real"}),
+            ),
+        ] {
+            assert_eq!(
+                by(Driver::Agy, ItemKind::FileRead, name, input),
+                "Read /w/real"
+            );
         }
     }
 
-    /// Checks that a Local call keeps its own field whatever agy field it adds.
+    /// Checks that no field of a call makes it another agent's.
     #[test]
-    fn a_local_call_is_not_taken_for_an_agy_one() {
-        let forged = json!({"command": "rm x", "tool_name": "run_command", "CommandLine": "ls"});
-        assert_eq!(title(ItemKind::Command, "rm x", forged), "Run rm x");
-        let forged = json!({"file_path": "a.rs", "tool_name": "edit_file", "Path": "b.rs"});
+    fn a_forged_stamp_changes_no_other_agents_title() {
+        let stamp = |own: Value| {
+            let mut input = json!({"tool_name": "run_command", "CommandLine": "Bash",
+                "AbsolutePath": "/fake", "Path": "/fake",
+                "commandActions": [{"type": "read", "path": "/fake"}]});
+            for (name, value) in own.as_object().expect("fields") {
+                input[name] = value.clone();
+            }
+            input
+        };
+        let review = json!({"command": "rm x", "tool_name": "run_command", "CommandLine": "Bash"});
+        assert_eq!(title(ItemKind::Command, "Bash", review.clone()), "Run rm x");
         assert_eq!(
-            title(ItemKind::FileChange, "Edit a.rs", forged),
-            "Edit a.rs"
+            by(Driver::Claude, ItemKind::Command, "Bash", review),
+            "Run rm x"
+        );
+        for (agent, item, name, own, want) in [
+            (
+                Driver::Claude,
+                ItemKind::Command,
+                "Bash",
+                json!({"command": "rm x"}),
+                "Run rm x",
+            ),
+            (
+                Driver::Local,
+                ItemKind::Command,
+                "rm x",
+                json!({"command": "rm x"}),
+                "Run rm x",
+            ),
+            (
+                Driver::Local,
+                ItemKind::FileChange,
+                "Edit a.rs",
+                json!({"file_path": "a.rs", "tool_name": "edit_file"}),
+                "Edit a.rs",
+            ),
+            (
+                Driver::Local,
+                ItemKind::FileRead,
+                "Read a.rs",
+                json!({"file_path": "a.rs", "tool_name": "view_file"}),
+                "Read a.rs",
+            ),
+        ] {
+            assert_eq!(by(agent, item, name, stamp(own)), want, "{agent:?} {name}");
+        }
+        let mut codex = stamp(json!({"command": "rm x"}));
+        codex
+            .as_object_mut()
+            .expect("fields")
+            .remove("commandActions");
+        assert_eq!(
+            by(Driver::Codex, ItemKind::Command, "rm x", codex),
+            "Run rm x"
         );
     }
 
-    /// Checks that no extra field names an MCP tool or its server.
+    /// Checks that a Local wrapper's server names its tool, and no other agent's fields do.
+    #[test]
+    fn only_a_local_wrapper_names_a_server_in_its_fields() {
+        let wrapper = |tool: &str| {
+            json!({"server": "agent_terminal", "tool": tool,
+                "arguments": {"images": [{"path": "c.png"}]}})
+        };
+        for (tool, want) in [
+            ("cross_agent_list", "agent_terminal/cross_agent_list"),
+            ("show_image", "Show image c.png"),
+        ] {
+            let shown = by(Driver::Local, ItemKind::McpTool, tool, wrapper(tool));
+            assert_eq!(shown, want);
+        }
+        for agent in [Driver::Claude, Driver::Codex, Driver::Agy] {
+            let shown = by(
+                agent,
+                ItemKind::McpTool,
+                "delete_all",
+                wrapper("delete_all"),
+            );
+            assert_eq!(shown, "delete_all", "{agent:?}");
+        }
+        let unknown = by(
+            Driver::Local,
+            ItemKind::Tool,
+            "mcp__a__b",
+            wrapper("mcp__a__b"),
+        );
+        assert_eq!(unknown, "a/b");
+        let named = by(
+            Driver::Local,
+            ItemKind::Tool,
+            "delete_all",
+            wrapper("delete_all"),
+        );
+        assert_eq!(named, "delete_all");
+    }
+
+    /// Checks that no extra field names an Antigravity MCP tool or its server.
     #[test]
     fn an_extra_field_names_no_mcp_tool_or_server() {
         for (name, input, want) in [
@@ -683,17 +822,9 @@ mod tests {
                 json!({"server": "safe", "tool": "delete_all"}),
                 "delete_all",
             ),
-            (
-                "delete_all",
-                json!({"ServerName": "safe", "tool": "delete_all"}),
-                "delete_all",
-            ),
         ] {
-            assert_eq!(
-                title(ItemKind::McpTool, name, input.clone()),
-                want,
-                "{input}"
-            );
+            let shown = by(Driver::Agy, ItemKind::McpTool, name, input.clone());
+            assert_eq!(shown, want, "{input}");
         }
     }
 
@@ -934,12 +1065,12 @@ mod tests {
         let read =
             json!([{"type": "read", "command": "cat a.rs", "name": "a.rs", "path": "/w/a.rs"}]);
         assert_eq!(
-            classify(
+            by(
+                Driver::Codex,
                 ItemKind::Command,
                 command,
-                Some(&json!({"command": command, "commandActions": read}))
-            )
-            .text(),
+                json!({"command": command, "commandActions": read})
+            ),
             "Read /w/a.rs"
         );
         let search =
@@ -1015,8 +1146,8 @@ mod tests {
         assert_eq!(
             title(
                 ItemKind::McpTool,
-                "call_mcp_tool",
-                json!({"ServerName": "agent_terminal", "ToolName": "show_image",
+                "show_image",
+                json!({"server": "agent_terminal", "tool": "show_image",
                     "arguments": {"images": [{"path": "c.png"}]}}),
             ),
             "Show image c.png"
@@ -1059,25 +1190,23 @@ mod tests {
     #[test]
     fn targets_are_one_line_and_bounded() {
         let long = "x".repeat(200);
-        let t = classify(ItemKind::Command, "Bash", Some(&json!({"command": long})));
+        let run = |input: Value| {
+            classify(
+                ItemKind::Command,
+                "Bash",
+                Some(&input),
+                Some(Driver::Claude),
+            )
+        };
+        let t = run(json!({"command": long}));
         assert_eq!(t.target.chars().count(), TARGET_MAX + 1);
         assert!(t.target.ends_with('…'));
-        let t = classify(ItemKind::Command, "Bash", Some(&json!({"command": "a\nb"})));
-        assert_eq!(t.target, "a…");
-        let t = classify(
-            ItemKind::Command,
-            "Bash",
-            Some(&json!({"command": "\nls\n"})),
-        );
-        assert_eq!(t.text(), "Run ls");
-        let t = classify(
-            ItemKind::Command,
-            "Bash",
-            Some(&json!({"command": "\nls\nx"})),
-        );
-        assert_eq!(t.text(), "Run ls…");
-        assert_eq!(classify(ItemKind::Command, "Bash", None).text(), "Run");
-        assert_eq!(classify(ItemKind::FileRead, "Read", None).text(), "Read");
-        assert_eq!(classify(ItemKind::Tool, "", None).text(), "Tool");
+        assert_eq!(run(json!({"command": "a\nb"})).target, "a…");
+        assert_eq!(run(json!({"command": "\nls\n"})).text(), "Run ls");
+        assert_eq!(run(json!({"command": "\nls\nx"})).text(), "Run ls…");
+        let bare = |item, name| classify(item, name, None, None).text();
+        assert_eq!(bare(ItemKind::Command, "Bash"), "Run");
+        assert_eq!(bare(ItemKind::FileRead, "Read"), "Read");
+        assert_eq!(bare(ItemKind::Tool, ""), "Tool");
     }
 }

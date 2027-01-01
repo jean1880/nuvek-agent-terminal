@@ -235,6 +235,7 @@ fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
 pub struct Tool {
     pub kind: ItemKind,
     pub native: String,
+    pub driver: Option<Driver>,
     pub title: String,
     pub input: Option<Value>,
     pub input_text: String,
@@ -1520,6 +1521,7 @@ impl Transcript {
                 images: Vec::new(),
                 kind: ItemKind::Subagent,
                 native: String::new(),
+                driver: None,
                 title: name.clone(),
                 input: Some(
                     serde_json::json!({ "agent": name, "prompt": task, "worker_state": state, "activity": activity, "delegation": worker.delegation }),
@@ -2227,6 +2229,7 @@ impl Transcript {
                     if let Body::Tool(tool) = &mut item.body {
                         if tool.kind == *kind && (tool.title != *title || tool.input != *input) {
                             tool.native = Tool::native_name(driver, *kind, title, input.as_ref());
+                            tool.driver = Some(driver);
                             tool.title.clone_from(title);
                             tool.input.clone_from(input);
                             out.push(Change::Updated(id.clone()));
@@ -2293,6 +2296,7 @@ impl Transcript {
                     _ => Body::Tool(Tool {
                         kind: *kind,
                         native: Tool::native_name(driver, *kind, title, input.as_ref()),
+                        driver: Some(driver),
                         title: title.clone(),
                         input: input.clone(),
                         input_text: String::new(),

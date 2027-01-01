@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
+use crate::adapter::Driver;
 use crate::delegation::mailbox::Direction;
 use crate::event::{Envelope, Event, ItemKind, ItemStatus, StreamKind, TurnState, WorkerState};
 use crate::tool_title::{classify, edit_paths, ToolKind};
@@ -321,6 +322,7 @@ enum ItemRef {
 
 #[derive(Debug, Default)]
 struct TrackFold {
+    agent: Option<Driver>,
     open_phase: Option<usize>,
     thinking: usize,
     items: HashMap<String, ItemRef>,
@@ -547,6 +549,11 @@ impl Activity {
         self.needs.iter().enumerate().filter(|(_, n)| n.open)
     }
 
+    /// Says which agent the main thread's next envelopes come from.
+    pub fn set_agent(&mut self, agent: Driver) {
+        self.folds[MAIN].agent = Some(agent);
+    }
+
     /// Applies one envelope of the main thread's stream.
     pub fn apply_root(&mut self, env: &Envelope, at: Option<u64>) {
         self.apply_on(MAIN, env, at);
@@ -608,6 +615,12 @@ impl Activity {
                 *slot = new;
                 moved = true;
             }
+        }
+        let driver = Driver::ALL
+            .into_iter()
+            .find(|d| Some(d.info().label) == w.agent);
+        if driver.is_some() {
+            self.folds[t].agent = driver;
         }
         let before = self.tracks[t].state;
         self.worker_state(t, w.state, at);
@@ -715,7 +728,14 @@ impl Activity {
             failures: 0,
             awaited: false,
         });
-        self.folds.push(TrackFold::default());
+        let agent = match origin {
+            TrackOrigin::Native => self.folds[parent].agent,
+            _ => None,
+        };
+        self.folds.push(TrackFold {
+            agent,
+            ..TrackFold::default()
+        });
         self.by_key.insert(key.to_owned(), id);
         self.close_phase(parent);
         self.push_row(parent, RowKind::Fork { child: id }, at);
@@ -822,6 +842,7 @@ impl Activity {
                     }
                     if let Some(d) = &w.delegation {
                         track.agent = Some(d.driver.info().label.to_owned());
+                        self.folds[t].agent = Some(d.driver);
                     }
                     if let Some(a) = &w.activity {
                         track.activity = Some(summary(a, 200));
@@ -995,7 +1016,7 @@ impl Activity {
                 self.folds[track].thinking += 1;
             }
             _ => {
-                let t = classify(kind, title, input);
+                let t = classify(kind, title, input, self.folds[stream].agent);
                 let sort = sort_of(t.kind, kind);
                 let target = target_of(t.kind, kind, &t.action, &t.target, input);
                 let collects = match &target {

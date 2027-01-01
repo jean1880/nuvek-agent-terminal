@@ -2269,6 +2269,7 @@ impl ToolCard {
             &tool.title,
             tool.input.as_ref(),
             &tool.input_text,
+            tool.driver,
         );
         self.title.set_text(&action_title);
         self.title
@@ -4133,6 +4134,7 @@ pub(crate) mod tests {
         Body::Tool(super::super::model::Tool {
             kind: agent_core::event::ItemKind::Command,
             native: "command_execution".into(),
+            driver: None,
             title: title.into(),
             input: None,
             input_text: String::new(),
@@ -4600,6 +4602,7 @@ pub(crate) mod tests {
                 images: Vec::new(),
                 kind: ItemKind::Command,
                 native: "Bash".into(),
+                driver: None,
                 title: "Bash".into(),
                 input: None,
                 input_text: r#"{"command":"seq 100"}"#.into(),
@@ -4697,6 +4700,7 @@ pub(crate) mod tests {
                 images: Vec::new(),
                 kind: ItemKind::Command,
                 native: "Bash".into(),
+                driver: None,
                 title: "Bash".into(),
                 input: Some(serde_json::json!({"command": "seq 100"})),
                 input_text: String::new(),
@@ -4760,6 +4764,7 @@ pub(crate) mod tests {
                 images: Vec::new(),
                 kind: ItemKind::FileChange,
                 native: "file_change".into(),
+                driver: None,
                 title: "a.rs (+1 more)".into(),
                 input: Some(serde_json::json!([
                     {"path":"a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"},

@@ -7478,12 +7478,13 @@ mod tests {
             })
             .expect("W0 commandExecution item");
         let (kind, title, input) = item_info(&item);
+        let codex = Some(crate::adapter::Driver::Codex);
         assert_eq!(
             input.as_ref().unwrap()["commandActions"],
             item["commandActions"]
         );
         assert_eq!(
-            crate::tool_title::classify(kind, &title, input.as_ref()).text(),
+            crate::tool_title::classify(kind, &title, input.as_ref(), codex).text(),
             "Run ls -la"
         );
         let mut read = item;
@@ -7491,7 +7492,7 @@ mod tests {
             json!([{"type": "read", "command": "cat a.rs", "name": "a.rs", "path": "/w/a.rs"}]);
         let (kind, title, input) = item_info(&read);
         assert_eq!(
-            crate::tool_title::classify(kind, &title, input.as_ref()).text(),
+            crate::tool_title::classify(kind, &title, input.as_ref(), codex).text(),
             "Read /w/a.rs"
         );
     }

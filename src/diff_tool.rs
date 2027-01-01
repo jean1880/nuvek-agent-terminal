@@ -277,8 +277,8 @@ mod tests {
         std::fs::write(
             &recorder,
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n",
-                log.display()
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{log}.part'; done\nmv '{log}.part' '{log}'\n",
+                log = log.display()
             ),
         )
         .expect("script");
@@ -459,7 +459,7 @@ mod tests {
         )
         .expect("open");
         let mut waited = 0;
-        while !f.log.exists() && waited < 100 {
+        while !f.log.exists() && waited < 600 {
             std::thread::sleep(std::time::Duration::from_millis(50));
             waited += 1;
         }

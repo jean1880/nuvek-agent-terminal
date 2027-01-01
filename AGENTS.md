@@ -1840,7 +1840,7 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   messages come in (`wake_rules`, `WAKE_SEEDS`); a run that breaks a rule (`simulator/rules.rs`) is
   printed with its seed and the fewest faults it needs. Never weaken a rule to pass: a known bug's seeds
   go on a named list with a `known_failure_` test.
-  For more seeds: `FAULT_SEEDS=5000 FAULT_FROM=1 make test-one T=fault_tests`.
+  Only its exact message is let through. For more seeds: `make test-faults N=5000 FROM=1`.
 
 ## 🛠️ Development Workflow
 

@@ -353,7 +353,10 @@ impl Machines {
                 agent_kit::remote::forget(&host.alias);
                 imp.schedule_config_save();
                 let this = Rc::clone(&this);
-                glib::idle_add_local_once(move || this.rebuild());
+                glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                    this.rebuild();
+                    glib::ControlFlow::Break
+                });
             }
         });
         row

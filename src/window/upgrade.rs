@@ -155,7 +155,8 @@ fn run(app: glib::WeakRef<adw::Application>, path: PathBuf, hold: Duration) {
 /// Upgrades the store at `path`, showing each step on the main thread.
 fn upgrade(path: &Path) -> agent_kit::store::Result<()> {
     Store::upgrade(path, |step| {
-        glib::MainContext::default().invoke(move || show(step));
+        glib::MainContext::default()
+            .invoke_with_priority(glib::Priority::DEFAULT, move || show(step));
     })
 }
 
@@ -236,6 +237,48 @@ mod tests {
         when_ready_at(&app, Some(path), open("current"));
         assert_eq!(opened.borrow().last(), Some(&"current"), "opened at once");
         assert!(!present_running(), "a current store shows no splash");
+    }
+
+    /// Checks that the upgrade's steps reach the splash while the main loop is never idle.
+    #[test]
+    #[ignore = "native GTK window; run alone in an isolated display"]
+    fn native_the_steps_are_shown_while_the_main_loop_is_busy() {
+        let ctx = crate::testutil::native_init();
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("agent-terminal").join("threads.db");
+        agent_kit::store::create_old_store(&path, 13);
+        let app = imp::test_support::test_app("org.test.UpgradeIdle", true);
+        let window = adw::ApplicationWindow::new(&*app);
+        let status = gtk4::Label::new(None);
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let heard = said.clone();
+        status.connect_label_notify(move |l| heard.borrow_mut().push(l.text().to_string()));
+        RUNNING.with(|r| {
+            *r.borrow_mut() = Some(Running {
+                window: window.clone(),
+                status,
+                then: Vec::new(),
+            });
+        });
+
+        let busy =
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, || glib::ControlFlow::Continue);
+        std::thread::spawn(move || upgrade(&path))
+            .join()
+            .expect("the upgrading thread")
+            .expect("upgrade");
+        let last = UpgradeStep::Saving.says();
+        assert!(
+            pump_until(&ctx, 5, || said.borrow().contains(&last)),
+            "{:?}",
+            said.borrow()
+        );
+        assert!(said
+            .borrow()
+            .contains(&UpgradeStep::Migrating { version: 14 }.says()));
+        busy.remove();
+        RUNNING.with(|r| r.borrow_mut().take());
+        window.destroy();
     }
 
     #[test]

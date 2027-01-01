@@ -30,6 +30,9 @@ class AgentReleaseTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.log = self.root / "npm.log"
+        user = patch.object(agent_release.os, "geteuid", return_value=1000)
+        user.start()
+        self.addCleanup(user.stop)
 
     def script(self, name, body):
         path = self.root / name

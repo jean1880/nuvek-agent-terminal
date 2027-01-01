@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use agent_core::adapter::{Driver, Mode};
 use agent_core::event::{Envelope, Event};
@@ -18,6 +19,8 @@ pub const ASKS_NOTICE: &str = "This thread asks before every command.";
 pub const ASKS_REFUSES_MODE: &str = "The system lock could not start for this thread, so it asks \
     before every command and that mode is not available. Fix what stopped the lock, or turn the \
     lock off in Settings, then start the agent again.";
+
+const AGREES_WITHIN: Duration = Duration::from_secs(60);
 
 static LOCK_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -80,12 +83,19 @@ pub(super) struct LockState {
     asks: Cell<bool>,
     refused: Cell<bool>,
     told: RefCell<Option<String>>,
+    patience: Cell<Option<Duration>>,
 }
 
 impl LockState {
     /// Returns whether the thread asks before every command because its lock could not start.
     pub(super) fn asks(&self) -> bool {
         self.asks.get()
+    }
+
+    /// Changes how long the agent has to agree to ask.
+    #[cfg(test)]
+    pub(super) fn set_patience(&self, span: Duration) {
+        self.patience.set(Some(span));
     }
 }
 
@@ -368,6 +378,29 @@ impl Inner {
     /// Returns whether the running process has yet to agree to ask before every command.
     pub(super) fn awaits_asking(&self) -> bool {
         self.lock.asks() && !self.adapter.borrow().handshake_answered()
+    }
+
+    /// Stops this start's agent if it has not agreed to ask in time.
+    pub(super) fn limit_asking(self: &Rc<Self>, generation: u64) {
+        let span = self.lock.patience.get().unwrap_or(AGREES_WITHIN);
+        let weak = Rc::downgrade(self);
+        let late = self.surroundings.clock.wait(span);
+        glib::spawn_future_local(async move {
+            late.await;
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.generation.get() != generation || !inner.awaits_asking() {
+                return;
+            }
+            warn!("the agent did not answer whether it asks before every command");
+            inner.give_up_on(
+                generation,
+                &format!(
+                    "The system lock could not start, and the agent did not agree within {} \
+                     seconds to ask before every command.",
+                    span.as_secs()
+                ),
+            );
+        });
     }
 
     /// Sends what waited for the agent to agree to ask, or stops an agent that did not agree.

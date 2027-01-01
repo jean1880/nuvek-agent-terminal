@@ -494,6 +494,43 @@ fn no_prompt_runs_when_the_agent_refuses_to_ask() {
 }
 
 #[test]
+fn an_agent_that_never_agrees_to_ask_is_stopped_and_the_prompt_kept() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let silent = "IFS= read -r first; cat > \"$D/late.log\"";
+        let (session, seen) = place.start(silent, Mode::Ask);
+        session.inner.lock.set_patience(Duration::from_secs(2));
+        session.send_prompt("run the tests");
+        assert!(pump_until(ctx, 20, || running(&session)), "never started");
+        let stopped = || !running(&session) && !session.status().alive;
+        assert!(pump_until(ctx, 10, stopped), "it waits for ever");
+        let told = seen
+            .borrow()
+            .iter()
+            .any(|e| format!("{:?}", e.event).contains("did not agree within 2 seconds"));
+        assert!(told, "{:?}", seen.borrow());
+        assert!(lines(place.project.join("late.log")).is_empty());
+        assert_eq!(session.inner.queued_prompts.borrow().len(), 1);
+        session.shutdown(false);
+    });
+}
+
+#[test]
+fn an_agent_that_agreed_to_ask_is_not_stopped_later() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let agent = answering(r#""subtype":"success","response":{}"#);
+        let (session, _seen) = place.start(&agent, Mode::Ask);
+        session.inner.lock.set_patience(Duration::from_secs(3));
+        assert!(pump_until(ctx, 20, || running(&session)), "never started");
+        assert!(!pump_until(ctx, 5, || !running(&session)), "it was stopped");
+        session.shutdown(false);
+    });
+}
+
+#[test]
 fn a_waiting_prompt_is_sent_once_after_a_refused_flag() {
     in_loop(|ctx| {
         let place = Place::new();

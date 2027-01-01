@@ -2287,7 +2287,12 @@ impl Inner {
     }
 
     /// Sends a held start's writes to its process or queues their messages again.
-    fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
+    fn flush_or_keep(
+        self: &Rc<Self>,
+        generation: u64,
+        writes: Vec<String>,
+        prompts: Vec<QueuedPrompt>,
+    ) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
         if !spawned {
@@ -2298,6 +2303,7 @@ impl Inner {
                 writes,
                 prompts,
             });
+            self.limit_asking(generation);
         } else {
             self.flush_start_writes(generation, writes);
         }

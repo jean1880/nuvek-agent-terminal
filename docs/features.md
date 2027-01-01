@@ -322,7 +322,8 @@ including one you approved. It needs `bubblewrap` and applies when a thread's ag
 - **Network:** port 443 on any site, and name lookup. A server on another port cannot be
   reached, including one a test starts on this computer.
 - **If the lock cannot start,** the thread says why and asks before every command, whatever
-  your rules allow. If Claude's own program is in the project or another folder a locked agent can
+  your rules allow. Your message waits until Claude has agreed to that; if it does not within a
+  minute, it is stopped and the message is kept. If Claude's own program is in the project or another folder a locked agent can
   write to, the agent does not start at all; the app's own model and account checks still run a
   program kept inside some project. A bare repository cannot be locked.
 - **What it does not stop:** sending what the agent reads to any site on port 443, sending UDP,

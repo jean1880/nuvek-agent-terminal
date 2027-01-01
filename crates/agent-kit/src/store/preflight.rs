@@ -214,9 +214,14 @@ fn effective_uid() -> Option<u32> {
     Some(crate::fsutil::effective_uid())
 }
 
-/// Returns the process's effective gid.
+/// Returns the process's effective gid, or `None` on macOS.
 fn effective_gid() -> Option<u32> {
-    Some(unsafe { libc::getegid() })
+    (!cfg!(target_os = "macos")).then(|| unsafe { libc::getegid() })
+}
+
+/// Returns whether users other than the owner can write to a folder of `mode` and group `gid`.
+fn others_can_write(mode: u32, gid: u32, own_gid: Option<u32>) -> bool {
+    mode & 0o002 != 0 || (mode & 0o020 != 0 && own_gid != Some(gid))
 }
 
 /// Returns the app's own canonical state directory, if it exists.
@@ -277,9 +282,7 @@ pub(crate) fn trust_dir(dir: &Path) -> Result<()> {
             dir.display()
         )));
     }
-    let own_group = effective_gid().is_some_and(|gid| gid == meta.gid());
-    let foreign_writers = meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && !own_group);
-    if foreign_writers && !is_app_dir(dir) {
+    if others_can_write(meta.mode(), meta.gid(), effective_gid()) && !is_app_dir(dir) {
         return Err(StoreError::Upgrade(format!(
             "the store directory {} is writable by other users; make it private (chmod go-w) or \
              move the store into the app's own state directory",
@@ -2167,7 +2170,17 @@ mod tests {
         };
         assert!(said("-u").is_some() && said("-g").is_some());
         assert_eq!(effective_uid(), said("-u"));
-        assert_eq!(effective_gid(), said("-g"));
+        let shared = cfg!(target_os = "macos");
+        assert_eq!(effective_gid(), said("-g").filter(|_| !shared));
+    }
+
+    #[test]
+    fn a_folder_its_group_can_write_to_is_private_only_when_the_group_is_known_as_ours() {
+        assert!(others_can_write(0o770, 20, None));
+        assert!(others_can_write(0o770, 20, Some(21)));
+        assert!(!others_can_write(0o770, 20, Some(20)));
+        assert!(others_can_write(0o702, 20, Some(20)));
+        assert!(!others_can_write(0o755, 20, None));
     }
 
     #[test]

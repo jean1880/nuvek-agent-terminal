@@ -388,7 +388,8 @@ impl Inner {
         glib::spawn_future_local(async move {
             late.await;
             let Some(inner) = weak.upgrade() else { return };
-            if inner.generation.get() != generation || !inner.awaits_asking() {
+            let runs = inner.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
+            if inner.generation.get() != generation || !runs || !inner.awaits_asking() {
                 return;
             }
             warn!("the agent did not answer whether it asks before every command");

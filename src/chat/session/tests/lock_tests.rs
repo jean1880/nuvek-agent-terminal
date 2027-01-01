@@ -517,6 +517,27 @@ fn an_agent_that_never_agrees_to_ask_is_stopped_and_the_prompt_kept() {
 }
 
 #[test]
+fn an_agent_that_ended_by_itself_is_not_said_to_disagree() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let (session, seen) = place.start("IFS= read -r first; echo up > \"$D/up\"", Mode::Ask);
+        session.inner.lock.set_patience(Duration::from_secs(3));
+        let up = place.project.join("up");
+        assert!(pump_until(ctx, 20, || up.exists() && !running(&session)));
+        let generation = session.inner.generation.get();
+        pump_until(ctx, 5, || false);
+        let told = seen
+            .borrow()
+            .iter()
+            .any(|e| format!("{:?}", e.event).contains("did not agree"));
+        assert!(!told, "{:?}", seen.borrow());
+        assert_eq!(session.inner.generation.get(), generation);
+        session.shutdown(false);
+    });
+}
+
+#[test]
 fn an_agent_that_agreed_to_ask_is_not_stopped_later() {
     in_loop(|ctx| {
         let place = Place::new();

@@ -549,9 +549,9 @@ impl Activity {
         self.needs.iter().enumerate().filter(|(_, n)| n.open)
     }
 
-    /// Says which agent the main thread's next envelopes come from.
-    pub fn set_agent(&mut self, agent: Driver) {
-        self.folds[MAIN].agent = Some(agent);
+    /// Says which agent, if known, the main thread's next envelopes come from.
+    pub fn set_agent(&mut self, agent: Option<Driver>) {
+        self.folds[MAIN].agent = agent;
     }
 
     /// Applies one envelope of the main thread's stream.

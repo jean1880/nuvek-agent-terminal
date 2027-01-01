@@ -2036,8 +2036,18 @@ impl Transcript {
         changes
     }
 
-    /// Applies one envelope to the transcript.
+    /// Applies one envelope that `driver` produced.
     pub fn apply(&mut self, env: &Envelope, driver: Driver) -> Vec<Change> {
+        self.apply_recorded(env, driver, Some(driver))
+    }
+
+    /// Applies one envelope shown as `driver`'s, titled by the agent its record names.
+    pub fn apply_recorded(
+        &mut self,
+        env: &Envelope,
+        driver: Driver,
+        recorded: Option<Driver>,
+    ) -> Vec<Change> {
         let mut out = Vec::new();
         let entering = self.last_driver.is_some_and(|d| d != driver);
         if entering && !matches!(env.event, Event::SessionStarted { .. }) {
@@ -2229,7 +2239,7 @@ impl Transcript {
                     if let Body::Tool(tool) = &mut item.body {
                         if tool.kind == *kind && (tool.title != *title || tool.input != *input) {
                             tool.native = Tool::native_name(driver, *kind, title, input.as_ref());
-                            tool.driver = Some(driver);
+                            tool.driver = recorded;
                             tool.title.clone_from(title);
                             tool.input.clone_from(input);
                             out.push(Change::Updated(id.clone()));
@@ -2296,7 +2306,7 @@ impl Transcript {
                     _ => Body::Tool(Tool {
                         kind: *kind,
                         native: Tool::native_name(driver, *kind, title, input.as_ref()),
-                        driver: Some(driver),
+                        driver: recorded,
                         title: title.clone(),
                         input: input.clone(),
                         input_text: String::new(),

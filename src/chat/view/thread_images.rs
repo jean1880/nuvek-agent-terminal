@@ -442,14 +442,11 @@ impl Inner {
             .find_map(|e| e.driver.as_deref().and_then(Driver::from_key))
             .unwrap_or_else(|| self.backend.status().driver);
         for event in events {
-            driver = event
-                .driver
-                .as_deref()
-                .and_then(Driver::from_key)
-                .unwrap_or(driver);
+            let recorded = event.driver.as_deref().and_then(Driver::from_key);
+            driver = recorded.unwrap_or(driver);
             let mut envelope = event.envelope;
             envelope.raw = None;
-            model.apply(&envelope, driver);
+            model.apply_recorded(&envelope, driver, recorded);
         }
         if model.get(&item).is_none() {
             self.worker_notice("The conversation around this image is not available.");

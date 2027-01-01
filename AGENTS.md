@@ -1147,7 +1147,10 @@ Architectural mandates, standards, and workflows for this codebase.
   made is a failed start. Every repository in the project is read-only, and so is what its
   effective settings name there (`agent_lock/repository.rs`, with each folder on the way held in
   place); a name that cannot be closed is a failed start, and commits are made in the Changes
-  panel. A readable folder is an overlay, not a bind, because a socket in a bind can be connected
+  panel. The project's `CLAUDE.md`, `.claude` and `.mcp.json` are closed too, a missing one by an
+  empty folder in the project that goes with the last lock (`agent_lock/names.rs`). A program a
+  locked agent could have changed (`agent_lock/program.rs`) is never started, by the probe, in the
+  lock or asking. A readable folder is an overlay, not a bind, because a socket in a bind can be connected
   to; git's folders are binds, so that a commit made outside is seen, and their sockets are hidden.
   A new path that is writable, a new socket, or a new inherited variable needs a probe that fails
   in the lock and a control that succeeds outside it (`tests/agent_lock.rs`). When `check` fails,

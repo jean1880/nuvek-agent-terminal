@@ -47,16 +47,34 @@ impl Place {
         mode: Mode,
         variables: &[(&str, &str)],
     ) -> (Rc<ChatSession>, Seen) {
+        let open = scripted(&self.project, body);
+        self.open(OpenSession { mode, ..open }, variables)
+    }
+
+    /// Writes a program that records how it was run beside itself.
+    fn program(&self, dir: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).expect("dir");
+        let path = dir.join("claude");
+        let text = "#!/bin/sh\necho \"$1 $PATH\" >> \"$(dirname \"$0\")/ran\"\n";
+        std::fs::write(&path, text).expect("program");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Writes a sign-in that has run out.
+    fn sign_in_ended(&self) {
+        let text = r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":1}}"#;
+        std::fs::write(self.home.join(".claude/.credentials.json"), text).expect("file");
+    }
+
+    fn open(&self, open: OpenSession, variables: &[(&str, &str)]) -> (Rc<ChatSession>, Seen) {
         let given = variables
             .iter()
             .map(|(name, value)| ((*name).into(), (*value).into()));
         let store = Rc::new(Store::open_in_memory().expect("store"));
         let thread = fresh(&store, &self.project.to_string_lossy());
         let (sink, seen) = make_sink();
-        let open = OpenSession {
-            mode,
-            ..scripted(&self.project, body)
-        };
         let env = LaunchEnv {
             env: given
                 .chain([("HOME".into(), self.home.to_string_lossy().into_owned())])
@@ -262,6 +280,55 @@ fn bubblewrap_works() -> bool {
 }
 
 #[test]
+fn a_program_a_locked_agent_can_change_is_never_started() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper(HELPER));
+        place.sign_in_ended();
+        let real = place.program(&place.project.join("bin"));
+        let link = place.home.join("claude");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        for program in [real, link.to_string_lossy().into_owned()] {
+            let dir = place.project.to_string_lossy().into_owned();
+            let (session, seen) = place.open(open_session(&program, vec![], dir), &[]);
+            let told = || {
+                seen.borrow()
+                    .iter()
+                    .any(|e| format!("{:?}", e.event).contains("The agent was not started"))
+            };
+            assert!(pump_until(ctx, 20, told), "{program}");
+            assert!(!pump_until(ctx, 1, || running(&session)));
+            assert!(!place.project.join("bin/ran").exists(), "{program} ran");
+            session.shutdown(false);
+        }
+    });
+}
+
+#[test]
+fn a_sign_in_is_renewed_without_programs_from_the_project() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper(HELPER));
+        place.sign_in_ended();
+        let tools = place.home.join("tools");
+        let program = place.program(&tools);
+        let inside = place.project.join("bin");
+        let search = format!("{}:/usr/bin:/bin", inside.display());
+        let dir = place.project.to_string_lossy().into_owned();
+        let open = open_session(&program, vec![], dir);
+        let (session, _seen) = place.open(open, &[("PATH", &search)]);
+        let renewed = || {
+            lines(tools.join("ran"))
+                .into_iter()
+                .find(|l| l.starts_with("--version "))
+        };
+        assert!(pump_until(ctx, 20, || renewed().is_some()), "never asked");
+        assert_eq!(renewed().as_deref(), Some("--version /usr/bin:/bin"));
+        session.shutdown(false);
+    });
+}
+
+#[test]
 fn a_locked_agent_is_given_one_sign_in() {
     if !bubblewrap_works() {
         return;
@@ -322,6 +389,7 @@ fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
         assert_eq!(lines(project.join("env.log")), [""]);
         assert!(lines(project.join("args.log"))[0].contains(r#""sandbox":{"enabled":false}"#));
         assert_eq!(place.copies(), 2, "the state file's copy and an empty file");
+        assert!(project.join("CLAUDE.md").is_dir(), "the name is held");
         session.inner.stop_current();
         assert!(
             pump_until(ctx, 10, || project.join("stopped").exists()),
@@ -331,6 +399,10 @@ fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
             pump_until(ctx, 10, || place.copies() == 0),
             "the copy outlived the agent"
         );
+        for name in ["CLAUDE.md", ".claude", ".mcp.json"] {
+            let gone = || !project.join(name).exists();
+            assert!(pump_until(ctx, 10, gone), "{name} outlived the agent");
+        }
         session.shutdown(false);
     });
 }

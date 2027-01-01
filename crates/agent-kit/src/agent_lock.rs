@@ -9,9 +9,13 @@ use agent_core::agent_lock::{
 use agent_core::sensitive::{names_credentials, names_credentials_folder, CREDENTIAL_PATHS};
 
 mod helper;
+mod names;
+mod program;
 mod repository;
 
 pub use helper::main;
+pub use names::Names;
+pub use program::{program, Program};
 
 const BWRAP_PLACES: [&str; 3] = [
     "/usr/bin/bwrap",
@@ -309,14 +313,15 @@ fn hide(plan: &mut Plan, mut hidden: Vec<PathBuf>, live: &[PathBuf]) -> Result<(
     Ok(())
 }
 
-/// Works out everything a locked start of Claude is built from, or why it cannot be locked.
-pub fn prepare(request: &Request) -> Result<Plan, String> {
+/// Works out what a locked start of Claude is built from, with the names held for as long as it runs.
+pub fn prepare(request: &Request) -> Result<(Plan, Names), String> {
     let bwrap = BWRAP_PLACES
         .into_iter()
         .find(|p| Path::new(p).is_file())
         .ok_or("bubblewrap (bwrap) is not installed")?;
     let home = real(request.home)?;
     let folder = project(request, &home)?;
+    repository::refuse_git_folder(&folder)?;
     let config = real(request.config)?;
     if folder.starts_with(&config) || config.starts_with(&folder) {
         return Err("the folder is Claude's own configuration folder, or holds it".to_owned());
@@ -357,7 +362,8 @@ pub fn prepare(request: &Request) -> Result<Plan, String> {
     show_config(&config, &mounted, &mut plan.steps)?;
     open(&mut plan, &folder)?;
     let mut live = vec![folder.clone()];
-    live.extend(repository::close(&mut plan, &folder, &home)?);
+    let names = Names::hold(&folder)?;
+    live.extend(repository::close(&mut plan, &folder, &home, names.all())?);
     open_sessions(&mut plan, &config, &folder)?;
     hide(&mut plan, hidden, &live)?;
     for (copy, name) in [
@@ -375,7 +381,7 @@ pub fn prepare(request: &Request) -> Result<Plan, String> {
         from: text(request.state_copy)?,
         at: text(&state_file)?,
     });
-    Ok(plan)
+    Ok((plan, names))
 }
 
 pub const SIGN_IN_FILE: &str = ".credentials.json";
@@ -458,6 +464,7 @@ mod tests {
             settings_copy: None,
             state_copy: Path::new("/r/state"),
         })
+        .map(|(plan, _)| plan)
     }
 
     fn installed() -> bool {

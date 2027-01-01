@@ -38,13 +38,30 @@ pub struct SpawnSpec {
     pub lock: Lock,
 }
 
-/// Whether a process runs in the agent lock, and the private copies it is given there.
+/// Whether a process runs in the agent lock, and what is kept for it there.
 #[derive(Debug, Clone, Default)]
 pub enum Lock {
     #[default]
     Off,
     Wanted,
-    Held(Vec<KeyFileHold>),
+    Held(Holds),
+}
+
+/// What a locked process needs kept until it has ended.
+#[derive(Debug, Clone, Default)]
+pub struct Holds {
+    pub copies: Vec<KeyFileHold>,
+    #[cfg(target_os = "linux")]
+    pub names: Option<std::sync::Arc<agent_kit::agent_lock::Names>>,
+}
+
+impl Holds {
+    /// Lets go of everything, once the process has ended.
+    fn release(self) {
+        drop(self.copies);
+        #[cfg(target_os = "linux")]
+        drop(self.names);
+    }
 }
 
 type ExitCallback = Box<dyn FnOnce(Option<i32>)>;
@@ -80,7 +97,7 @@ struct Shared {
     killed: Cell<bool>,
     watchers: RefCell<Vec<PhaseCallback>>,
     key_file: RefCell<KeyFileHold>,
-    copies: RefCell<Vec<KeyFileHold>>,
+    holds: RefCell<Holds>,
     environs: [Environ; 2],
     argv: Vec<String>,
 }
@@ -213,12 +230,12 @@ impl AgentProcess {
             launcher.set_cwd(cwd);
         }
         let parent = app_pid();
-        let copies = match &spec.lock {
+        let holds = match &spec.lock {
             Lock::Off => None,
             Lock::Wanted => return Err("the agent's lock was not prepared".to_owned()),
-            Lock::Held(copies) => Some(copies.clone()),
+            Lock::Held(holds) => Some(holds.clone()),
         };
-        let locked = copies.is_some();
+        let locked = holds.is_some();
         launcher.set_child_setup(move || {
             unsafe {
                 libc::setsid();
@@ -275,7 +292,7 @@ impl AgentProcess {
             killed: Cell::new(false),
             watchers: RefCell::new(Vec::new()),
             key_file: RefCell::new(spec.key_file.clone()),
-            copies: RefCell::new(copies.unwrap_or_default()),
+            holds: RefCell::new(holds.unwrap_or_default()),
             environs: [started, child_environ(&[], &[])],
             argv: spec.argv.clone(),
         });
@@ -528,7 +545,7 @@ fn spawn_waiter(shared: Rc<Shared>) {
         }
         shared.exited.set(true);
         drop(shared.key_file.take());
-        drop(shared.copies.take());
+        shared.holds.take().release();
         shared.queue.borrow_mut().clear();
         shared.exit_code.set(Some(code));
         shared.notify();

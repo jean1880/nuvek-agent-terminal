@@ -300,17 +300,20 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 starts a Claude thread's agent inside limits the system enforces. They hold for every command,
 including one you approved. It needs `bubblewrap` and applies when a thread's agent next starts.
 
-- **Writing:** only the project folder and Claude's own record of the thread. Package caches can
-  be used, but what is added to them is dropped when the agent stops.
+- **Writing:** only the project folder and its own session records. Package caches can be used,
+  but what is added to them is dropped when the agent stops. `CLAUDE.md`, `.claude` and `.mcp.json`
+  at the top of the project are read-only, because Claude loads them by itself in the next
+  session. Where one is missing, an empty folder holds its place until the agent stops.
 - **Git:** `git status`, `diff` and `log` work. The repository itself is read-only, so commits,
   branches and stashes are made outside the lock: commit in the **Changes** panel. Files in the
   project that git's settings name (a hooks folder such as `.husky`, an included settings file, a
   filter's script) and the repositories already inside the project are read-only too.
 - **Reading:** everything except keys, sign-ins, browser profiles, other agents' folders,
-  network drives and running services' sockets. Of Claude's own folder the thread sees your
-  instructions, rules, skills, agents, commands, output styles and hooks, a copy of your settings
-  that leaves out secrets, and this project's sessions. A project that is itself on a network
-  drive can be read and written, because you opened it.
+  network drives and running services' sockets. What is hidden is a fixed list of places and
+  names: files of your other projects and `~/.gitconfig` are not on it and can be read. Of
+  Claude's own folder the thread sees your instructions, rules, skills, agents, commands, output
+  styles and hooks, a copy of your settings that leaves out secrets, and this project's sessions.
+  A project that is itself on a network drive can be read and written, because you opened it.
 - **Signing in:** the thread gets a copy of Claude's sign-in that cannot renew itself. If you sign
   in through `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, it gets that
   one variable instead. Variables you set in the agent's profile are passed on; of the rest only
@@ -318,12 +321,14 @@ including one you approved. It needs `bubblewrap` and applies when a thread's ag
 - **Network:** port 443 on any site, and name lookup. A server on another port cannot be
   reached, including one a test starts on this computer.
 - **If the lock cannot start,** the thread says why and asks before every command, whatever
-  your rules allow.
+  your rules allow. If Claude's own program is in the project or another folder a locked agent can
+  write to, the agent does not start at all. A bare repository cannot be locked.
 - **What it does not stop:** sending what the agent reads to any site on port 443, sending UDP,
-  reading Claude's own sign-in, which also opens the connectors of your Claude account, and
-  leaving code in the project, a new repository included, that you or a tool run later, outside
-  the lock. A service's socket that appears in the project after the start can be reached, unless
-  the kernel's Landlock has a rule for sockets.
+  and reading Claude's own sign-in, which also opens the connectors of your Claude account. Files
+  the agent leaves in the project, such as a `Makefile`, an `.envrc`, editor settings, other
+  instruction files or a new repository, take effect later with your rights, outside the lock:
+  look at the changes before you run anything. A service's socket that appears in the project
+  after the start can be reached, unless the kernel's Landlock has a rule for sockets.
 - **What does not work in it:** sub-agents in other apps, commits and `git push`, tool servers
   from your own Claude configuration, installed plugins, and hooks that need another port or write
   outside the project. Claude cannot change your `CLAUDE.md` or its memory. A thread open for longer

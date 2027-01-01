@@ -257,12 +257,33 @@ fn listed(
     Ok(found)
 }
 
-/// Closes the repositories a project is or holds, and returns the shared git folder outside it.
-pub fn close(plan: &mut Plan, folder: &Path, home: &Path) -> Result<Option<PathBuf>, String> {
+/// Refuses a project that is a git folder itself or lies in one, which has no files to work on.
+pub fn refuse_git_folder(folder: &Path) -> Result<(), String> {
+    match folder.ancestors().find(|dir| is_git_folder(dir)) {
+        Some(git) if git == folder => Err(format!(
+            "{} is a git repository without working files (a bare repository); \
+             open a folder it is checked out in instead",
+            git.display()
+        )),
+        Some(git) => Err(format!(
+            "the folder is inside {}, where git keeps its own files",
+            git.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Closes `names` and a project's repositories, and returns the shared git folder outside it.
+pub fn close(
+    plan: &mut Plan,
+    folder: &Path,
+    home: &Path,
+    names: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
     let mut closing = Closing {
         folder,
         home,
-        closed: BTreeSet::new(),
+        closed: names.iter().cloned().collect(),
         tops: Vec::new(),
     };
     closing.find()?;
@@ -319,7 +340,25 @@ mod tests {
             steps: Vec::new(),
             writable: Vec::new(),
         };
-        close(&mut plan, folder, home).map(|_| plan)
+        close(&mut plan, folder, home, &[]).map(|_| plan)
+    }
+
+    #[test]
+    fn a_git_folder_opened_as_the_project_is_refused() {
+        let (_tmp, root, main) = setup();
+        git(&root, &["init", "-q", "--bare", "bare"]);
+        for folder in [
+            root.join("bare"),
+            root.join("bare/hooks"),
+            main.join(".git"),
+        ] {
+            assert!(refuse_git_folder(&folder).is_err(), "{}", folder.display());
+        }
+        let why = refuse_git_folder(&root.join("bare")).unwrap_err();
+        assert!(why.contains("a bare repository"), "{why}");
+        for folder in [main.clone(), root.join("side"), root] {
+            assert!(refuse_git_folder(&folder).is_ok(), "{}", folder.display());
+        }
     }
 
     fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {

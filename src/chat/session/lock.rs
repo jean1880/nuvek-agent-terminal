@@ -12,8 +12,8 @@ use super::{Inner, PendingStart, QueuedPrompt};
 use crate::agent_proc::{AgentEnv, SpawnSpec};
 
 pub const LOCKED_NOTICE: &str = "This thread's agent runs in the system lock: it can write only \
-    in the project folder, and open web connections only to port 443. It cannot commit: do that in \
-    the Changes panel. Settings says what the lock does not stop.";
+    in the project folder and its own session records, and open web connections only to port 443. \
+    It cannot commit: do that in the Changes panel. Settings says what the lock does not stop.";
 pub const ASKS_NOTICE: &str = "This thread asks before every command.";
 pub const ASKS_REFUSES_MODE: &str = "The system lock could not start for this thread, so it asks \
     before every command and that mode is not available. Fix what stopped the lock, or turn the \
@@ -101,6 +101,18 @@ fn helper() -> Result<PathBuf, String> {
         .ok_or_else(|| "the app was updated while it ran; restart it".to_owned())
 }
 
+/// Why a start is not locked: it asks instead, or there is no start at all.
+enum Failure {
+    Asks(String),
+    NoStart(String),
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Self::Asks(why)
+    }
+}
+
 /// Why a lock could not be built.
 #[cfg(target_os = "linux")]
 enum Refusal {
@@ -135,7 +147,7 @@ impl Wanted {
     }
 
     /// Writes the private copies and proves the lock holds, blocking.
-    fn build(&self) -> Result<(Vec<String>, Vec<crate::agent_proc::KeyFileHold>), Refusal> {
+    fn build(&self) -> Result<(Vec<String>, crate::agent_proc::Holds), Refusal> {
         const LEAST_SIGN_IN_MS: i64 = 5 * 60 * 1_000;
         use agent_core::agent_lock::{
             claude_settings, claude_sign_in, claude_state, sign_in_variable, state_holds_key,
@@ -185,7 +197,7 @@ impl Wanted {
         let folder = std::fs::canonicalize(&self.folder).unwrap_or_else(|_| self.folder.clone());
         let state = claude_state(&state, &folder.to_string_lossy()).map_err(str::to_owned)?;
         let (state, empty) = (copy(&state)?, copy("")?);
-        let plan = prepare(&Request {
+        let (plan, names) = prepare(&Request {
             folder: &self.folder,
             home: &home,
             config: &config,
@@ -198,24 +210,50 @@ impl Wanted {
         })?;
         check(&plan, &self.argv, &self.environ)?;
         let copies = [Some(state), Some(empty), sign_in, settings];
-        let copies = copies.into_iter().flatten().collect();
-        Ok((plan.argv(&self.argv, false), copies))
+        let holds = crate::agent_proc::Holds {
+            copies: copies.into_iter().flatten().collect(),
+            names: Some(std::sync::Arc::new(names)),
+        };
+        Ok((plan.argv(&self.argv, false), holds))
+    }
+
+    /// Returns the program to start, unless a locked agent could have changed it, blocking.
+    fn program(&self) -> Result<agent_kit::agent_lock::Program, String> {
+        let home = PathBuf::from(self.variable("HOME").unwrap_or_default());
+        let config = self.variable("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        let config = config.unwrap_or_else(|| home.join(".claude"));
+        let name = self.argv.first().map_or("", String::as_str);
+        agent_kit::agent_lock::program(name, self.variable("PATH"), &self.folder, &config)
     }
 }
 
 /// Puts a start in the lock, or returns why it cannot be.
 #[cfg(target_os = "linux")]
-async fn lock(spec: &mut SpawnSpec) -> Result<(), String> {
+async fn lock(spec: &mut SpawnSpec) -> Result<(), Failure> {
     use crate::agent_proc::{key_root, locked_environ, Lock};
-    let as_is = AgentEnv {
+    let mut as_is = AgentEnv {
         env: spec.env.clone(),
         unset: spec.unset.clone(),
     };
+    let asked = Wanted {
+        argv: spec.argv.clone(),
+        folder: spec
+            .cwd
+            .clone()
+            .ok_or_else(|| "the thread has no folder".to_owned())?
+            .into(),
+        helper: PathBuf::new(),
+        copies: PathBuf::new(),
+        environ: locked_environ(&spec.env, &spec.unset),
+    };
+    let found = gtk4::gio::spawn_blocking(move || asked.program())
+        .await
+        .unwrap_or_else(|_| Err("its program could not be looked for".to_owned()));
+    let found = found.map_err(Failure::NoStart)?;
     if let Some(why) = agent_core::agent_lock::variables_rule_out(|name| as_is.lookup(name)) {
-        return Err(why.to_owned());
+        return Err(why.to_owned().into());
     }
-    let program = spec.argv.first().cloned().unwrap_or_default();
-    let folder = spec.cwd.clone().ok_or("the thread has no folder")?;
+    let folder = spec.cwd.clone().unwrap_or_default();
     for (name, value) in agent_core::agent_lock::SET_VARIABLES {
         spec.env.push((name.to_owned(), value.to_owned()));
     }
@@ -228,8 +266,9 @@ async fn lock(spec: &mut SpawnSpec) -> Result<(), String> {
         argv: agent_core::agent_lock::claude_arguments(spec.argv.clone())?,
         folder: folder.into(),
         helper: helper()?,
-        copies: key_root()
-            .map_err(|_| "there is no runtime folder ($XDG_RUNTIME_DIR) for private copies")?,
+        copies: key_root().map_err(|_| {
+            "there is no runtime folder ($XDG_RUNTIME_DIR) for private copies".to_owned()
+        })?,
         environ: locked_environ(&spec.env, &spec.unset),
     };
     let build = |wanted: Wanted| async move {
@@ -240,27 +279,28 @@ async fn lock(spec: &mut SpawnSpec) -> Result<(), String> {
     let mut built = build(wanted.clone()).await;
     if matches!(built, Err(Refusal::SignInEnds)) {
         info!("renewing Claude's sign-in before its lock");
-        if let Err(why) = crate::claude_probe::probe_claude(&program, &as_is).await {
+        as_is.env.push(("PATH".to_owned(), found.search));
+        if let Err(why) = crate::claude_probe::probe_claude(&found.path, &as_is).await {
             warn!(why, "Claude could not be asked to renew its sign-in");
         }
         built = build(wanted).await;
     }
-    let (argv, copies) = built.map_err(|refusal| match refusal {
+    let (argv, holds) = built.map_err(|refusal| match refusal {
         Refusal::SignInEnds => {
             "Claude's sign-in has run out and did not renew; sign in again".to_owned()
         }
         Refusal::Other(why) => why,
     })?;
     spec.argv = argv;
-    spec.lock = Lock::Held(copies);
+    spec.lock = Lock::Held(holds);
     Ok(())
 }
 
 /// Puts a start in the lock, which only Linux has.
 #[cfg(not(target_os = "linux"))]
-async fn lock(_spec: &mut SpawnSpec) -> Result<(), String> {
-    let _ = (helper, AgentEnv::default);
-    Err("the lock works only on Linux".to_owned())
+async fn lock(_spec: &mut SpawnSpec) -> Result<(), Failure> {
+    let _ = (helper, AgentEnv::default, Failure::NoStart);
+    Err("the lock works only on Linux".to_owned().into())
 }
 
 impl Inner {
@@ -333,7 +373,24 @@ impl Inner {
             else {
                 return;
             };
-            if let Err(why) = locked {
+            let refused = match locked {
+                Ok(()) => None,
+                Err(Failure::Asks(why)) => Some(why),
+                Err(Failure::NoStart(why)) => {
+                    warn!(%why, "the agent was not started");
+                    let message = format!("The agent was not started: {why}.");
+                    if inner.rollback.borrow().is_some() {
+                        inner.not_spawned(message);
+                        inner.flush_or_keep(generation, pending.writes, pending.prompts);
+                        return;
+                    }
+                    inner.error(message);
+                    inner.finish_process(Some(1), false, None);
+                    inner.keep_unsent_prompts(pending.prompts);
+                    return;
+                }
+            };
+            if let Some(why) = refused {
                 warn!(%why, "the agent's lock could not start");
                 inner.lock.refused.set(true);
                 let spec = inner.launch_spec();

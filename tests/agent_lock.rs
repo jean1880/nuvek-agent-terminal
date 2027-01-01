@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use agent_core::agent_lock::{Plan, Step, SET_VARIABLES};
-use agent_kit::agent_lock::{check, prepare, Request};
+use agent_kit::agent_lock::{check, prepare, Names, Request};
 
 /// A home folder with a project, a key and a socket in it.
 struct Home {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     project: PathBuf,
+    names: std::sync::Mutex<Vec<Names>>,
 }
 
 impl Home {
@@ -33,6 +34,7 @@ impl Home {
             _tmp: tmp,
             home,
             project,
+            names: Default::default(),
         }
     }
 
@@ -48,6 +50,12 @@ impl Home {
     }
 
     fn plan(&self, folder: &Path) -> Plan {
+        let (plan, names) = self.prepared(folder).unwrap();
+        self.names.lock().unwrap().push(names);
+        plan
+    }
+
+    fn prepared(&self, folder: &Path) -> Result<(Plan, Names), String> {
         let copies = self._tmp.path().join("copies");
         prepare(&Request {
             folder,
@@ -60,7 +68,6 @@ impl Home {
             settings_copy: Some(&copies.join("settings")),
             state_copy: &copies.join("state"),
         })
-        .unwrap()
     }
 
     fn free(&self, folder: &Path, script: &str) -> Output {
@@ -214,6 +221,57 @@ fn a_socket_made_after_the_start_is_closed_where_the_kernel_can_close_it() {
         eprintln!("this kernel's Landlock has no rule for sockets");
     } else {
         assert!(said(&out).contains("Permission denied"), "{}", said(&out));
+    }
+}
+
+#[test]
+fn a_bare_repository_is_not_locked() {
+    let home = Home::new();
+    if !lockable(&home) {
+        return;
+    }
+    let out = home.free(&home.project, "git init -q --bare ../bare");
+    assert!(out.status.success(), "{}", said(&out));
+    let why = home.prepared(&home.home.join("git/bare")).map(|_| ());
+    assert!(why.unwrap_err().contains("bare repository"));
+}
+
+#[test]
+fn a_locked_command_makes_and_changes_nothing_claude_loads_by_itself() {
+    let home = Home::new();
+    if !lockable(&home) {
+        return;
+    }
+    let out = home.free(&home.project, "git init -q .");
+    assert!(out.status.success(), "{}", said(&out));
+    let scripts = [
+        "echo x > CLAUDE.md",
+        "mkdir -p .claude && echo '{}' > .claude/settings.json",
+        "echo '{}' > .claude/settings.local.json",
+        "echo '{}' > .mcp.json",
+        "rm -rf .claude; mkdir new && mv -T new .claude",
+        "rm -rf CLAUDE.md; echo x > new.md && mv -T new.md CLAUDE.md",
+        "ln -sfn /etc .mcp.json && [ -L .mcp.json ]",
+    ];
+    for there in [false, true] {
+        for script in scripts {
+            let out = home.locked(&home.project, script);
+            assert!(!out.status.success(), "{there} {script}: {}", said(&out));
+        }
+        let out = home.free(&home.project, "rm -rf new new.md; git status --short");
+        let made = [" CLAUDE.md", " .claude", " .mcp.json"];
+        if !there {
+            assert!(!made.iter().any(|name| said(&out).contains(name)));
+        }
+        home.names.lock().unwrap().clear();
+        for name in ["CLAUDE.md", ".claude", ".mcp.json"] {
+            let now = home.project.join(name).exists();
+            assert_eq!(now, there, "{name}");
+        }
+        for script in &scripts[..4] {
+            let out = home.free(&home.project, script);
+            assert!(out.status.success(), "the control: {}", said(&out));
+        }
     }
 }
 

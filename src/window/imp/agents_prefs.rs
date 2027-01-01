@@ -887,13 +887,13 @@ impl AgentTerminalWindow {
         self.config_switch(
             "Run Claude in a System Lock",
             "Experimental, for Claude threads on this computer. The system itself keeps the \
-             agent and its commands from writing outside the project folder, reading your keys \
-             and other sign-ins, or connecting to any port but 443, even for a command you \
+             agent and its commands from writing anywhere but the project folder and its own \
+             session records, reading your keys and other sign-ins, or connecting to any port but 443, even for a command you \
              approved. Applies when a thread's agent next starts, and needs bubblewrap. If the \
              lock cannot start, the thread says why and asks before every command. Still \
              possible: sending what it reads to any site on port 443, sending UDP, reading \
-             Claude's own sign-in, and leaving code in the project that runs later outside the \
-             lock. A locked thread has no sub-agents in other apps, no tool servers or plugins of \
+             Claude's own sign-in and your other projects, and leaving files in the project that \
+             run later with your rights: look at the changes first. A locked thread has no sub-agents in other apps, no tool servers or plugins of \
              yours, and cannot commit or push: commit in the Changes panel.",
             |c| c.agent_lock,
             SaveWhen::Now(|c, on| c.agent_lock = on),

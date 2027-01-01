@@ -410,10 +410,10 @@ mod tests {
             assert_ne!(answer(own, call, arguments), libc::SECCOMP_RET_ALLOW);
         }
         for (request, allowed) in [
-            (libc::TIOCSTI as u64, false),
-            (libc::TIOCSTI as u64 | 1 << 32, false),
-            (libc::TIOCLINUX as u64, false),
-            (libc::TCGETS as u64, true),
+            (libc::TIOCSTI, false),
+            (libc::TIOCSTI | 1 << 32, false),
+            (libc::TIOCLINUX, false),
+            (libc::TCGETS, true),
         ] {
             let got = answer(own, libc::SYS_ioctl, [0, request, 0, 0, 0, 0]);
             assert_eq!(got == libc::SECCOMP_RET_ALLOW, allowed, "{request:#x}");

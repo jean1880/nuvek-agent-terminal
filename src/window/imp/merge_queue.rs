@@ -422,7 +422,9 @@ impl AgentTerminalWindow {
         glib::spawn_future_local(async move {
             let id = thread.clone();
             let attributes = store_job(move |s| s.thread_attributes(&id)).await;
-            let Some(window) = open(&window) else { return };
+            let Some(window) = open_or_other(&window) else {
+                return;
+            };
             let Some(info) = attributes.and_then(Result::ok).and_then(|a| a.worktree) else {
                 let why = "This thread has no worktree of its own.";
                 present_message_over(&window, CANNOT_ADD, why);
@@ -606,6 +608,9 @@ impl AgentTerminalWindow {
         let saved = Rc::new(saved);
         let window = self.obj().downgrade();
         let weak = dialog.downgrade();
+        let closed = Rc::new(Cell::new(false));
+        let closes = closed.clone();
+        dialog.connect_closed(move |_| closes.set(true));
         save.connect_clicked(move |save| {
             let form = QueueForm {
                 collecting: collecting.text().into(),
@@ -614,24 +619,27 @@ impl AgentTerminalWindow {
                 readable: readable.text().into(),
             };
             let (saved, window, dialog) = (saved.clone(), window.clone(), weak.clone());
+            let closed = closed.clone();
             let (save, error, repo) = (save.clone(), error.clone(), repo.clone());
             save.set_sensitive(false);
             error.set_visible(false);
             glib::spawn_future_local(async move {
                 let stored = store_settings(form, repo).await;
                 save.set_sensitive(true);
-                let (Some(window), Some(dialog)) = (open(&window), dialog.upgrade()) else {
-                    return;
-                };
-                match stored {
-                    Ok(queue) => {
+                let shown = dialog.upgrade().filter(|_| !closed.get());
+                match (stored, shown) {
+                    (Ok(queue), Some(dialog)) => {
                         dialog.close();
-                        saved(&window, queue);
+                        if let Some(window) = open(&window) {
+                            saved(&window, queue);
+                        }
                     }
-                    Err(why) => {
+                    (Err(why), Some(_)) => {
                         error.set_text(&redact(&why));
                         error.set_visible(true);
                     }
+                    (Err(why), None) => tell(&window, CANNOT_CHANGE, &why),
+                    (Ok(_), None) => {}
                 }
             });
         });
@@ -720,16 +728,15 @@ fn only_queue(
     checked: Result<PathBuf, String>,
     queues: Option<agent_kit::store::Result<Vec<MergeQueue>>>,
 ) -> Option<MergeQueue> {
-    let window = open(window)?;
     let repo = match checked {
         Ok(repo) => repo,
         Err(why) => {
-            present_message_over(&window, CANNOT_ADD, &redact(&why));
+            tell(window, CANNOT_ADD, &why);
             return None;
         }
     };
     let Some(Ok(all)) = queues else {
-        present_message_over(&window, CANNOT_ADD, "The thread store could not be read.");
+        tell(window, CANNOT_ADD, "The thread store could not be read.");
         return None;
     };
     let project = project_label(&repo, all.iter().map(|q| q.settings.repo.as_path()));
@@ -737,21 +744,22 @@ fn only_queue(
         .into_iter()
         .filter(|q| q.settings.repo == repo)
         .collect();
-    if queues.len() > 1 {
+    if queues.len() == 1 {
+        return queues.pop();
+    }
+    let window = open_or_other(window)?;
+    if !queues.is_empty() {
         choose_queue(&window, &project, queues, candidate.clone());
         return None;
     }
-    let only = queues.pop();
-    if only.is_none() {
-        let candidate = candidate.clone();
-        window
-            .imp()
-            .open_queue_settings(repo, None, move |window, queue| {
-                let (window, candidate) = (window.downgrade(), candidate.clone());
-                glib::spawn_future_local(async move { add_to(&window, queue, candidate).await });
-            });
-    }
-    only
+    let candidate = candidate.clone();
+    window
+        .imp()
+        .open_queue_settings(repo, None, move |window, queue| {
+            let (window, candidate) = (window.downgrade(), candidate.clone());
+            glib::spawn_future_local(async move { add_to(&window, queue, candidate).await });
+        });
+    None
 }
 
 /// Checks a queue's settings, stores them and returns the queue.
@@ -1998,6 +2006,65 @@ cd \"$dir\" && exec \"$@\"
         assert!(pump_until(&ctx, 20, || project.states(&queue.id)
             == [MergeState::Merged]
             && idle(&queue.id)));
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn a_branch_whose_window_closed_is_still_queued_or_refused_on_another() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueOtherWindow", true);
+        let ctx = glib::MainContext::default();
+        let closed = test_window(&app, &ctx);
+        let weak = closed.downgrade();
+        closed.destroy();
+        let window = test_window(&app, &ctx);
+        window.present();
+        let queue = project.queue("true");
+        let good = project.candidate("good");
+        let repo = queue.settings.repo.clone();
+        let only = only_queue(&weak, &good, Ok(repo), Some(Ok(vec![queue.clone()])));
+        assert_eq!(only.map(|q| q.id), Some(queue.id));
+        assert!(window.visible_dialog().is_none());
+        let refused = only_queue(&weak, &good, Err("it has uncommitted files".into()), None);
+        assert!(refused.is_none());
+        let said = next_dialog(&ctx, &window, None);
+        let said = said.downcast::<adw::AlertDialog>().unwrap();
+        assert!(said.body().contains("uncommitted"));
+        said.force_close();
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn settings_that_could_not_be_saved_after_their_dialog_closed_say_so() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueUnsaved", true);
+        let ctx = glib::MainContext::default();
+        let window = test_window(&app, &ctx);
+        window.present();
+        window
+            .imp()
+            .open_queue_settings(project.main.clone(), None, |_, _| {});
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let branch = find_all::<adw::EntryRow>(root)
+            .into_iter()
+            .find(|row| row.title() == "Collecting branch")
+            .unwrap();
+        branch.set_text("main");
+        button_labelled(root, "Save").unwrap().emit_clicked();
+        dialog.force_close();
+        let said = next_dialog(&ctx, &window, Some(&dialog));
+        let said = said.downcast::<adw::AlertDialog>().unwrap();
+        assert_eq!(said.heading().as_deref(), Some(CANNOT_CHANGE));
+        said.force_close();
+        window.destroy();
     }
 
     #[test]

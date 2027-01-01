@@ -694,7 +694,7 @@ impl TranscriptView {
             let (Some(view), Some(model)) = (weak.upgrade(), weak_model.upgrade()) else {
                 return;
             };
-            glib::idle_add_local_once(move || {
+            super::once_beside_redraws(move || {
                 if !view.stick.get() {
                     view.load_older(&model.borrow());
                 }
@@ -776,7 +776,7 @@ impl TranscriptView {
             return;
         }
         let weak = self.this.clone();
-        glib::idle_add_local_once(move || {
+        super::once_beside_redraws(move || {
             let Some(view) = weak.upgrade() else {
                 return;
             };
@@ -855,7 +855,7 @@ impl TranscriptView {
 
     fn queue_evict_newer(&self) {
         let weak = self.this.clone();
-        glib::idle_add_local_once(move || {
+        super::once_beside_redraws(move || {
             let Some(view) = weak.upgrade() else {
                 return;
             };

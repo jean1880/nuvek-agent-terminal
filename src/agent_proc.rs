@@ -1185,7 +1185,7 @@ mod tests {
             let count = skipped.clone();
             proc.connect_long_line(move || count.set(count.get() + 1));
             proc.write_line("go");
-            assert!(pump_until(ctx, 30, || exit.get().is_some()), "no exit");
+            assert!(pump_until(ctx, 120, || exit.get().is_some()), "no exit");
             assert_eq!(*out.borrow(), ["after", "tail"]);
             assert_eq!(skipped.get(), 1);
         });

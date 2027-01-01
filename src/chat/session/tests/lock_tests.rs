@@ -38,6 +38,18 @@ impl Place {
     }
 
     fn start(&self, body: &str, mode: Mode) -> (Rc<ChatSession>, Seen) {
+        self.start_with(body, mode, &[])
+    }
+
+    fn start_with(
+        &self,
+        body: &str,
+        mode: Mode,
+        variables: &[(&str, &str)],
+    ) -> (Rc<ChatSession>, Seen) {
+        let given = variables
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()));
         let store = Rc::new(Store::open_in_memory().expect("store"));
         let thread = fresh(&store, &self.project.to_string_lossy());
         let (sink, seen) = make_sink();
@@ -46,7 +58,9 @@ impl Place {
             ..scripted(&self.project, body)
         };
         let env = LaunchEnv {
-            env: vec![("HOME".into(), self.home.to_string_lossy().into_owned())],
+            env: given
+                .chain([("HOME".into(), self.home.to_string_lossy().into_owned())])
+                .collect(),
             unset: vec!["CLAUDE_CONFIG_DIR".into()],
         };
         let session = ChatSession::with_env(
@@ -245,6 +259,40 @@ fn bubblewrap_works() -> bool {
         eprintln!("bubblewrap cannot make a lock here; skipping");
     }
     works
+}
+
+#[test]
+fn a_locked_agent_is_given_one_sign_in() {
+    if !bubblewrap_works() {
+        return;
+    }
+    in_loop(|ctx| {
+        let file = r#"{"claudeAiOauth":{"accessToken":"from-file","refreshToken":"renews"}}"#;
+        let body = "echo \"$ANTHROPIC_API_KEY|$CLAUDE_CODE_OAUTH_TOKEN\" > seen; \
+                    cat ~/.claude/.credentials.json >> seen; echo up > up; cat > /dev/null";
+        let both = [
+            ("CLAUDE_CODE_OAUTH_TOKEN", "second"),
+            ("ANTHROPIC_API_KEY", "first"),
+        ];
+        for (given, wanted, copies) in [
+            (&both[..], vec!["first|"], 2),
+            (
+                &[],
+                vec!["|", r#"{"claudeAiOauth":{"accessToken":"from-file"}}"#],
+                3,
+            ),
+        ] {
+            let place = Place::new();
+            let _lock = LockGuard::on(place.helper(HELPER));
+            std::fs::write(place.home.join(".claude/.credentials.json"), file).expect("file");
+            let (session, seen) = place.start_with(body, Mode::Ask, given);
+            let up = place.project.join("up");
+            assert!(pump_until(ctx, 20, || up.exists()), "{:?}", notices(&seen));
+            assert_eq!(lines(place.project.join("seen")), wanted);
+            assert_eq!(place.copies(), copies);
+            session.shutdown(false);
+        }
+    });
 }
 
 #[test]

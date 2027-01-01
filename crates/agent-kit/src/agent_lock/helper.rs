@@ -343,7 +343,8 @@ mod tests {
         std::fs::write(at("empty"), "").expect("file");
         std::fs::write(at("full"), "x").expect("file");
         std::fs::write(at("closed"), "x").expect("file");
-        std::fs::set_permissions(at("closed"), std::fs::Permissions::from_mode(0)).expect("chmod");
+        std::fs::set_permissions(at("closed"), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
         std::fs::create_dir(at("folder")).expect("dir");
         for (name, hidden) in [
             ("missing", true),

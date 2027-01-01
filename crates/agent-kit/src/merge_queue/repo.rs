@@ -3,14 +3,18 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use super::claim::{self, Claim};
 use super::scratch::{clean_env, pair, run, text};
 use crate::git::failure_message;
 use crate::merge::config_env;
 
 pub(super) const REPO_TIMEOUT_SECS: u64 = 30;
 const VIEW_TRIES: u32 = 100;
+const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
+const LONGEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 #[cfg(test)]
 thread_local! {
@@ -33,18 +37,12 @@ pub(super) struct Repo {
 #[derive(Debug)]
 struct View(PathBuf);
 
-/// A checkout that has a branch out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Holder {
-    place: String,
-    head: Option<String>,
-}
-
 /// Why the collecting branch was not moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NotMoved {
     Refused(String),
     Stop(String),
+    Cancelled,
 }
 
 impl View {
@@ -89,30 +87,8 @@ impl Drop for View {
     }
 }
 
-/// Returns what a HEAD names: a ref, or nothing when it is detached or gone.
-fn head_target(dir: &Path) -> std::io::Result<Option<String>> {
-    let head = dir.join("HEAD");
-    if let Ok(link) = std::fs::read_link(&head) {
-        return Ok(Some(link.to_string_lossy().into_owned()));
-    }
-    match std::fs::read(&head) {
-        Ok(held) => Ok(text(&held)
-            .strip_prefix("ref:")
-            .map(|name| name.trim().to_owned())),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Returns the commit a checkout's HEAD was last set to, from its log.
-fn last_head(dir: &Path) -> Option<String> {
-    let log = std::fs::read(dir.join("logs/HEAD")).ok()?;
-    let log = String::from_utf8_lossy(&log);
-    log.lines()
-        .next_back()?
-        .split(' ')
-        .nth(1)
-        .map(str::to_owned)
+fn unread(why: std::io::Error) -> String {
+    format!("Could not read what is checked out: {why}")
 }
 
 fn checked_out(name: &str, place: &str) -> String {
@@ -284,48 +260,81 @@ impl Repo {
         Ok(names)
     }
 
-    /// Returns every name a HEAD can reach `branch` by: its own, and the refs that point at it.
-    fn names_of(&self, branch: &str) -> Result<BTreeSet<String>, String> {
-        let pointers = self.pointers("refs/heads/")?;
-        let mut names = BTreeSet::from([format!("refs/heads/{branch}")]);
-        loop {
-            let known = names.len();
-            for (name, leads_to) in &pointers {
-                if names.contains(leads_to) {
-                    names.insert(name.clone());
-                }
+    /// Follows a checkout's HEAD through every symbolic ref, and returns each name on the way.
+    fn head_names(&self, dir: &Path) -> std::io::Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        let mut next = self.points_at(&dir.join("HEAD"))?;
+        while let Some(name) = next {
+            let own = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"]
+                .iter()
+                .any(|private| name.starts_with(private));
+            let file = if own { dir } else { &self.git_dir }.join(&name);
+            let safe = Path::new(&name)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+            if !names.insert(name) || !safe {
+                break;
             }
-            if names.len() == known {
-                return Ok(names);
+            next = self.points_at(&file)?;
+        }
+        Ok(names)
+    }
+
+    /// Returns the ref that the file of a HEAD or a ref points at, if it does.
+    fn points_at(&self, file: &Path) -> std::io::Result<Option<String>> {
+        if let Ok(link) = std::fs::read_link(file) {
+            if link.starts_with("refs") {
+                return Ok(Some(link.to_string_lossy().into_owned()));
             }
+            let real = file.canonicalize().unwrap_or(link);
+            if let Ok(name) = real.strip_prefix(&self.git_dir) {
+                return Ok(Some(name.to_string_lossy().into_owned()));
+            }
+        }
+        match std::fs::read(file) {
+            Ok(held) => Ok(text(&held)
+                .strip_prefix("ref:")
+                .map(|name| name.trim().to_owned())),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
     }
 
-    /// Returns the checkout that has one of `names` out, or is rebasing or bisecting it, read from files alone.
-    fn holder(&self, names: &BTreeSet<String>) -> Result<Option<Holder>, String> {
-        let unread = |e: std::io::Error| format!("Could not read what is checked out: {e}");
+    /// Returns the settings folder and the place of every checkout but the queues' claims, read from files alone.
+    fn checkouts(&self) -> Result<Vec<(PathBuf, String)>, String> {
         let mut checkouts = vec![(self.git_dir.clone(), self.main.display().to_string())];
-        match std::fs::read_dir(self.git_dir.join("worktrees")) {
-            Ok(linked) => {
-                for entry in linked {
-                    let dir = entry.map_err(unread)?.path();
-                    let place = std::fs::read_to_string(dir.join("gitdir")).map_or_else(
-                        |_| dir.display().to_string(),
-                        |at| at.trim().trim_end_matches("/.git").to_owned(),
-                    );
-                    checkouts.push((dir, place));
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+        let linked = match std::fs::read_dir(self.git_dir.join("worktrees")) {
+            Ok(linked) => linked,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(checkouts),
             Err(e) => return Err(unread(e)),
+        };
+        for entry in linked {
+            let dir = entry.map_err(unread)?.path();
+            if claim::is_claim(&dir) {
+                continue;
+            }
+            let place = std::fs::read_to_string(dir.join("gitdir")).map_or_else(
+                |_| dir.display().to_string(),
+                |at| at.trim().trim_end_matches("/.git").to_owned(),
+            );
+            checkouts.push((dir, place));
         }
-        for (dir, place) in checkouts {
-            if head_target(&dir)
-                .map_err(unread)?
-                .is_some_and(|target| names.contains(&target))
-            {
-                let head = last_head(&dir);
-                return Ok(Some(Holder { place, head }));
+        Ok(checkouts)
+    }
+
+    /// Returns the place that has branch `name` out, or is rebasing or bisecting it.
+    fn holder(&self, name: &str) -> Result<Option<String>, String> {
+        let full = format!("refs/heads/{name}");
+        for (dir, place) in self.checkouts()? {
+            if self.head_names(&dir).map_err(unread)?.contains(&full) {
+                return Ok(Some(place));
             }
             for file in [
                 "rebase-merge/head-name",
@@ -335,13 +344,32 @@ impl Repo {
             ] {
                 let held = std::fs::read(dir.join(file)).unwrap_or_default();
                 let held = String::from_utf8_lossy(&held);
-                if held.lines().any(|line| {
-                    names.contains(line.trim())
-                        || names.contains(&format!("refs/heads/{}", line.trim()))
-                }) {
-                    let place = format!("an unfinished operation ({})", dir.display());
-                    return Ok(Some(Holder { place, head: None }));
+                if held
+                    .lines()
+                    .any(|line| line.trim() == full || line.trim() == name)
+                {
+                    return Ok(Some(format!("an unfinished operation ({})", dir.display())));
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Says where git may be in the middle of a checkout: a lock it holds, or an index it just wrote.
+    fn git_at_work(&self) -> Result<Option<String>, String> {
+        for (dir, place) in self.checkouts()? {
+            for lock in ["index.lock", "HEAD.lock"].map(|lock| dir.join(lock)) {
+                if std::fs::symlink_metadata(&lock).is_ok() {
+                    return Ok(Some(format!(
+                        "{place}. If no git runs there, {} was left by one that was stopped: \
+                         delete that file",
+                        lock.display()
+                    )));
+                }
+            }
+            let written = std::fs::metadata(dir.join("index")).and_then(|index| index.modified());
+            if written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < SETTLE)) {
+                return Ok(Some(format!("{place}. Wait until it is done")));
             }
         }
         Ok(None)
@@ -350,11 +378,12 @@ impl Repo {
     /// Returns the collecting branch's commit, refusing a branch the queue may not move.
     pub fn collecting_tip(&self, name: &str) -> Result<String, String> {
         crate::worktree::precheck_name(name, "collecting branch")?;
-        let valid = self.run(&["check-ref-format", &format!("refs/heads/{name}")])?;
+        let full = format!("refs/heads/{name}");
+        let valid = self.run(&["check-ref-format", &full])?;
         if !valid.status.success() {
             return Err(format!("'{name}' is not a valid branch name"));
         }
-        let symbolic = self.run(&["symbolic-ref", "-q", &format!("refs/heads/{name}")])?;
+        let symbolic = self.run(&["symbolic-ref", "-q", &full])?;
         if symbolic.status.code() != Some(1) {
             return Err(format!(
                 "{name} only points at another branch, so the queue does not move it"
@@ -366,49 +395,76 @@ impl Repo {
                  another branch."
             ));
         }
-        if let Some(holder) = self.holder(&self.names_of(name)?)? {
-            return Err(checked_out(name, &holder.place));
+        if let Some(place) = self.holder(name)? {
+            return Err(checked_out(name, &place));
+        }
+        let pointers = self.pointers("refs/heads/")?;
+        if let Some((alias, _)) = pointers.iter().find(|(_, leads_to)| *leads_to == full) {
+            return Err(format!(
+                "{alias} points at {name}, and git would let it be checked out while the queue \
+                 moves {name}. Collect into another branch."
+            ));
         }
         self.tip(name)
     }
 
-    /// Sets a branch to `to`, only if it is still at `from`.
-    fn set(&self, name: &str, to: &str, from: &str, why: &str) -> Result<(), String> {
-        let name = format!("refs/heads/{name}");
-        self.ask(&["update-ref", "--no-deref", "-m", why, &name, to, from])
-            .map(|_| ())
+    /// Claims the collecting branch once no checkout has it out and git is at work in none.
+    fn claim(&self, name: &str, queue: &str, cancel: &AtomicBool) -> Result<Claim, NotMoved> {
+        let started = Instant::now();
+        loop {
+            let claim = Claim::take(&self.git_dir, queue, name).map_err(NotMoved::Stop)?;
+            std::thread::sleep(SETTLE);
+            let busy = self.git_at_work().map_err(NotMoved::Stop)?;
+            if let Some(place) = self.holder(name).map_err(NotMoved::Stop)? {
+                return Err(NotMoved::Stop(checked_out(name, &place)));
+            }
+            let Some(busy) = busy else {
+                return Ok(claim);
+            };
+            drop(claim);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(NotMoved::Cancelled);
+            }
+            if started.elapsed() >= LONGEST_WAIT {
+                return Err(NotMoved::Stop(format!(
+                    "{name} was not moved, because git is at work in {busy}, then start the \
+                     queue again."
+                )));
+            }
+            std::thread::sleep(SETTLE);
+        }
     }
 
-    /// Moves the collecting branch from `before` to `after`, and back if it was checked out meanwhile.
-    pub fn advance(&self, name: &str, before: &str, after: &str) -> Result<(), NotMoved> {
-        let names = self.names_of(name).map_err(NotMoved::Stop)?;
-        if let Some(holder) = self.holder(&names).map_err(NotMoved::Stop)? {
-            return Err(NotMoved::Stop(checked_out(name, &holder.place)));
-        }
+    /// Moves the collecting branch from `before` to `after` while a claim keeps it from being checked out.
+    pub fn advance(
+        &self,
+        name: &str,
+        (before, after): (&str, &str),
+        queue: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), NotMoved> {
+        let _claim = self.claim(name, queue, cancel)?;
         #[cfg(test)]
         BEFORE_MOVE.with(|f| f.borrow().iter().for_each(|f| f()));
-        self.set(name, after, before, "merge queue: tests passed")
-            .map_err(NotMoved::Refused)?;
+        let full = format!("refs/heads/{name}");
+        let why = "merge queue: tests passed";
+        self.ask(&["update-ref", "--no-deref", "-m", why, &full, after, before])
+            .map_err(|why| NotMoved::Refused(self.explained(&full, why)))?;
         #[cfg(test)]
         AFTER_MOVE.with(|f| f.borrow().iter().for_each(|f| f()));
-        let Some(holder) = self.holder(&names).map_err(NotMoved::Stop)? else {
-            return Ok(());
-        };
-        if holder.head.as_deref() == Some(after) {
-            return Ok(());
+        Ok(())
+    }
+
+    /// Adds what to do to git's reason for not moving a ref, when a lock on it is the cause.
+    fn explained(&self, full: &str, why: String) -> String {
+        let lock = self.git_dir.join(format!("{full}.lock"));
+        if std::fs::symlink_metadata(&lock).is_err() {
+            return why;
         }
-        let place = &holder.place;
-        Err(NotMoved::Stop(
-            match self.set(name, before, after, "merge queue: checked out meanwhile") {
-                Ok(()) => format!(
-                    "{name} was checked out in {place} while the queue moved it, so it was moved \
-                     back. Switch that checkout to another branch, then start the queue again."
-                ),
-                Err(why) => format!(
-                    "{name} was checked out in {place} while the queue moved it, and could not \
-                     be moved back: {why}. Its new commit is {after}."
-                ),
-            },
-        ))
+        format!(
+            "{full} was not moved, because {} exists. If no git runs in the repository, it was \
+             left by one that was stopped: delete that file, then start the queue again.",
+            lock.display()
+        )
     }
 }

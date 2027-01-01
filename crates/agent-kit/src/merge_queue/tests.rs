@@ -467,53 +467,369 @@ impl Drop for Around {
     }
 }
 
-#[test]
-fn a_checkout_made_just_before_the_move_gets_its_branch_back() {
-    for in_main in [false, true] {
-        let Some(f) = fixture(GOOD) else { return };
-        f.branch("one", &[("one.txt", "1\n")]);
-        let id = f.join("one");
-        let start = f.tip("sprint");
-        let (main, wt) = (f.main.clone(), f.root.join("late"));
-        let place = if in_main { main.clone() } else { wt.clone() };
-        let around = Around::the_move(&repo::BEFORE_MOVE, move || {
-            if in_main {
-                sh(&main, &["checkout", "-q", "sprint"]);
-            } else {
-                let wt = wt.to_str().unwrap();
-                sh(&main, &["worktree", "add", "-q", wt, "sprint"]);
-            }
-        });
-        let err = f.run().unwrap_err();
-        drop(around);
-        assert!(err.contains("moved back"), "{err}");
-        assert!(err.contains(place.to_str().unwrap()), "{err}");
-        assert_eq!(f.tip("sprint"), start);
-        assert_eq!(sh(&place, &["status", "--porcelain"]), "");
-        assert_eq!(f.entry(id).state, MergeState::Passed);
-        assert!(f.run().unwrap_err().contains("checked out"));
-        sh(&place, &["checkout", "-q", "--detach"]);
-        f.run().unwrap();
-        assert_eq!(f.entry(id).state, MergeState::Merged);
-        assert_eq!(f.merges(), 1);
+impl Fixture {
+    /// Adds a linked worktree at a detached commit.
+    fn linked(&self, name: &str) -> PathBuf {
+        let at = self.root.join(name);
+        let arg = at.to_str().unwrap();
+        sh(&self.main, &["worktree", "add", "-q", "--detach", arg]);
+        at
+    }
+
+    fn claim(&self) -> PathBuf {
+        let name = format!("agent-terminal-merge-queue-{}", self.queue.id);
+        self.main.join(".git/worktrees").join(name)
     }
 }
 
 #[test]
-fn a_checkout_made_just_after_the_move_keeps_the_merge() {
+fn git_checks_the_collecting_branch_out_nowhere_while_it_moves() {
+    for when in [&repo::BEFORE_MOVE, &repo::AFTER_MOVE] {
+        let Some(f) = fixture(GOOD) else { return };
+        f.branch("one", &[("one.txt", "1\n")]);
+        let id = f.join("one");
+        let wt = f.linked("linked");
+        let (main, at) = (f.main.clone(), wt.clone());
+        let new = f.root.join("new").to_str().unwrap().to_owned();
+        let around = Around::the_move(when, move || {
+            for (dir, args) in [
+                (&main, vec!["checkout", "-q", "sprint"]),
+                (&at, vec!["switch", "-q", "sprint"]),
+                (&main, vec!["worktree", "add", "-q", &new, "sprint"]),
+            ] {
+                let out = sh_output(dir, &args);
+                let why = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success() && why.contains("already"), "{why}");
+            }
+            sh(&main, &["worktree", "prune"]);
+        });
+        assert_eq!(f.run(), Ok(RunEnd::Empty));
+        drop(around);
+        assert_eq!(f.entry(id).after_commit, Some(f.tip("sprint")));
+        assert!(!f.claim().exists());
+        sh(&wt, &["switch", "-q", "sprint"]);
+        assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+        assert!(wt.join("one.txt").exists());
+    }
+}
+
+#[test]
+fn a_checkout_forced_after_the_move_is_never_rolled_back_under_it() {
     let Some(f) = fixture(GOOD) else { return };
+    sh(&f.main, &["config", "core.logAllRefUpdates", "false"]);
     f.branch("one", &[("one.txt", "1\n")]);
     let id = f.join("one");
-    let (main, wt) = (f.main.clone(), f.root.join("late"));
-    let at = wt.to_str().unwrap().to_owned();
+    let wt = f.linked("linked");
+    let at = wt.clone();
     let around = Around::the_move(&repo::AFTER_MOVE, move || {
-        sh(&main, &["worktree", "add", "-q", &at, "sprint"]);
+        sh(
+            &at,
+            &["checkout", "-q", "--ignore-other-worktrees", "sprint"],
+        );
     });
     assert_eq!(f.run(), Ok(RunEnd::Empty));
     drop(around);
     assert_eq!(f.entry(id).after_commit, Some(f.tip("sprint")));
+    assert_eq!(f.merges(), 1);
     assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
-    assert!(wt.join("one.txt").exists());
+}
+
+/// Waits a while for a file to appear.
+fn appears(file: &Path) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !file.exists() {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn a_checkout_already_writing_its_files_is_waited_for() {
+    let Some(f) = fixture(GOOD) else { return };
+    let base = f.branch(
+        "base",
+        &[
+            ("slow.txt", "slow\n"),
+            (".gitattributes", "slow.txt filter=slow\n"),
+        ],
+    );
+    sh(&f.main, &["update-ref", "refs/heads/sprint", &base]);
+    f.branch("one", &[("one.txt", "1\n")]);
+    let id = f.join("one");
+    let wt = f.linked("linked");
+    let (started, go) = (f.root.join("started"), f.root.join("go"));
+    let filter = format!(
+        "touch '{}'; until test -e '{}'; do sleep 0.05; done; cat",
+        started.display(),
+        go.display()
+    );
+    sh(&f.main, &["config", "filter.slow.smudge", &filter]);
+    let end = std::thread::scope(|scope| {
+        f.run_with(Sandbox::Open, &AtomicBool::new(false), &|_, at| {
+            if at == Step::TestsPassed {
+                let (wt, go) = (wt.clone(), go.clone());
+                scope.spawn(move || sh(&wt, &["checkout", "-q", "sprint"]));
+                assert!(appears(&started));
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(700));
+                    fs::write(go, "").unwrap();
+                });
+            }
+        })
+    });
+    assert!(end.unwrap_err().contains("checked out"));
+    assert_eq!(f.tip("sprint"), base);
+    assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+    assert_eq!(f.entry(id).state, MergeState::Passed);
+}
+
+#[test]
+fn a_lock_git_holds_in_any_checkout_is_waited_for_then_named() {
+    let Some(f) = fixture(GOOD) else { return };
+    f.linked("linked");
+    let git_dir = f.main.join(".git");
+    for (n, lock) in ["index.lock", "HEAD.lock", "worktrees/linked/index.lock"]
+        .map(|lock| git_dir.join(lock))
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("branch-{n}");
+        f.branch(&name, &[(&name, "1\n")]);
+        let id = f.join(&name);
+        let start = f.tip("sprint");
+        fs::write(&lock, "").unwrap();
+        let why = f.run().unwrap_err();
+        assert!(why.contains(lock.to_str().unwrap()), "{why}");
+        assert!(why.contains("delete that file"), "{why}");
+        assert_eq!(f.tip("sprint"), start);
+        assert!(lock.exists() && !f.claim().exists());
+
+        let end = std::thread::scope(|scope| {
+            f.run_with(Sandbox::Open, &AtomicBool::new(false), &|_, at| {
+                if at == Step::TestsPassed {
+                    let lock = lock.clone();
+                    scope.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(500));
+                        fs::remove_file(lock).unwrap();
+                    });
+                }
+            })
+        });
+        assert_eq!(end, Ok(RunEnd::Empty));
+        assert_eq!(f.entry(id).state, MergeState::Merged);
+    }
+}
+
+#[test]
+fn a_stop_while_git_is_waited_for_leaves_the_branch_waiting() {
+    let Some(f) = fixture(GOOD) else { return };
+    f.branch("one", &[("one.txt", "1\n")]);
+    let id = f.join("one");
+    fs::write(f.main.join(".git/index.lock"), "").unwrap();
+    let cancel = AtomicBool::new(false);
+    let end = f.run_with(Sandbox::Open, &cancel, &|_, at| {
+        if at == Step::TestsPassed {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(end, Ok(RunEnd::Cancelled));
+    assert_eq!(f.entry(id).state, MergeState::Queued);
+}
+
+#[test]
+fn a_lock_left_on_the_collecting_branch_is_named() {
+    let Some(f) = fixture(GOOD) else { return };
+    f.branch("one", &[("one.txt", "1\n")]);
+    let id = f.join("one");
+    let lock = f.main.join(".git/refs/heads/sprint.lock");
+    fs::write(&lock, "").unwrap();
+    let why = f.run().unwrap_err();
+    assert!(why.contains(lock.to_str().unwrap()), "{why}");
+    assert!(why.contains("delete that file"), "{why}");
+    assert!(lock.exists(), "the queue deletes no lock");
+    fs::remove_file(lock).unwrap();
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    assert_eq!(f.entry(id).state, MergeState::Merged);
+}
+
+#[test]
+fn a_checkout_reached_through_other_refs_is_found() {
+    for chain in [
+        &["refs/queue/current"][..],
+        &["refs/worktree/mine", "refs/queue/current"],
+    ] {
+        let Some(f) = fixture(GOOD) else { return };
+        f.branch("one", &[("one.txt", "1\n")]);
+        let id = f.join("one");
+        let wt = f.linked("linked");
+        sh(&wt, &["checkout", "-q", "sprint"]);
+        let mut at = "refs/heads/sprint";
+        for name in chain.iter().rev() {
+            sh(&wt, &["symbolic-ref", name, at]);
+            at = name;
+        }
+        sh(&wt, &["symbolic-ref", "HEAD", at]);
+        let start = f.tip("sprint");
+        let why = f.run().unwrap_err();
+        assert!(why.contains(wt.to_str().unwrap()), "{why}");
+        assert_eq!(f.tip("sprint"), start);
+        assert_eq!(f.entry(id).state, MergeState::Queued);
+    }
+}
+
+#[test]
+fn a_collecting_branch_with_a_second_name_is_refused() {
+    let Some(f) = fixture(GOOD) else { return };
+    sh(
+        &f.main,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/sprint"],
+    );
+    let why = check_settings(&f.queue.settings).unwrap_err();
+    assert!(why.contains("refs/heads/alias"), "{why}");
+}
+
+const KILLED_IN: &str = "AGENT_TERMINAL_TEST_QUEUE";
+
+#[test]
+fn a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart() {
+    if let Ok(root) = std::env::var(KILLED_IN) {
+        let root = PathBuf::from(root);
+        let store = Store::open(&root.join("store/threads.db")).unwrap();
+        let queue = store.unfinished_merge_queues().unwrap().remove(0);
+        let when = if root.join("before").exists() {
+            &repo::BEFORE_MOVE
+        } else {
+            &repo::AFTER_MOVE
+        };
+        let mark = root.join("moving");
+        let _around = Around::the_move(when, move || {
+            fs::write(&mark, "").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let _ = Runner {
+            store: &store,
+            scratch_root: &root.join("scratch"),
+            sandbox: Sandbox::Open,
+            cancel: &AtomicBool::new(false),
+            on_step: &|_, _| {},
+        }
+        .run(&queue.id);
+        return;
+    }
+    for before in [true, false] {
+        let Some(f) = fixture(GOOD) else { return };
+        f.branch("one", &[("one.txt", "1\n")]);
+        let id = f.join("one");
+        let start = f.tip("sprint");
+        if before {
+            fs::write(f.root.join("before"), "").unwrap();
+        }
+        let name = "merge_queue::tests::\
+                    a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(KILLED_IN, &f.root)
+            .env("TMPDIR", &f.root)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let moving = appears(&f.root.join("moving"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(moving, "the queue never came to move the branch");
+
+        assert_eq!(f.tip("sprint") == start, before);
+        assert_eq!(f.entry(id).state, MergeState::Passed);
+        assert!(f.claim().exists());
+        assert!(!sh_output(&f.main, &["checkout", "-q", "sprint"])
+            .status
+            .success());
+        if before {
+            recover(&f.root.join("scratch"), &f.queue).unwrap();
+            assert!(!f.claim().exists());
+        }
+        assert_eq!(f.run(), Ok(RunEnd::Empty));
+        assert!(!f.claim().exists());
+        assert_eq!(f.entry(id).state, MergeState::Merged);
+        assert_eq!(f.merges(), 1);
+        sh(&f.main, &["checkout", "-q", "sprint"]);
+    }
+}
+
+#[test]
+fn a_running_queue_keeps_its_claim_when_another_start_recovers() {
+    let Some(f) = fixture(GOOD) else { return };
+    f.branch("one", &[("one.txt", "1\n")]);
+    f.join("one");
+    let (scratch, queue, claim) = (f.root.join("scratch"), f.queue.clone(), f.claim());
+    let around = Around::the_move(&repo::BEFORE_MOVE, move || {
+        assert_eq!(recover(&scratch, &queue), Ok(()));
+        assert!(claim.exists());
+    });
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    drop(around);
+}
+
+#[test]
+fn a_submodule_whose_settings_name_commands_runs_none() {
+    let Some(f) = fixture("test -f .gitmodules && test -d sub && test -z \"$(ls sub)\"") else {
+        return;
+    };
+    let mark = f.root.join("ran");
+    let run = format!("touch '{}'", mark.display());
+    let wt = f.linked("linked");
+    for (name, to) in [("one", "1"), ("two", "2")] {
+        sh(&wt, &["checkout", "-q", "-b", name, "main"]);
+        fs::write(
+            wt.join(".gitmodules"),
+            format!("[submodule \"sub\"]\n\tpath = sub\n\turl = ext::{run}\n\tupdate = !{run}\n"),
+        )
+        .unwrap();
+        sh(&wt, &["add", ".gitmodules"]);
+        let link = format!("160000,{},sub", to.repeat(40));
+        sh(&wt, &["update-index", "--add", "--cacheinfo", &link]);
+        sh(&wt, &["commit", "-q", "-m", name]);
+    }
+    sh(&wt, &["checkout", "-q", "--detach"]);
+    let module = f.main.join(".git/modules/sub");
+    fs::create_dir_all(f.main.join(".git/modules")).unwrap();
+    sh(&f.main, &["init", "-q", module.to_str().unwrap()]);
+    for dir in [&f.main, &module] {
+        for (key, value) in [
+            ("submodule.recurse", "true"),
+            ("submodule.sub.active", "true"),
+            ("submodule.sub.url", &format!("ext::{run}")),
+            ("submodule.sub.update", &format!("!{run}")),
+            ("core.fsmonitor", &run),
+            ("core.sshCommand", &run),
+            ("protocol.ext.allow", "always"),
+        ] {
+            sh(dir, &["config", key, value]);
+        }
+    }
+    let _ = fs::remove_file(&mark);
+    let ids = [f.join("one"), f.join("two")];
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    assert!(!mark.exists(), "a command of the submodule ran");
+    let [one, two] = ids.map(|id| f.entry(id));
+    assert_eq!(one.state, MergeState::Merged, "{one:?}");
+    assert_eq!(two.state, MergeState::Conflict, "{two:?}");
+}
+
+#[test]
+fn a_replaced_commit_is_tested_as_what_it_really_is() {
+    let Some(f) = fixture(GOOD) else { return };
+    let bad = f.branch("bad", &[("bad.txt", "x\n")]);
+    let good = f.branch("good", &[("good.txt", "x\n")]);
+    sh(&f.main, &["replace", &bad, &good]);
+    let id = f.join("bad");
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    assert_eq!(f.entry(id).branch_tip, bad);
+    assert_eq!(f.entry(id).state, MergeState::TestsFailed);
+    assert_eq!(f.merges(), 0);
 }
 
 #[test]
@@ -1046,8 +1362,10 @@ fn a_last_line_longer_than_the_kept_output_keeps_its_end() {
         assert!(kept.ends_with(&format!("x the reason{end}")), "{end:?}");
         assert!(kept.len() > OUTPUT_TAIL_BYTES / 2, "{}", kept.len());
     }
-    let token = tail_text(b"cdef0123456789 and the reason", true);
-    assert_eq!(token, "[earlier output left out]\n and the reason");
+    let cut = tail_text(b"battery staple\" and the reason", true);
+    assert!(!cut.contains("staple"), "{cut}");
+    let key = tail_text(b"AB\nMIIbody\n-----END KEY-----\nthe reason\n", true);
+    assert_eq!(key, "[earlier output left out]\nthe reason\n");
 
     let Some(f) = fixture("head -c 100000 /dev/zero | tr '\\0' x; printf ' the reason'; exit 1")
     else {
@@ -1059,6 +1377,21 @@ fn a_last_line_longer_than_the_kept_output_keeps_its_end() {
     let entry = f.entry(id);
     assert_eq!(entry.state, MergeState::TestsFailed);
     assert!(entry.output_tail.ends_with("x the reason"));
+}
+
+#[test]
+fn a_quoted_password_cut_in_its_middle_leaves_nothing_behind() {
+    for words in [1, 2, 3] {
+        let quoted = "correct horse battery staple\"";
+        let (_, kept) = quoted.split_at(quoted.match_indices(' ').nth(words - 1).unwrap().0 - 2);
+        let rest = "x".repeat(OUTPUT_TAIL_BYTES - kept.len() - 1);
+        let line = format!("start\nset password=\"{quoted} {rest}");
+        let shown = tail_text(line.as_bytes(), false);
+        assert!(shown.len() > OUTPUT_TAIL_BYTES / 2);
+        for word in ["horse", "battery", "staple"] {
+            assert!(!shown.contains(word), "{words}: {}", &shown[..200]);
+        }
+    }
 }
 
 #[test]

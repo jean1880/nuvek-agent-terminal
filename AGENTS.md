@@ -786,9 +786,17 @@ Architectural mandates, standards, and workflows for this codebase.
   it is judged by, and use the processor, memory and disk until the time limit. The collecting
   branch is checked again before it moves: never the default branch (nor `main` or `master`, nor
   any branch when git cannot tell which is the default), a symbolic ref, or one checked out,
-  rebased or bisected anywhere. It is checked once more right after the move, which is undone by
-  compare-and-swap, with the reason, if the branch was checked out meanwhile. A conflict, failed or late tests, or a commit that cannot be
-  merged sets the branch aside with the last 64 KiB of output, redacted, and the queue goes on; a
+  rebased or bisected anywhere (each HEAD followed through every symbolic ref), nor one with a
+  second name, which git would let be checked out. While it moves, the queue claims it with a
+  linked worktree of its own (`claim.rs`), so git refuses to check it out. A checkout git let
+  through before the claim is waited for: the branch moves only when, half a second after the
+  claim, no checkout has it out, holds an `index.lock` or `HEAD.lock`, or has a fresh index. A move
+  is never undone, and no lock is ever deleted, only named. What remains is a checkout that stalls
+  for longer than that half second between releasing `index.lock` and taking `HEAD.lock` (in a
+  `post-index-change` hook, say), or between git's own check and taking `index.lock`. A claim left
+  by a crash ends with the next run or `merge_queue::recover`. A conflict, failed or late tests, or
+  a commit that cannot be merged sets the branch aside with the last 64 KiB of output, redacted
+  before it is cut, and the queue goes on; a
   fault of the machine stops the run and leaves the entry waiting. After a stop anywhere,
   `Store::unfinished_merge_queues` names what to run again, and git, not the store, says what has
   landed: a tested merge already in the branch is recorded, anything else is merged and tested

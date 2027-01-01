@@ -1,3 +1,4 @@
+mod claim;
 mod confine;
 mod repo;
 mod scratch;
@@ -19,7 +20,8 @@ use crate::store_writer::StoreWriter;
 
 pub const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-const LONGEST_TOKEN: usize = 4096;
+const OUTPUT_READ_BYTES: usize = 1024 * 1024;
+const RUNNING: &str = "This queue is already running";
 
 type StoreResult<T> = Result<T, crate::store::StoreError>;
 
@@ -124,29 +126,51 @@ fn home() -> Option<PathBuf> {
         .filter(|home| home.is_absolute() && home != Path::new("/"))
 }
 
-/// Returns the last of an output as text, from its first whole line when it was cut and one follows.
-fn tail_text(bytes: &[u8], cut: bool) -> String {
-    let from = bytes.len().saturating_sub(OUTPUT_TAIL_BYTES);
-    let kept = &bytes[from..];
-    if !cut && from == 0 {
-        return String::from_utf8_lossy(kept).into_owned();
+/// Ends what a crash of a queue's run left in the repository, unless the queue runs now.
+pub fn recover(scratch_root: &Path, queue: &MergeQueue) -> Result<(), String> {
+    match lock(&scratch_root.join(format!("{}.lock", queue.id))) {
+        Ok(_lock) => claim::release(&queue.settings.repo.join(".git"), &queue.id),
+        Err(why) if why == RUNNING => Ok(()),
+        Err(why) => Err(why),
     }
-    let whole = kept
-        .iter()
-        .position(|b| *b == b'\n')
-        .map(|at| &kept[at + 1..])
-        .filter(|rest| !rest.trim_ascii().is_empty());
-    format!(
-        "[earlier output left out]\n{}",
-        String::from_utf8_lossy(whole.unwrap_or_else(|| past_cut_token(kept)))
-    )
 }
 
-/// Returns the rest of a line cut at its start, less the word that may be part of a secret.
-fn past_cut_token(line: &[u8]) -> &[u8] {
-    let most = LONGEST_TOKEN.min(line.len() / 2);
-    let word = line[..most].iter().position(u8::is_ascii_whitespace);
-    &line[word.unwrap_or(most)..]
+/// Returns what follows the first line, unless that is blank.
+fn after_first_line(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once('\n')?;
+    (!rest.trim().is_empty()).then_some(rest)
+}
+
+/// Returns what follows a PEM block whose start was cut off, or the whole text when there is none.
+fn past_cut_key(text: &str) -> &str {
+    match text.find("-----END ") {
+        Some(end) if !text[..end].contains("-----BEGIN ") => {
+            text[end..].split_once('\n').map_or("", |(_, rest)| rest)
+        }
+        _ => text,
+    }
+}
+
+/// Returns the last of an output as redacted text; `cut` says its first line is not whole.
+fn tail_text(bytes: &[u8], cut: bool) -> String {
+    let all = String::from_utf8_lossy(bytes);
+    let whole = if cut {
+        after_first_line(&all).map_or("[a line too long to check for secrets]", past_cut_key)
+    } else {
+        &all
+    };
+    let clean = agent_core::redact::redact(whole);
+    let from = clean.ceil_char_boundary(clean.len().saturating_sub(OUTPUT_TAIL_BYTES));
+    if !cut && from == 0 {
+        return clean;
+    }
+    let kept = &clean[from..];
+    let kept = if from == 0 {
+        kept
+    } else {
+        after_first_line(kept).unwrap_or(kept)
+    };
+    format!("[earlier output left out]\n{kept}")
 }
 
 /// Takes the lock that keeps a second runner off the same queue.
@@ -166,7 +190,7 @@ fn lock(path: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| failed(&e))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err("This queue is already running".to_owned()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(RUNNING.to_owned()),
         Err(std::fs::TryLockError::Error(e)) => Err(failed(&e)),
     }
 }
@@ -185,6 +209,7 @@ impl<S: QueueStore> Runner<'_, S> {
             return Err("The queue's scratch folder is inside the repository".to_owned());
         }
         let _lock = lock(&self.scratch_root.join(format!("{}.lock", queue.id)))?;
+        claim::release(&queue.settings.repo.join(".git"), &queue.id)?;
         check_settings(&queue.settings)?;
         let repo = Repo::open(&queue.settings.repo)?;
         sweep(&root);
@@ -284,7 +309,7 @@ impl<S: QueueStore> Runner<'_, S> {
             self.sandbox.command(&view, "exit 0"),
             "the test sandbox",
             PROBE_TIMEOUT,
-            OUTPUT_TAIL_BYTES,
+            OUTPUT_READ_BYTES,
             &AtomicBool::new(false),
         )?;
         match ran.end {
@@ -321,7 +346,7 @@ impl<S: QueueStore> Runner<'_, S> {
             self.sandbox.command(&view, &settings.test_command),
             "the tests",
             Duration::from_secs(settings.timeout_secs),
-            OUTPUT_TAIL_BYTES,
+            OUTPUT_READ_BYTES,
             self.cancel,
         )?;
         let output = tail_text(&ran.tail, ran.cut);
@@ -357,8 +382,10 @@ impl<S: QueueStore> Runner<'_, S> {
         if repo.collecting_tip(&settings.collecting)? != before {
             return self.requeue(entry);
         }
-        match repo.advance(&settings.collecting, before, merge) {
+        let commits = (before, merge);
+        match repo.advance(&settings.collecting, commits, &entry.queue_id, self.cancel) {
             Ok(()) => {}
+            Err(NotMoved::Cancelled) => return self.requeue(entry),
             Err(NotMoved::Stop(why)) => return Err(why),
             Err(NotMoved::Refused(why)) => {
                 return match repo.tip(&settings.collecting)? {

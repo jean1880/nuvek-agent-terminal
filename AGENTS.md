@@ -480,6 +480,7 @@ Architectural mandates, standards, and workflows for this codebase.
     and the runs), `window/work_report_model.rs` / `window/imp/work_report.rs` (the work report:
     `Store::work_since` reads tasks and queue entries since a time, a merge state this build does
     not know as it is, `agent-kit`'s `branch_work` asks git about the branches within a time limit,
+    through a git folder of its own (`branch_work/reader.rs`) so no program a repository names runs,
     the model words it all; a worker was last heard at its newest event, never at its row's
     `updated_at`, which a restart moves), `window/imp/ask_several.rs` (Ask Several parallel group creation,
     Compare Group view, participant status/actions and persisted budgeted answer adoption;

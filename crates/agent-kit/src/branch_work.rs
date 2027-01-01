@@ -1,81 +1,74 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::git::{git_raw, QUERY_TIMEOUT_SECS};
 use crate::store::{BranchWork, TaskBranch, TaskRun, WorkSince};
-use crate::worktree::has_uncommitted;
 
-type Tips = HashMap<String, String>;
+mod reader;
+use reader::Reader;
 
-/// The local branches of each repository asked about, read once.
-struct Branches {
+/// A repository and the commits its local branches are at.
+struct Repository {
+    reader: Reader,
+    tips: HashMap<String, String>,
+}
+
+/// Each repository asked about, opened once.
+struct Repositories {
     until: Instant,
-    read: HashMap<PathBuf, Option<Tips>>,
+    opened: HashMap<PathBuf, Option<Repository>>,
 }
 
-impl Branches {
-    /// Returns the commits a repository's branches are at, unless it cannot be read in time.
-    fn of(&mut self, repo: &Path) -> Option<&Tips> {
-        if !self.read.contains_key(repo) {
-            let tips = (repo.is_absolute() && Instant::now() < self.until)
-                .then(|| tips(repo))
-                .flatten();
-            self.read.insert(repo.to_path_buf(), tips);
+impl Repositories {
+    /// Returns the repository `dir` is in, unless it cannot be read in time.
+    fn of(&mut self, dir: &Path) -> Option<&Repository> {
+        if !self.opened.contains_key(dir) {
+            let open = || {
+                let reader = Reader::open(dir, self.until)?;
+                let tips = reader.tips()?;
+                Some(Repository { reader, tips })
+            };
+            let opened = dir.is_absolute().then(open).flatten();
+            self.opened.insert(dir.to_path_buf(), opened);
         }
-        self.read.get(repo)?.as_ref()
+        self.opened.get(dir)?.as_ref()
     }
 }
 
-fn tips(repo: &Path) -> Option<Tips> {
-    let format = "--format=%(refname:lstrip=2) %(objectname)";
-    let out = git_raw(
-        repo,
-        ["for-each-ref", format, "refs/heads"],
-        &[],
-        QUERY_TIMEOUT_SECS,
-    )
-    .ok()?;
-    let text = String::from_utf8_lossy(&out);
-    let pairs = text.lines().filter_map(|line| line.rsplit_once(' '));
-    Some(pairs.map(|(name, tip)| (name.into(), tip.into())).collect())
-}
-
-/// Returns whether `tip` has a commit that `base` has not.
-fn is_ahead(repo: &Path, base: &str, tip: &str) -> Option<bool> {
-    if base.starts_with('-') {
-        return None;
+/// Returns whether a worktree that may be gone holds work no commit does, if that is certain.
+fn has_uncommitted(reader: &Reader, worktree: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(worktree) {
+        Ok(found) if found.is_dir() => reader.has_uncommitted(worktree),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(false),
+        _ => None,
     }
-    let range = format!("{base}..{tip}");
-    let args = ["rev-list", "-n", "1", range.as_str(), "--"];
-    let out = git_raw(repo, args, &[], QUERY_TIMEOUT_SECS).ok()?;
-    Some(!out.is_empty())
 }
 
-fn work_on(branch: &TaskBranch, tip: &str) -> BranchWork {
+fn work_on(branch: &TaskBranch, tip: &str, reader: &Reader) -> BranchWork {
+    match has_uncommitted(reader, &branch.worktree) {
+        None => return BranchWork::Unread,
+        Some(true) => return BranchWork::Uncommitted,
+        Some(false) => {}
+    }
     let Some(base) = &branch.base else {
-        return BranchWork::Unread;
+        return BranchWork::Unbased;
     };
-    match is_ahead(&branch.repo, base, tip) {
+    match reader.is_ahead(base, tip) {
         None => BranchWork::Unread,
         Some(true) => BranchWork::Committed,
-        Some(false) if !branch.worktree.is_dir() => BranchWork::Empty,
-        Some(false) => match has_uncommitted(&branch.worktree) {
-            Ok(true) => BranchWork::Uncommitted,
-            Ok(false) => BranchWork::Empty,
-            Err(_) => BranchWork::Unread,
-        },
+        Some(false) => BranchWork::Empty,
     }
 }
 
 /// Notes what git says now of the branches in `work`, leaving unread what it has not answered by `until`.
 pub fn read_branches(work: &mut WorkSince, until: Instant) {
-    let mut branches = Branches {
+    let mut repositories = Repositories {
         until,
-        read: HashMap::new(),
+        opened: HashMap::new(),
     };
     for queue in &mut work.queues {
-        let Some(tips) = branches.of(&queue.repo) else {
+        let Some(Repository { tips, .. }) = repositories.of(&queue.repo) else {
             continue;
         };
         queue.collecting_now = tips.get(&queue.collecting).cloned();
@@ -87,13 +80,12 @@ pub fn read_branches(work: &mut WorkSince, until: Instant) {
         let Some(branch) = task.branch.as_mut().filter(|_| task.run != TaskRun::Active) else {
             continue;
         };
-        let Some(tips) = branches.of(&branch.repo) else {
+        let Some(Repository { reader, tips }) = repositories.of(&branch.repo) else {
             continue;
         };
         branch.work = match tips.get(&branch.name) {
             None => BranchWork::Gone,
-            Some(_) if Instant::now() >= until => BranchWork::Unread,
-            Some(tip) => work_on(branch, tip),
+            Some(tip) => work_on(branch, tip, reader),
         };
     }
 }
@@ -131,6 +123,206 @@ mod tests {
             }),
             recent: true,
         }
+    }
+
+    /// A repository with one worker's worktree, and a program that leaves a mark when it runs.
+    struct Planted {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        main: PathBuf,
+        base: String,
+    }
+
+    impl Planted {
+        fn new() -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            if !git_or_skip() {
+                return None;
+            }
+            let tmp = tempfile::tempdir().expect("tmp");
+            let root = tmp.path().canonicalize().expect("real");
+            let main = root.join("main");
+            std::fs::create_dir(&main).expect("dir");
+            let files: [(&str, &[u8]); 2] =
+                [("a.txt", b"a\n"), (".gitattributes", b"*.txt filter=odd\n")];
+            init_repo_at(&main, &files);
+            let base = git(&main, &["rev-parse", "HEAD"]);
+            let planted = Self {
+                _tmp: tmp,
+                base,
+                main,
+                root,
+            };
+            let at = planted.worktree();
+            let at = at.to_str().expect("path");
+            git(&planted.main, &["worktree", "add", "-q", "-b", "w", at]);
+            let text = format!("#!/bin/sh\ntouch '{}'\ncat\n", planted.mark().display());
+            std::fs::write(planted.program(), text).expect("program");
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(planted.program(), mode).expect("mode");
+            Some(planted)
+        }
+
+        fn worktree(&self) -> PathBuf {
+            self.root.join("w")
+        }
+
+        fn mark(&self) -> PathBuf {
+            self.root.join("ran")
+        }
+
+        fn program(&self) -> PathBuf {
+            self.root.join("program")
+        }
+
+        /// Has the repository in `dir` name the program in its settings.
+        fn plant(&self, dir: &Path, key: &str) {
+            let program = self.program();
+            git(dir, &["config", key, program.to_str().expect("path")]);
+        }
+
+        /// Writes a file so that git has to read it again.
+        fn write(&self, name: &str, text: &str) {
+            let file = self.worktree().join(name);
+            std::fs::write(&file, text).expect("write");
+            let later = std::time::SystemTime::now() + Duration::from_secs(60);
+            let file = std::fs::File::options().write(true).open(file);
+            file.expect("open").set_modified(later).expect("time");
+        }
+
+        fn read(&self) -> BranchWork {
+            let mut work = WorkSince {
+                tasks: vec![task(&self.main, "w", &self.base)],
+                queues: Vec::new(),
+            };
+            read_branches(&mut work, Instant::now() + Duration::from_secs(60));
+            assert!(!self.mark().exists(), "a program of the repository ran");
+            work.tasks[0].branch.as_ref().expect("branch").work
+        }
+    }
+
+    #[test]
+    fn a_file_monitor_the_repository_names_is_not_run() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        planted.plant(&planted.main, "core.fsmonitor");
+        assert_eq!(planted.read(), BranchWork::Empty);
+        planted.write("new", "x\n");
+        assert_eq!(planted.read(), BranchWork::Uncommitted);
+    }
+
+    #[test]
+    fn a_clean_filter_the_repository_names_is_not_run() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        planted.plant(&planted.main, "filter.odd.clean");
+        planted.write("a.txt", "a\n");
+        assert_eq!(planted.read(), BranchWork::Empty);
+        planted.write("a.txt", "b\n");
+        assert_eq!(planted.read(), BranchWork::Unread, "only the filter knows");
+        planted.write(".gitattributes", "*.txt filter=odd\n*.md text\n");
+        assert_eq!(planted.read(), BranchWork::Uncommitted);
+    }
+
+    #[test]
+    fn a_process_filter_the_repository_names_is_not_run() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        planted.plant(&planted.main, "filter.odd.process");
+        planted.write("a.txt", "a\n");
+        assert_eq!(planted.read(), BranchWork::Empty);
+        planted.write("a.txt", "b\n");
+        assert_eq!(planted.read(), BranchWork::Unread);
+    }
+
+    #[test]
+    fn a_worktree_whose_git_file_was_replaced_is_unread_and_runs_nothing() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        let at = planted.worktree();
+        std::fs::remove_file(at.join(".git")).expect("remove");
+        git(&at, &["init", "-q"]);
+        planted.plant(&at, "core.fsmonitor");
+        assert_eq!(planted.read(), BranchWork::Unread);
+        let moved = planted.root.join("other.git");
+        std::fs::rename(at.join(".git"), &moved).expect("move");
+        std::os::unix::fs::symlink(&moved, at.join(".git")).expect("link");
+        assert_eq!(planted.read(), BranchWork::Unread);
+        std::fs::remove_file(at.join(".git")).expect("remove");
+        let text = format!("gitdir: {}\n", moved.display());
+        std::fs::write(at.join(".git"), text).expect("write");
+        assert_eq!(planted.read(), BranchWork::Unread);
+    }
+
+    #[test]
+    fn a_repository_inside_a_worktree_is_not_asked() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        let inner = planted.worktree().join("inner");
+        std::fs::create_dir(&inner).expect("dir");
+        init_repo_at(&inner, &[("b.txt", b"b\n")]);
+        planted.plant(&inner, "core.fsmonitor");
+        assert_eq!(planted.read(), BranchWork::Uncommitted);
+        let link = format!("160000,{},inner", git(&inner, &["rev-parse", "HEAD"]));
+        let at = planted.worktree();
+        git(&at, &["update-index", "--add", "--cacheinfo", &link]);
+        git(&at, &["commit", "-q", "-m", "inner"]);
+        assert_eq!(planted.read(), BranchWork::Unread, "it may hold changes");
+        std::fs::remove_dir_all(&inner).expect("remove");
+        std::fs::create_dir(&inner).expect("dir");
+        assert_eq!(planted.read(), BranchWork::Committed);
+    }
+
+    #[test]
+    fn harmless_settings_still_count_and_a_lead_may_be_in_a_worktree_or_a_folder_below() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(mut planted) = Planted::new() else {
+            return;
+        };
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(planted.worktree().join("a.txt"), mode).expect("mode");
+        planted.write(".gitattributes", "*.txt filter=odd\n");
+        git(&planted.main, &["config", "core.fileMode", "false"]);
+        assert_eq!(planted.read(), BranchWork::Empty);
+        let lead = planted.root.join("lead");
+        let at = lead.to_str().expect("path");
+        git(
+            &planted.main,
+            &["worktree", "add", "-q", "--detach", at, "HEAD"],
+        );
+        let below = lead.join("below");
+        std::fs::create_dir(&below).expect("dir");
+        planted.main = lead;
+        assert_eq!(planted.read(), BranchWork::Empty);
+        let mut work = WorkSince {
+            tasks: vec![task(&below, "w", &planted.base)],
+            queues: Vec::new(),
+        };
+        if let Some(branch) = &mut work.tasks[0].branch {
+            branch.worktree = planted.worktree();
+        }
+        read_branches(&mut work, Instant::now() + Duration::from_secs(60));
+        let found = work.tasks[0].branch.as_ref().map(|b| b.work);
+        assert_eq!(found, Some(BranchWork::Empty));
+    }
+
+    #[test]
+    fn a_commit_with_uncommitted_files_beside_it_is_not_called_committed() {
+        let Some(planted) = Planted::new() else {
+            return;
+        };
+        let at = planted.worktree();
+        git(&at, &["commit", "-q", "--allow-empty", "-m", "done"]);
+        assert_eq!(planted.read(), BranchWork::Committed);
+        planted.write("new", "x\n");
+        assert_eq!(planted.read(), BranchWork::Uncommitted);
+        std::fs::remove_dir_all(&at).expect("remove");
+        assert_eq!(planted.read(), BranchWork::Committed);
     }
 
     #[test]

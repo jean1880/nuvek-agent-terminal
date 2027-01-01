@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use agent_core::catalog::parse_claude_initialize;
+use agent_core::claude::{STREAM_ARGS, USAGE_REQUEST};
 use agent_core::quota::{claude_account, claude_signed_out, claude_usage};
 use gtk4::glib;
 use serde_json::Value;
@@ -69,16 +70,10 @@ fn request(id: &str, subtype: &str) -> String {
 }
 
 fn argv(program: &str) -> Vec<String> {
-    [
-        program,
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-    ]
-    .map(str::to_owned)
-    .to_vec()
+    std::iter::once(program)
+        .chain(STREAM_ARGS)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Returns the `request_id` of a `control_response` frame.
@@ -156,7 +151,7 @@ pub async fn probe_claude(program: &str, env: &AgentEnv) -> ProbeResult {
     };
     wait(&init, INIT_TIMEOUT).await;
     if init.borrow().is_some() {
-        proc.write_line(&request(USAGE_ID, "get_usage"));
+        proc.write_line(&request(USAGE_ID, USAGE_REQUEST));
         wait(&usage, USAGE_TIMEOUT).await;
     }
     proc.terminate();

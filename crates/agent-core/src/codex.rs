@@ -57,6 +57,15 @@ const QUIET: &[&str] = &[
     "item/autoApprovalReview/completed",
 ];
 
+/// Returns the requests that read Codex's models, account and limits without starting a thread.
+pub fn probe_reads() -> [(&'static str, Value); 3] {
+    [
+        ("model/list", json!({"limit": 100})),
+        ("account/read", json!({})),
+        ("account/rateLimits/read", Value::Null),
+    ]
+}
+
 /// A user message on its way to Codex.
 #[derive(Debug, Clone, PartialEq)]
 struct UserInput {

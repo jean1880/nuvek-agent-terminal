@@ -9,6 +9,7 @@ Everything runs through the Makefile, with standard tools: `cargo nextest` for t
 | `make check` | fmt, Clippy, the no-default-features build, the suite, the display tests, and these scripts' unit tests | CI on every pull request once it is ready for review (`gate / check`, required), and a release |
 | `make coverage` | The suite and the display tests instrumented; HTML and lcov in `target/qa-artifacts/coverage`; fails under `COVERAGE_FLOOR` (Makefile) | CI on every push to master; a release requires it on the release commit |
 | `make test-one T=<name>` | The tests whose names contain `<name>`, display tests included, one at a time | You, rerunning one test |
+| `make test-ci T=<name>` | The same as `test-one`, in a container standing for CI's system (docker or podman; [building.md](../../docs/building.md)) | You, checking a test against CI's git and missing tools |
 | `make test-stress T=<name> [N=30]` | The tests whose names contain `<name>`, `N` times over, no retries, failures summarised at the end. Tests in each pass run in parallel, as in `make test`, so they load each other | You, proving a flaky test fixed (a fix needs a clean stress run, not one green CI) |
 | `make bench T=<name>` | The benchmarks and measurements whose names contain `<name>`, optimised build (`measure` profile: release without LTO), output shown, the `default-filter` exclusions included, one at a time | You, measuring a cost (`resize_cost`, `append_bench`, `stream_cost`) |
 | `make test-gdb T=<name>` | The test whose name contains `<name>` under gdb in batch mode: on a crash, the backtrace, the faulting instructions and the library (or JIT code) holding them, with the GTK renderer named | CI, when a gate or coverage run fails; you, when a test dies by a signal with no panic text |
@@ -22,8 +23,15 @@ system git config, so no test touches your settings, thread store or keyring. Th
 `cargo test` or `cargo nextest` fails with a message instead of opening windows on your desktop.
 
 **Display tests** present windows and measure layout. They are `#[ignore]`d so `make test`
-stays fast, and `make check` runs all of them (`--run-ignored only`) one at a time, so none
-is measured while another loads the machine. A new `#[ignore]`d test is picked up
+stays fast, and `make check` runs all of them (`--run-ignored only`). `make test-display`
+splits them into `DISPLAY_PARTS` parts that run at once (`tools/display_parts.py`; default half
+the CPUs, at most 8; CI sets 2). Each part has its own Xvfb display, D-Bus session, XDG
+directories under `target/test-home/part-N` and runtime directory, and runs one test at a time.
+Each part's output is in `target/qa-artifacts/display-parts/part-N.log`, a failing part is
+printed and named with its tests, and interrupting the run ends every part. The parts share your
+`HOME`. The run fails unless the parts together ran exactly the tests nextest selects. Cargo build
+flags go in `BUILD_ARGS`; `ARGS` refuses them. `make coverage`
+still runs them one at a time. A new `#[ignore]`d test is picked up
 automatically; the only ones never run are named in `.config/nextest.toml`'s
 `default-filter`, each with its reason (network, a benchmark, a measurement). Screenshots the
 layout tests take land in `target/qa-artifacts/screenshots`, which CI uploads.

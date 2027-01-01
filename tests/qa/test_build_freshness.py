@@ -29,9 +29,12 @@ class BuildFreshness(unittest.TestCase):
         """A newer icon, or a newer app icon, is picked up."""
         for resource in (next((ROOT / "assets" / "icons").rglob("*.svg")), ROOT / "assets" / "ca.nuvek.AgentTerminal.svg"):
             check()
-            os.utime(resource)
-            self.assertTrue(rebuilt(check()), resource)
-        check()
+            before = resource.stat()
+            try:
+                os.utime(resource)
+                self.assertTrue(rebuilt(check()), resource)
+            finally:
+                os.utime(resource, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
 if __name__ == "__main__":

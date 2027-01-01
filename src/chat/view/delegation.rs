@@ -1075,7 +1075,7 @@ impl Inner {
             return;
         }
         let weak = Rc::downgrade(self);
-        gtk4::glib::idle_add_local_full(super::beside_redraws(), move || {
+        super::once_beside_redraws(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.worker_flush_queued.set(false);
                 inner.refresh_status();
@@ -1083,7 +1083,6 @@ impl Inner {
                 inner.refresh_worker_inspector();
                 inner.allow_worker_requests();
             }
-            gtk4::glib::ControlFlow::Break
         });
     }
 

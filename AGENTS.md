@@ -810,7 +810,10 @@ Architectural mandates, standards, and workflows for this codebase.
   anything else is merged and tested afresh. `merge_queue::tests` prove these. The app
   (`window/imp/merge_queue.rs`) runs each queue on one named thread, at most one per queue,
   recovers every queue and goes on with the unfinished ones after start-up, and leaves alone a
-  queue the user stopped (`merge_queues.stopped`) until they start it.
+  queue the user stopped (`merge_queues.stopped`) until they start it. A queue that could not be
+  recovered or read then shows why. A branch is checked for work going on or not committed when it
+  is asked for and again right before it joins. No wait holds a window: what is said afterwards
+  goes to the window if it is open still, or else to another open one.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

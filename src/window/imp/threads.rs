@@ -11085,6 +11085,11 @@ pub(super) mod tests {
             WRITER.with(|w| *w.borrow_mut() = Some(writer.clone()));
             Self { reader, writer }
         }
+
+        /// Has worker threads read the store from another file.
+        pub fn read_from(&self, path: std::path::PathBuf) {
+            STORE_PATH.with(|p| *p.borrow_mut() = Some(path));
+        }
     }
 
     impl Drop for InstalledStore {

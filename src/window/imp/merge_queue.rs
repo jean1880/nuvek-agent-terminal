@@ -20,8 +20,8 @@ use super::threads::{off_main, store_job, store_writer, write_job};
 use super::{present_message_over, AgentTerminalWindow};
 use crate::window::diff_panel::SectionMergeAsk;
 use crate::window::merge_queue_model::{
-    entry_words, listed, queue_words, sandbox_missing, Activity, QueueForm, COMMAND_NOTE,
-    MAX_MINUTES, SANDBOX_NOTE,
+    entry_words, listed, project_label, project_name, queue_words, sandbox_missing, Activity,
+    QueueForm, COMMAND_NOTE, MAX_MINUTES, SANDBOX_NOTE,
 };
 
 const WINDOW_WAIT_SECS: u32 = 2;
@@ -40,12 +40,26 @@ struct Run {
     again: bool,
 }
 
-/// A finished branch on its way into a queue.
+impl Run {
+    /// Returns a run that is over, or never began.
+    fn over(activity: Activity) -> Self {
+        Self {
+            activity,
+            cancel: Arc::new(AtomicBool::new(false)),
+            again: false,
+        }
+    }
+}
+
+type Window = super::super::AgentTerminalWindow;
+
+/// A finished branch on its way into a queue, with the thread it was queued from.
 #[derive(Debug, Clone)]
 struct Candidate {
     branch: String,
     repo: PathBuf,
     worktree: PathBuf,
+    thread: Option<String>,
 }
 
 /// A queue as the list shows it.
@@ -61,6 +75,7 @@ thread_local! {
     static RUNS: RefCell<HashMap<String, Run>> = RefCell::new(HashMap::new());
     static STOPPED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
     static CONTINUED: Cell<bool> = const { Cell::new(false) };
+    static UNREAD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -77,13 +92,46 @@ fn sandbox() -> Result<Sandbox, String> {
     Sandbox::find().map_err(|why| sandbox_missing(&why))
 }
 
-fn activity(queue: &str) -> Activity {
-    RUNS.with(|runs| {
-        runs.borrow()
-            .get(queue)
-            .map(|run| run.activity.clone())
-            .unwrap_or_default()
+/// Returns what a queue does, or why it was not continued at the start though branches wait in it.
+fn activity(queue: &str, entries: &[MergeEntry]) -> Activity {
+    let run = RUNS.with(|runs| runs.borrow().get(queue).map(|run| run.activity.clone()));
+    let waits = || entries.iter().any(|entry| !entry.state.is_final());
+    run.unwrap_or_else(|| {
+        UNREAD
+            .with(|why| why.borrow().clone())
+            .filter(|_| waits())
+            .map_or(Activity::Idle, Activity::Failed)
     })
+}
+
+/// Returns the window while it is open: GTK takes a closed one from its application.
+fn open(window: &glib::WeakRef<Window>) -> Option<Window> {
+    window.upgrade().filter(|w| w.application().is_some())
+}
+
+/// Returns the window while it is open, or else another one of the app's.
+fn open_or_other(window: &glib::WeakRef<Window>) -> Option<Window> {
+    open(window).or_else(any_window)
+}
+
+fn any_window() -> Option<Window> {
+    let app = gtk4::gio::Application::default().and_downcast::<adw::Application>()?;
+    first_window(&app)
+}
+
+/// Says what went wrong with something the user asked for, also when its window is gone.
+fn tell(window: &glib::WeakRef<Window>, heading: &str, why: &str) {
+    let why = redact(why);
+    match open_or_other(window) {
+        Some(window) => present_message_over(&window, heading, &why),
+        None => warn!("{heading}: {why}"),
+    }
+}
+
+fn say_it_could_not_go_on() {
+    if let Some(window) = any_window() {
+        window.imp().queue_toast("The merge queue could not go on");
+    }
 }
 
 /// Runs a queue until it is empty, or once more when it is running already.
@@ -163,10 +211,7 @@ fn ended(queue: &str, end: Result<RunEnd, String>) {
         Ok(end) => info!(?end, "a merge queue's run ended"),
         Err(why) => {
             warn!("a merge queue could not go on: {}", redact(why));
-            let app = gtk4::gio::Application::default().and_downcast::<adw::Application>();
-            if let Some(window) = app.as_ref().and_then(first_window) {
-                window.imp().queue_toast("The merge queue could not go on");
-            }
+            say_it_could_not_go_on();
         }
     }
     if again {
@@ -186,14 +231,16 @@ async fn set_stopped(queue: &str, stopped: bool) -> Result<(), String> {
     });
     if stopped {
         RUNS.with(|runs| {
-            if let Some(run) = runs.borrow_mut().get_mut(queue) {
-                run.again = false;
-                if run.activity == Activity::Running {
-                    run.activity = Activity::Stopping;
-                    run.cancel.store(true, Ordering::Relaxed);
-                } else if matches!(run.activity, Activity::Failed(_)) {
-                    run.activity = Activity::Idle;
-                }
+            let mut runs = runs.borrow_mut();
+            let run = runs
+                .entry(queue.to_owned())
+                .or_insert_with(|| Run::over(Activity::Idle));
+            run.again = false;
+            if run.activity == Activity::Running {
+                run.activity = Activity::Stopping;
+                run.cancel.store(true, Ordering::Relaxed);
+            } else if matches!(run.activity, Activity::Failed(_)) {
+                run.activity = Activity::Idle;
             }
         });
     }
@@ -224,37 +271,58 @@ async fn written<T: Send + 'static>(
     }
 }
 
-/// Ends what a crash left of queues in their repositories.
-async fn recover_all(queues: Vec<MergeQueue>) -> Result<(), String> {
-    off_main("recovering the merge queues", move || {
-        let root = scratch_root().ok_or(NO_STORE)?;
-        let failed: Vec<String> = queues
-            .iter()
-            .filter_map(|queue| recover(&root, queue).err())
-            .collect();
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(failed.join("\n"))
-        }
+/// Ends what a crash left of a queue in its repository.
+async fn recover_one(queue: MergeQueue) -> Result<(), String> {
+    off_main("recovering a merge queue", move || {
+        recover(&scratch_root().ok_or(NO_STORE)?, &queue)
     })
     .await
 }
 
-/// Starts every queue that has a branch left and was not stopped by the user, after recovering all.
-async fn continue_unfinished() {
-    let all = store_job(Store::merge_queues).await;
-    if let Some(Ok(queues)) = all.filter(|all| all.as_ref().is_ok_and(|q| !q.is_empty())) {
-        if let Err(why) = recover_all(queues).await {
-            warn!("Could not recover a merge queue: {}", redact(&why));
+/// Reads queues from the store, or says why it cannot.
+async fn read_queues(
+    read: fn(&Store) -> agent_kit::store::Result<Vec<MergeQueue>>,
+) -> Result<Vec<MergeQueue>, String> {
+    match store_job(read).await {
+        Some(read) => read.map_err(|e| e.to_string()),
+        None => Err(NO_ANSWER.to_owned()),
+    }
+}
+
+/// Recovers every queue, then starts each that has a branch left and was not stopped by the user.
+async fn recover_and_start() -> Result<(), String> {
+    let mut failed = BTreeSet::new();
+    for queue in read_queues(Store::merge_queues).await? {
+        let id = queue.id.clone();
+        if let Err(why) = recover_one(queue).await {
+            let why = redact(&why);
+            warn!("Could not recover a merge queue: {why}");
+            let run = Run::over(Activity::Failed(why));
+            RUNS.with(|runs| {
+                runs.borrow_mut().entry(id.clone()).or_insert(run);
+            });
+            failed.insert(id);
         }
     }
-    let left = store_job(Store::unfinished_merge_queues).await;
-    match left {
-        Some(Ok(queues)) => queues.iter().for_each(|queue| start(&queue.id)),
-        Some(Err(e)) => warn!("Could not read the merge queues to continue: {e}"),
-        None => warn!("Could not read the merge queues to continue"),
+    if !failed.is_empty() {
+        say_it_could_not_go_on();
     }
+    let left = read_queues(Store::unfinished_merge_queues).await?;
+    left.iter()
+        .filter(|queue| !failed.contains(&queue.id))
+        .for_each(|queue| start(&queue.id));
+    Ok(())
+}
+
+/// Goes on with the queues, or keeps the reason why it cannot for the list to show.
+async fn continue_unfinished() {
+    let unread = recover_and_start().await.err().map(|why| {
+        let why = redact(&why);
+        warn!("Could not read the merge queues to continue: {why}");
+        say_it_could_not_go_on();
+        format!("The queues could not be read when the app started. {why}")
+    });
+    UNREAD.with(|kept| *kept.borrow_mut() = unread);
 }
 
 /// Continues interrupted queues, once in the life of the process and only after a window has opened the store.
@@ -301,6 +369,18 @@ fn unfinished(worktree: &Path, seen: &[Seen], own_busy: bool) -> Result<Option<S
     Ok(None)
 }
 
+/// Notes what is open now, and returns the check, for a worker thread, that a branch is finished.
+fn finished(
+    window: &Window,
+    candidate: &Candidate,
+) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+    let (seen, own_busy) = window
+        .imp()
+        .seen_for_merge(None, candidate.thread.as_deref());
+    let worktree = candidate.worktree.clone();
+    move || unfinished(&worktree, &seen, own_busy)?.map_or(Ok(()), Err)
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
@@ -337,26 +417,23 @@ impl AgentTerminalWindow {
 
     /// "Add to Merge Queue" from a worktree thread's menu.
     pub(super) fn queue_thread(&self, thread: &str) {
-        let obj = self.obj().downgrade();
+        let window = self.obj().downgrade();
         let thread = thread.to_owned();
         glib::spawn_future_local(async move {
             let id = thread.clone();
             let attributes = store_job(move |s| s.thread_attributes(&id)).await;
-            let Some(obj) = obj.upgrade() else { return };
+            let Some(window) = open(&window) else { return };
             let Some(info) = attributes.and_then(Result::ok).and_then(|a| a.worktree) else {
-                present_message_over(&obj, CANNOT_ADD, "This thread has no worktree of its own.");
+                let why = "This thread has no worktree of its own.";
+                present_message_over(&window, CANNOT_ADD, why);
                 return;
             };
-            let (seen, busy) = obj.imp().seen_for_merge(None, Some(&thread));
-            obj.imp().queue_branch(
-                Candidate {
-                    branch: info.branch,
-                    repo: info.main_toplevel,
-                    worktree: info.path,
-                },
-                seen,
-                busy,
-            );
+            window.imp().queue_branch(Candidate {
+                branch: info.branch,
+                repo: info.main_toplevel,
+                worktree: info.path,
+                thread: Some(thread),
+            });
         });
     }
 
@@ -367,6 +444,7 @@ impl AgentTerminalWindow {
                 branch: ask.merge.branch,
                 repo: ask.merge.main_toplevel,
                 worktree: ask.path,
+                thread: None,
             }),
             None => self
                 .tab_by_panel(panel_root, |t| t.worktree.clone())
@@ -375,11 +453,12 @@ impl AgentTerminalWindow {
                     branch: info.branch,
                     repo: info.main_toplevel,
                     worktree: info.path,
+                    thread: None,
                 }),
         };
-        let Some(candidate) = candidate else { return };
-        let (seen, _) = self.seen_for_merge(None, None);
-        self.queue_branch(candidate, seen, false);
+        if let Some(candidate) = candidate {
+            self.queue_branch(candidate);
+        }
     }
 
     /// "Add to Merge Queue" from a delegated worker's inspector.
@@ -392,61 +471,29 @@ impl AgentTerminalWindow {
             present_message_over(&*self.obj(), CANNOT_ADD, why);
             return;
         };
-        let (seen, _) = self.seen_for_merge(None, None);
-        self.queue_branch(
-            Candidate {
-                branch: lease.branch,
-                repo: lease.source_repo,
-                worktree: lease.worktree,
-            },
-            seen,
-            false,
-        );
+        self.queue_branch(Candidate {
+            branch: lease.branch,
+            repo: lease.source_repo,
+            worktree: lease.worktree,
+            thread: None,
+        });
     }
 
     /// Adds a finished branch to its project's queue, which is set up first when there is none.
-    fn queue_branch(&self, candidate: Candidate, seen: Vec<Seen>, own_busy: bool) {
-        let obj = self.obj().downgrade();
+    fn queue_branch(&self, candidate: Candidate) {
+        let window = self.obj().downgrade();
+        let finished = finished(&self.obj(), &candidate);
         glib::spawn_future_local(async move {
-            let asked = candidate.clone();
+            let repo = candidate.repo.clone();
             let checked = off_main("checking the branch", move || {
-                if let Some(why) = unfinished(&asked.worktree, &seen, own_busy)? {
-                    return Err(why);
-                }
-                let main = agent_kit::worktree::main_toplevel(&asked.repo)?;
+                finished()?;
+                let main = agent_kit::worktree::main_toplevel(&repo)?;
                 main.canonicalize().map_err(|e| e.to_string())
             })
             .await;
             let queues = store_job(Store::merge_queues).await;
-            let Some(obj) = obj.upgrade() else { return };
-            let repo = match checked {
-                Ok(repo) => repo,
-                Err(why) => {
-                    present_message_over(&obj, CANNOT_ADD, &redact(&why));
-                    return;
-                }
-            };
-            let Some(Ok(queues)) = queues else {
-                present_message_over(&obj, CANNOT_ADD, "The thread store could not be read.");
-                return;
-            };
-            let branch = candidate.branch;
-            let mut queues: Vec<MergeQueue> = queues
-                .into_iter()
-                .filter(|q| q.settings.repo == repo)
-                .collect();
-            if queues.len() > 1 {
-                choose_queue(&obj, queues, branch);
-            } else if let Some(queue) = queues.pop() {
-                add_to(&obj, queue, branch).await;
-            } else {
-                obj.imp()
-                    .open_queue_settings(repo, None, move |window, queue| {
-                        let (window, branch) = (window.clone(), branch.clone());
-                        glib::spawn_future_local(async move {
-                            add_to(&window, queue, branch).await;
-                        });
-                    });
+            if let Some(queue) = only_queue(&window, &candidate, checked, queues) {
+                add_to(&window, queue, candidate).await;
             }
         });
     }
@@ -456,7 +503,7 @@ impl AgentTerminalWindow {
         &self,
         repo: PathBuf,
         existing: Option<MergeQueueSettings>,
-        saved: impl Fn(&super::super::AgentTerminalWindow, MergeQueue) + 'static,
+        saved: impl Fn(&Window, MergeQueue) + 'static,
     ) {
         let form = QueueForm::of(existing.as_ref());
         let dialog = adw::Dialog::builder()
@@ -573,7 +620,7 @@ impl AgentTerminalWindow {
             glib::spawn_future_local(async move {
                 let stored = store_settings(form, repo).await;
                 save.set_sensitive(true);
-                let (Some(window), Some(dialog)) = (window.upgrade(), dialog.upgrade()) else {
+                let (Some(window), Some(dialog)) = (open(&window), dialog.upgrade()) else {
                     return;
                 };
                 match stored {
@@ -666,11 +713,45 @@ impl AgentTerminalWindow {
     }
 }
 
-fn project_name(repo: &Path) -> String {
-    repo.file_name().map_or_else(
-        || repo.display().to_string(),
-        |n| n.to_string_lossy().into(),
-    )
+/// Returns the one queue a checked branch joins at once, or asks for it, or says why there is none.
+fn only_queue(
+    window: &glib::WeakRef<Window>,
+    candidate: &Candidate,
+    checked: Result<PathBuf, String>,
+    queues: Option<agent_kit::store::Result<Vec<MergeQueue>>>,
+) -> Option<MergeQueue> {
+    let window = open(window)?;
+    let repo = match checked {
+        Ok(repo) => repo,
+        Err(why) => {
+            present_message_over(&window, CANNOT_ADD, &redact(&why));
+            return None;
+        }
+    };
+    let Some(Ok(all)) = queues else {
+        present_message_over(&window, CANNOT_ADD, "The thread store could not be read.");
+        return None;
+    };
+    let project = project_label(&repo, all.iter().map(|q| q.settings.repo.as_path()));
+    let mut queues: Vec<MergeQueue> = all
+        .into_iter()
+        .filter(|q| q.settings.repo == repo)
+        .collect();
+    if queues.len() > 1 {
+        choose_queue(&window, &project, queues, candidate.clone());
+        return None;
+    }
+    let only = queues.pop();
+    if only.is_none() {
+        let candidate = candidate.clone();
+        window
+            .imp()
+            .open_queue_settings(repo, None, move |window, queue| {
+                let (window, candidate) = (window.downgrade(), candidate.clone());
+                glib::spawn_future_local(async move { add_to(&window, queue, candidate).await });
+            });
+    }
+    only
 }
 
 /// Checks a queue's settings, stores them and returns the queue.
@@ -694,11 +775,7 @@ async fn store_settings(form: QueueForm, repo: PathBuf) -> Result<MergeQueue, St
 }
 
 /// Asks which of a project's queues a branch joins.
-fn choose_queue(
-    window: &super::super::AgentTerminalWindow,
-    queues: Vec<MergeQueue>,
-    branch: String,
-) {
+fn choose_queue(window: &Window, project: &str, queues: Vec<MergeQueue>, candidate: Candidate) {
     let names: Vec<&str> = queues
         .iter()
         .map(|q| q.settings.collecting.as_str())
@@ -712,9 +789,10 @@ fn choose_queue(
     let dialog = adw::AlertDialog::builder()
         .heading("Add to Which Merge Queue?")
         .body(format!(
-            "This project has {} merge queues. {branch} is merged into the collecting branch you \
-             choose, once the tests pass.",
-            queues.len()
+            "{project} has {} merge queues. {} is merged into the collecting branch you choose, \
+             once the tests pass.",
+            queues.len(),
+            candidate.branch
         ))
         .extra_child(&group)
         .default_response("add")
@@ -724,26 +802,30 @@ fn choose_queue(
     dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
     let to = window.downgrade();
     dialog.connect_response(Some("add"), move |_, _| {
-        let chosen = queues.get(row.selected() as usize).cloned();
-        if let (Some(window), Some(queue)) = (to.upgrade(), chosen) {
-            let branch = branch.clone();
-            glib::spawn_future_local(async move { add_to(&window, queue, branch).await });
+        if let Some(queue) = queues.get(row.selected() as usize).cloned() {
+            let (to, candidate) = (to.clone(), candidate.clone());
+            glib::spawn_future_local(async move { add_to(&to, queue, candidate).await });
         }
     });
     dialog.present(Some(window));
 }
 
-/// Puts a branch in a queue and starts it, unless the user stopped it.
-async fn add_to(window: &super::super::AgentTerminalWindow, queue: MergeQueue, branch: String) {
+/// Puts a branch in a queue if it is finished still, and starts the queue unless the user stopped it.
+async fn add_to(window: &glib::WeakRef<Window>, queue: MergeQueue, candidate: Candidate) {
+    let Some(finished) = open_or_other(window).map(|w| finished(&w, &candidate)) else {
+        return;
+    };
+    let branch = candidate.branch;
     let writer = store_writer();
     let (to, name) = (queue.clone(), branch.clone());
     let joined = off_main("adding a branch to the merge queue", move || {
         let writer = writer.ok_or(NO_STORE)?;
+        finished()?;
         join(&writer, &to, &name)
     })
     .await;
     if let Err(why) = joined {
-        present_message_over(window, CANNOT_ADD, &redact(&why));
+        tell(window, CANNOT_ADD, &why);
         return;
     }
     let into = &queue.settings.collecting;
@@ -751,7 +833,7 @@ async fn add_to(window: &super::super::AgentTerminalWindow, queue: MergeQueue, b
     let now = store_job(move |s| s.merge_queue(&id)).await;
     let Some(Ok(Some(now))) = now else {
         let why = "The branch joined the queue, which could not be read to start it.";
-        present_message_over(window, CANNOT_ADD, why);
+        tell(window, CANNOT_ADD, why);
         return;
     };
     let text = if now.stopped || was_stopped(&queue.id) {
@@ -760,12 +842,14 @@ async fn add_to(window: &super::super::AgentTerminalWindow, queue: MergeQueue, b
         start(&queue.id);
         format!("{branch} joined the merge queue for {into}")
     };
-    window.imp().queue_toast(&text);
+    if let Some(window) = open_or_other(window) {
+        window.imp().queue_toast(&text);
+    }
 }
 
 /// The open list of queues.
 struct Manager {
-    window: glib::WeakRef<super::super::AgentTerminalWindow>,
+    window: glib::WeakRef<Window>,
     empty: adw::StatusPage,
     stack: gtk4::Stack,
     list: gtk4::Box,
@@ -828,7 +912,10 @@ impl Manager {
             .borrow()
             .iter()
             .flat_map(|held| &held.queues)
-            .map(|(queue, entries)| (queue.clone(), entries.clone(), activity(&queue.id)))
+            .map(|(queue, entries)| {
+                let doing = activity(&queue.id, entries);
+                (queue.clone(), entries.clone(), doing)
+            })
             .collect();
         if self.shown.borrow().as_ref() != Some(&now) {
             self.draw(&now);
@@ -847,7 +934,8 @@ impl Manager {
         }
         let mut refocused = focused.is_none();
         for shown in queues {
-            let group = self.queue_group(shown);
+            let repos = queues.iter().map(|(q, _, _)| q.settings.repo.as_path());
+            let group = self.queue_group(shown, project_label(&shown.0.settings.repo, repos));
             self.list.append(&group);
             let again = focused
                 .as_deref()
@@ -884,10 +972,14 @@ impl Manager {
         Some(at.widget_name().into())
     }
 
-    fn queue_group(self: &Rc<Self>, (queue, entries, doing): &Shown) -> adw::PreferencesGroup {
+    /// Builds a queue's part of the list, under the name of its project.
+    fn queue_group(
+        self: &Rc<Self>,
+        (queue, entries, doing): &Shown,
+        name: String,
+    ) -> adw::PreferencesGroup {
         let waiting = entries.iter().filter(|e| !e.state.is_final()).count();
         let into = &queue.settings.collecting;
-        let name = project_name(&queue.settings.repo);
         let busy = matches!(doing, Activity::Running | Activity::Stopping);
         let failed = matches!(doing, Activity::Failed(_)) && !queue.stopped;
         let button = |label: &str, part: &str, tooltip: &str| {
@@ -917,18 +1009,18 @@ impl Manager {
         buttons.append(&change);
         if queue.stopped && !busy {
             let remove = button("Remove…", "remove", "Forget this queue and its list");
-            let (weak, queue) = (Rc::downgrade(self), queue.clone());
+            let (weak, queue, name) = (Rc::downgrade(self), queue.clone(), name.clone());
             remove.connect_clicked(move |_| {
                 if let Some(manager) = weak.upgrade() {
-                    manager.ask_to_remove(&queue);
+                    manager.ask_to_remove(&queue, &name);
                 }
             });
             buttons.append(&remove);
         }
         if failed {
             let stop = button("Stop", "stop", "Do not try again, also not after a restart");
-            let (weak, id) = (Rc::downgrade(self), queue.id.clone());
-            stop.connect_clicked(move |_| act(&weak, &id, true));
+            let (shown, id) = (self.shown_in(), queue.id.clone());
+            stop.connect_clicked(move |_| shown.act(&id, true));
             buttons.append(&stop);
         }
         let (label, tooltip) = if busy {
@@ -938,8 +1030,8 @@ impl Manager {
             ("Start", "Merge and test the branches that wait")
         };
         let run = button(label, "run", tooltip);
-        let (weak, id) = (Rc::downgrade(self), queue.id.clone());
-        run.connect_clicked(move |_| act(&weak, &id, busy));
+        let (shown, id) = (self.shown_in(), queue.id.clone());
+        run.connect_clicked(move |_| shown.act(&id, busy));
         buttons.append(&run);
         let group = adw::PreferencesGroup::builder()
             .title(glib::markup_escape_text(&format!("{name} → {into}")))
@@ -954,22 +1046,22 @@ impl Manager {
         }
         for entry in entries {
             let removable = entry.state.is_final() || (queue.stopped && !busy);
-            group.add(&self.entry_row(entry, doing, removable));
+            let place = format!("the merge queue of {name} into {into}");
+            group.add(&self.entry_row(entry, doing, removable.then_some(&place)));
         }
         group
     }
 
     /// Asks before a stopped queue is removed.
-    fn ask_to_remove(self: &Rc<Self>, queue: &MergeQueue) {
-        let Some(window) = self.window.upgrade() else {
+    fn ask_to_remove(self: &Rc<Self>, queue: &MergeQueue, project: &str) {
+        let Some(window) = open(&self.window) else {
             return;
         };
         let dialog = adw::AlertDialog::builder()
             .heading("Remove This Merge Queue?")
             .body(format!(
-                "The settings and the list of the queue of {} into {} are forgotten, with the \
-                 output of its tests. No branch and no worktree is deleted.",
-                project_name(&queue.settings.repo),
+                "The settings and the list of the queue of {project} into {} are forgotten, with \
+                 the output of its tests. No branch and no worktree is deleted.",
                 queue.settings.collecting
             ))
             .default_response("cancel")
@@ -977,19 +1069,26 @@ impl Manager {
             .build();
         dialog.add_responses(&[("cancel", "Cancel"), ("remove", "Remove")]);
         dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-        let (weak, queue) = (Rc::downgrade(self), queue.clone());
+        let (shown, queue) = (self.shown_in(), queue.clone());
         dialog.connect_response(Some("remove"), move |_, _| {
-            let (weak, queue) = (weak.clone(), queue.clone());
+            let (shown, queue) = (shown.clone(), queue.clone());
             glib::spawn_future_local(async move {
                 let done = remove_queue(queue).await;
-                changed(&weak, done);
+                shown.changed(done);
             });
         });
         dialog.present(Some(&window));
     }
 
-    /// Builds the button that takes an entry off its queue's list.
-    fn remove_button(self: &Rc<Self>, entry: &MergeEntry) -> gtk4::Button {
+    fn shown_in(self: &Rc<Self>) -> ShownIn {
+        ShownIn {
+            manager: Rc::downgrade(self),
+            window: self.window.clone(),
+        }
+    }
+
+    /// Builds the button that takes an entry off the list of the queue that `place` names.
+    fn remove_button(self: &Rc<Self>, entry: &MergeEntry, place: &str) -> gtk4::Button {
         let button = gtk4::Button::builder()
             .icon_name("at-user-trash-symbolic")
             .name(format!("queue-entry-{}-remove", entry.id))
@@ -998,28 +1097,28 @@ impl Manager {
             .valign(gtk4::Align::Center)
             .build();
         button.update_property(&[gtk4::accessible::Property::Label(&format!(
-            "Take {} off the list",
+            "Take {} off the list of {place}",
             entry.branch
         ))]);
-        let (weak, id) = (Rc::downgrade(self), entry.id);
+        let (shown, id) = (self.shown_in(), entry.id);
         button.connect_clicked(move |_| {
-            let weak = weak.clone();
+            let shown = shown.clone();
             glib::spawn_future_local(async move {
                 let done = written("remove a merge queue's branch", move |s| {
                     s.remove_merge_entry(id)
                 });
-                changed(&weak, done.await);
+                shown.changed(done.await);
             });
         });
         button
     }
 
-    /// Builds an entry's row, which opens on the end of its output when it has some.
+    /// Builds an entry's row, which opens on the end of its output when it has some and can be taken off the list `from`.
     fn entry_row(
         self: &Rc<Self>,
         entry: &MergeEntry,
         doing: &Activity,
-        removable: bool,
+        from: Option<&String>,
     ) -> gtk4::Widget {
         let words = entry_words(entry, doing);
         if entry.output_tail.trim().is_empty() {
@@ -1029,8 +1128,8 @@ impl Manager {
                 .subtitle(&words)
                 .name(format!("queue-entry-{}", entry.id))
                 .build();
-            if removable {
-                row.add_suffix(&self.remove_button(entry));
+            if let Some(place) = from {
+                row.add_suffix(&self.remove_button(entry, place));
             }
             return row.upcast();
         }
@@ -1041,8 +1140,8 @@ impl Manager {
             .name(format!("queue-entry-{}", entry.id))
             .expanded(self.open.borrow().contains(&entry.id))
             .build();
-        if removable {
-            row.add_suffix(&self.remove_button(entry));
+        if let Some(place) = from {
+            row.add_suffix(&self.remove_button(entry, place));
         }
         let output = gtk4::TextView::builder()
             .editable(false)
@@ -1086,7 +1185,7 @@ impl Manager {
     }
 
     fn settings(self: &Rc<Self>, repo: PathBuf, existing: Option<MergeQueueSettings>) {
-        let Some(window) = self.window.upgrade() else {
+        let Some(window) = open(&self.window) else {
             return;
         };
         let weak = Rc::downgrade(self);
@@ -1101,7 +1200,7 @@ impl Manager {
 
     /// Sets up a queue for the project of the tab on show.
     fn new_queue(self: &Rc<Self>) {
-        let Some(window) = self.window.upgrade() else {
+        let Some(window) = open(&self.window) else {
             return;
         };
         let imp = window.imp();
@@ -1110,6 +1209,7 @@ impl Manager {
             .and_then(|page| imp.with_page_tab(&page, |t| t.remote.is_none().then(|| t.repo_dir())))
             .flatten();
         let weak = Rc::downgrade(self);
+        let window = self.window.clone();
         glib::spawn_future_local(async move {
             let repo = match dir {
                 Some(dir) => {
@@ -1121,41 +1221,51 @@ impl Manager {
                 }
                 None => Err("Open a thread in the project first.".to_owned()),
             };
-            match (repo, weak.upgrade()) {
-                (Ok(repo), Some(manager)) => manager.settings(repo, None),
-                (Err(why), Some(_)) => {
+            let (Some(window), Some(manager)) = (open(&window), weak.upgrade()) else {
+                return;
+            };
+            match repo {
+                Ok(repo) => manager.settings(repo, None),
+                Err(why) => {
                     present_message_over(&window, "Can't Set Up a Merge Queue", &redact(&why));
                 }
-                (_, None) => {}
             }
         });
     }
 }
 
-/// Stops or starts a queue from the list.
-fn act(manager: &Weak<Manager>, queue: &str, stop: bool) {
-    let (manager, queue) = (manager.clone(), queue.to_owned());
-    glib::spawn_future_local(async move {
-        let done = set_stopped(&queue, stop).await;
-        changed(&manager, done);
-    });
+/// Where a change made from the list is shown: the list, and the window that outlives it.
+#[derive(Clone)]
+struct ShownIn {
+    manager: Weak<Manager>,
+    window: glib::WeakRef<Window>,
 }
 
-/// Redraws the list after a change, and says so when it failed.
-fn changed(manager: &Weak<Manager>, done: Result<(), String>) {
-    let Some(manager) = manager.upgrade() else {
-        return;
-    };
-    if let (Err(why), Some(window)) = (done, manager.window.upgrade()) {
-        present_message_over(&window, CANNOT_CHANGE, &redact(&why));
+impl ShownIn {
+    /// Stops or starts a queue.
+    fn act(&self, queue: &str, stop: bool) {
+        let (shown, queue) = (self.clone(), queue.to_owned());
+        glib::spawn_future_local(async move {
+            let done = set_stopped(&queue, stop).await;
+            shown.changed(done);
+        });
     }
-    manager.refresh();
+
+    /// Says so when a change failed, and redraws the list if it is still open.
+    fn changed(&self, done: Result<(), String>) {
+        if let Err(why) = done {
+            tell(&self.window, CANNOT_CHANGE, &why);
+        }
+        if let Some(manager) = self.manager.upgrade() {
+            manager.refresh();
+        }
+    }
 }
 
 /// Removes a stopped queue, and first what a crash may have left of it in the repository.
 async fn remove_queue(queue: MergeQueue) -> Result<(), String> {
     let id = queue.id.clone();
-    recover_all(vec![queue]).await?;
+    recover_one(queue).await?;
     let removed = id.clone();
     written("remove a merge queue", move |s| s.remove_merge_queue(&id)).await?;
     STOPPED.with(|all| all.borrow_mut().remove(&removed));
@@ -1209,7 +1319,12 @@ cd \"$dir\" && exec \"$@\"
 
     impl Project {
         fn new() -> Option<Self> {
+            let in_ci = crate::testutil::in_ci();
+            if Sandbox::find().is_err() {
+                may_skip("bubblewrap", in_ci);
+            }
             if !git_or_skip() {
+                may_skip("git", in_ci);
                 return None;
             }
             let tmp = tempfile::tempdir().unwrap();
@@ -1258,6 +1373,7 @@ cd \"$dir\" && exec \"$@\"
                 branch: branch.into(),
                 repo: self.main.clone(),
                 worktree: self.root.join(branch),
+                thread: None,
             }
         }
 
@@ -1274,7 +1390,32 @@ cd \"$dir\" && exec \"$@\"
     }
 
     fn idle(queue: &str) -> bool {
-        activity(queue) == Activity::Idle
+        activity(queue, &[]) == Activity::Idle
+    }
+
+    /// Fails in CI, where nothing may be left out, when something the tests need is missing.
+    fn may_skip(missing: &str, in_ci: bool) {
+        assert!(
+            !in_ci,
+            "{missing} is not installed here, so no queue was tested"
+        );
+    }
+
+    #[test]
+    fn a_missing_program_fails_the_queue_tests_in_ci_only() {
+        may_skip("git", false);
+        let failed = catch_unwind(|| may_skip("git", true));
+        assert!(failed.is_err());
+    }
+
+    /// Keeps the store's writer busy until what it returns is dropped.
+    fn hold_writes(project: &Project) -> std::sync::mpsc::Sender<()> {
+        let (held, free) = std::sync::mpsc::channel::<()>();
+        let _ = project.installed.writer.call_result("hold", move |_| {
+            let _ = free.recv();
+            Ok(())
+        });
+        held
     }
 
     #[test]
@@ -1317,7 +1458,7 @@ cd \"$dir\" && exec \"$@\"
         window.present();
         let imp = window.imp();
 
-        imp.queue_branch(project.candidate("good"), Vec::new(), false);
+        imp.queue_branch(project.candidate("good"));
         assert!(pump_until(&ctx, 10, || window.visible_dialog().is_some()));
         let dialog = window.visible_dialog().unwrap();
         assert!(pump_until_dialog_open(&ctx, &dialog, 10));
@@ -1360,7 +1501,7 @@ cd \"$dir\" && exec \"$@\"
             == [MergeState::Merged]
             && idle(&queue.id)));
 
-        imp.queue_branch(project.candidate("bad"), Vec::new(), false);
+        imp.queue_branch(project.candidate("bad"));
         assert!(pump_until(&ctx, 20, || project.states(&queue.id)
             == [MergeState::Merged, MergeState::TestsFailed]
             && idle(&queue.id)));
@@ -1416,7 +1557,7 @@ cd \"$dir\" && exec \"$@\"
         let go = project.root.join("go");
         let command = format!("until test -e '{}'; do sleep 0.1; done", go.display());
         let queue = project.queue(&command);
-        imp.queue_branch(project.candidate("good"), Vec::new(), false);
+        imp.queue_branch(project.candidate("good"));
         assert!(pump_until(&ctx, 20, || project.states(&queue.id)
             == [MergeState::Testing]));
 
@@ -1473,7 +1614,7 @@ cd \"$dir\" && exec \"$@\"
         TEST_SANDBOX.with(|s| *s.borrow_mut() = missing());
         ctx.block_on(continue_unfinished());
         assert!(pump_until(&ctx, 10, || matches!(
-            activity(&queue.id),
+            activity(&queue.id, &[]),
             Activity::Failed(_)
         )));
         assert_eq!(project.states(&queue.id), [MergeState::Queued]);
@@ -1590,7 +1731,7 @@ cd \"$dir\" && exec \"$@\"
 
         let add = || {
             let imp = window.imp();
-            imp.queue_branch(project.candidate("good"), Vec::new(), false);
+            imp.queue_branch(project.candidate("good"));
             next_dialog(&ctx, &window, None)
         };
         let dialog = add();
@@ -1630,7 +1771,7 @@ cd \"$dir\" && exec \"$@\"
             join(&project.installed.writer, &queue, branch).unwrap();
         }
         ctx.block_on(continue_unfinished());
-        let failed = || matches!(activity(&queue.id), Activity::Failed(_));
+        let failed = || matches!(activity(&queue.id, &[]), Activity::Failed(_));
         assert!(pump_until(&ctx, 10, failed));
 
         window.imp().show_merge_queue();
@@ -1691,9 +1832,235 @@ cd \"$dir\" && exec \"$@\"
         let queue = project.queue("true");
         ctx.block_on(set_stopped(&queue.id, true)).unwrap();
         assert!(!queue.stopped, "read before it was stopped");
-        ctx.block_on(add_to(&window, queue.clone(), "good".into()));
+        let good = project.candidate("good");
+        ctx.block_on(add_to(&window.downgrade(), queue.clone(), good));
         assert!(idle(&queue.id));
         assert_eq!(project.states(&queue.id), [MergeState::Queued]);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn a_change_that_fails_after_the_list_was_closed_says_so_on_the_window() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueClosed", true);
+        let ctx = glib::MainContext::default();
+        let window = test_window(&app, &ctx);
+        window.present();
+        let queue = project.queue("true");
+        window.imp().show_merge_queue();
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        assert!(pump_until(&ctx, 10, || button_labelled(root, "Start").is_some()));
+        let store = &project.installed.reader;
+        store.set_merge_queue_stopped(&queue.id, true).unwrap();
+        store.remove_merge_queue(&queue.id).unwrap();
+        let held = hold_writes(&project);
+        button_labelled(root, "Start").unwrap().emit_clicked();
+        dialog.force_close();
+        assert!(pump_until(&ctx, 10, || window.visible_dialog().is_none()));
+        drop(held);
+        let said = next_dialog(&ctx, &window, None);
+        let said = said.downcast::<adw::AlertDialog>().unwrap();
+        assert_eq!(said.heading().as_deref(), Some(CANNOT_CHANGE));
+        said.force_close();
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn a_queue_that_could_not_be_recovered_or_read_at_the_start_shows_why() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueUnread", true);
+        let ctx = glib::MainContext::default();
+        let window = test_window(&app, &ctx);
+        window.present();
+        let queue = project.queue("true");
+        let store = &project.installed.reader;
+        join(&project.installed.writer, &queue, "good").unwrap();
+        store.set_merge_queue_stopped(&queue.id, true).unwrap();
+        let name = format!("agent-terminal-merge-queue-{}", queue.id);
+        let in_the_way = project.main.join(".git/worktrees").join(name);
+        std::fs::create_dir(&in_the_way).unwrap();
+        ctx.block_on(continue_unfinished());
+
+        window.imp().show_merge_queue();
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let says = |part: &str| label_texts(root).iter().any(|text| text.contains(part));
+        assert!(pump_until(&ctx, 10, || says(
+            "Could not go on, 1 branch left"
+        )));
+        assert!(says("is in the way"));
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "merge-queue-not-recovered");
+
+        std::fs::remove_dir(&in_the_way).unwrap();
+        RUNS.with(|runs| runs.borrow_mut().clear());
+        store.set_merge_queue_stopped(&queue.id, false).unwrap();
+        project.installed.read_from(project.root.join("bwrap/none"));
+        ctx.block_on(continue_unfinished());
+        project.installed.read_from(project.root.join("threads.db"));
+        assert!(pump_until(&ctx, 10, || says(
+            "could not be read when the app started"
+        )));
+        assert_eq!(project.states(&queue.id), [MergeState::Queued]);
+        button_labelled(root, "Start").unwrap().emit_clicked();
+        assert!(pump_until(&ctx, 20, || project.states(&queue.id)
+            == [MergeState::Merged]
+            && idle(&queue.id)));
+        assert!(pump_until(&ctx, 10, || says("Idle, no branch waits")));
+        dialog.force_close();
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn a_branch_changed_while_its_queue_is_chosen_is_refused() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueChanged", true);
+        let ctx = glib::MainContext::default();
+        let window = test_window(&app, &ctx);
+        window.present();
+        git(&project.main, &["branch", "other"]);
+        let first = project.queue("true");
+        let store = &project.installed.reader;
+        let settings = MergeQueueSettings {
+            collecting: "other".into(),
+            ..first.settings.clone()
+        };
+        let second = store.save_merge_queue(&settings).unwrap();
+        window.imp().queue_branch(project.candidate("good"));
+        let dialog = next_dialog(&ctx, &window, None);
+        std::fs::write(project.root.join("good/late"), "").unwrap();
+        let add = button_labelled(dialog.upcast_ref(), "Add").unwrap();
+        add.emit_clicked();
+        let refused = next_dialog(&ctx, &window, Some(&dialog));
+        let refused = refused.downcast::<adw::AlertDialog>().unwrap();
+        assert_eq!(refused.heading().as_deref(), Some(CANNOT_ADD));
+        assert!(refused.body().contains("uncommitted"));
+        assert!(project.states(&first.id).is_empty() && project.states(&second).is_empty());
+        refused.force_close();
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn a_window_closed_while_a_branch_joins_is_let_go_and_shows_nothing() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueGone", true);
+        let ctx = glib::MainContext::default();
+        let queue = project.queue("true");
+        let gone = MergeQueue {
+            id: "gone".into(),
+            ..queue.clone()
+        };
+        for (into, branch, kept) in [(&queue, "good", false), (&gone, "bad", true)] {
+            let window = test_window(&app, &ctx);
+            window.present();
+            let weak = window.downgrade();
+            let held = hold_writes(&project);
+            let (to, into) = (weak.clone(), into.clone());
+            let candidate = project.candidate(branch);
+            let over = Rc::new(Cell::new(false));
+            let told = over.clone();
+            glib::spawn_future_local(async move {
+                add_to(&to, into, candidate).await;
+                told.set(true);
+            });
+            crate::testutil::settle(&ctx);
+            assert!(window.visible_dialog().is_none() && open(&weak).is_some());
+            window.destroy();
+            assert!(open_or_other(&weak).is_none());
+            let window = kept.then_some(window);
+            assert!(
+                kept || pump_until(&ctx, 10, || weak.upgrade().is_none()),
+                "the wait keeps the window"
+            );
+            drop(held);
+            assert!(pump_until(&ctx, 20, || over.get()));
+            let shown = window.and_then(|w| w.visible_dialog());
+            let said = shown.map(|dialog| label_texts(dialog.upcast_ref()));
+            assert_eq!(said, None);
+        }
+        assert!(pump_until(&ctx, 20, || project.states(&queue.id)
+            == [MergeState::Merged]
+            && idle(&queue.id)));
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn queues_of_projects_with_one_name_are_told_apart() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueNames", true);
+        let ctx = glib::MainContext::default();
+        let window = test_window(&app, &ctx);
+        window.present();
+        let first = project.queue("true");
+        let store = &project.installed.reader;
+        let elsewhere = MergeQueueSettings {
+            repo: project.root.join("elsewhere/project"),
+            ..first.settings.clone()
+        };
+        store.save_merge_queue(&elsewhere).unwrap();
+        for queue in store.merge_queues().unwrap() {
+            let id = store.enqueue_merge(&queue.id, "feat", "aaa").unwrap();
+            store
+                .finish_unmoved(id, MergeState::Conflict, "bbb", None, "")
+                .unwrap();
+        }
+        window.imp().show_merge_queue();
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let named = |label: &str| {
+            find_all::<gtk4::Button>(root)
+                .iter()
+                .any(|b| crate::testutil::has_accessible_label(b.upcast_ref(), label))
+        };
+        assert!(pump_until(&ctx, 10, || button_labelled(root, "Start").is_some()));
+        for repo in [&project.main, &elsewhere.repo] {
+            let name = format!("project ({})", repo.display());
+            assert!(label_texts(root).contains(&format!("{name} → sprint")));
+            let queue = format!("the merge queue of {name} into sprint");
+            for label in [
+                format!("Start {queue}"),
+                format!("Settings of {queue}"),
+                format!("Take feat off the list of {queue}"),
+            ] {
+                assert!(named(&label), "{label}");
+            }
+        }
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "merge-queue-one-name");
+        dialog.force_close();
+        assert!(pump_until(&ctx, 10, || window.visible_dialog().is_none()));
+
+        let other = MergeQueueSettings {
+            collecting: "other".into(),
+            ..first.settings.clone()
+        };
+        store.save_merge_queue(&other).unwrap();
+        window.imp().queue_branch(project.candidate("good"));
+        let dialog = next_dialog(&ctx, &window, None);
+        let asks = dialog.downcast::<adw::AlertDialog>().unwrap();
+        let name = format!("project ({}) has 2 merge queues", project.main.display());
+        assert!(asks.body().starts_with(&name), "{}", asks.body());
+        asks.force_close();
         window.destroy();
     }
 

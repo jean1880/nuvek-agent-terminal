@@ -93,6 +93,24 @@ pub fn sandbox_missing(why: &str) -> String {
     format!("{why}\n{INSTALL_NOTE}")
 }
 
+/// Returns the name of a project, which is that of its folder.
+pub fn project_name(repo: &Path) -> String {
+    repo.file_name().map_or_else(
+        || repo.display().to_string(),
+        |n| n.to_string_lossy().into(),
+    )
+}
+
+/// Returns the name of a project, with its path when another of `repos` has the same name.
+pub fn project_label<'a>(repo: &Path, mut repos: impl Iterator<Item = &'a Path>) -> String {
+    let name = project_name(repo);
+    if repos.any(|other| other != repo && project_name(other) == name) {
+        format!("{name} ({})", repo.display())
+    } else {
+        name
+    }
+}
+
 /// Says where an entry stands.
 pub fn entry_words(entry: &MergeEntry, activity: &Activity) -> String {
     let busy = matches!(activity, Activity::Running | Activity::Stopping);
@@ -157,6 +175,15 @@ pub(crate) mod tests {
             tests_ended_at: None,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn projects_of_one_name_are_told_apart_by_their_paths() {
+        let repos = ["/a/app", "/b/app", "/a/site"].map(Path::new);
+        let label = |repo: &str| project_label(Path::new(repo), repos.into_iter());
+        assert_eq!(label("/a/app"), "app (/a/app)");
+        assert_eq!(label("/b/app"), "app (/b/app)");
+        assert_eq!(label("/a/site"), "site");
     }
 
     #[test]

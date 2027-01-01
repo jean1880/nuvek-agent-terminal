@@ -467,6 +467,11 @@ pub fn require_virtual_display() {
 
 /// Returns whether a display test that cannot press real keys must fail.
 pub fn real_keys_required() -> bool {
+    in_ci()
+}
+
+/// Returns whether this runs in CI, where a test that cannot run must fail.
+pub fn in_ci() -> bool {
     real_keys_required_for(std::env::var("CI").ok().as_deref())
 }
 

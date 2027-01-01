@@ -883,8 +883,10 @@ Thread** closes the thread, which offers **Remove** as usual.
 The merge queue collects finished branches in one branch of yours, and lets in only those whose
 merge passes your tests. Add a branch with **Add to Merge Queue** in a worktree thread's menu or
 in the inspector of an idle sub-agent with a worktree of its own, or with **Queue** in the Changes
-panel. A branch whose worktree has uncommitted changes, or an agent at work, is refused. When the
-project has more than one queue, the app asks which one.
+panel. A branch whose worktree has uncommitted changes, or an agent at work, is refused, also when
+that changes while you fill in the settings or choose a queue. When the project has more than one
+queue, the app asks which one. Projects whose folders have the same name are shown with their
+paths.
 
 The first branch of a project opens **Merge Queue Settings**:
 

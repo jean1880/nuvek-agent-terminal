@@ -1349,6 +1349,11 @@ fn sandbox_tests_say_whether_they_ran() {
         Ok(_) => println!("merge queue sandbox tests: RUN, bubblewrap starts here"),
         Err(why) => println!("merge queue sandbox tests: SKIPPED, nothing was confined: {why}"),
     }
+    let in_ci = std::env::var("CI").is_ok_and(|ci| !matches!(ci.trim(), "" | "0" | "false"));
+    assert!(
+        !in_ci || Sandbox::find().is_ok(),
+        "CI must have bubblewrap installed"
+    );
 }
 
 #[test]

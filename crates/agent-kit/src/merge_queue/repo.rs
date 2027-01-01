@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
-use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::claim::{self, Claim};
@@ -13,7 +13,6 @@ use crate::merge::config_env;
 
 pub(super) const REPO_TIMEOUT_SECS: u64 = 30;
 const LAY_OUT_SECS: u64 = 600;
-const VIEW_TRIES: u32 = 100;
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 const LONGEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
@@ -49,18 +48,7 @@ pub(super) enum NotMoved {
 impl View {
     /// Makes the view: links to the repository's refs beside settings of the queue's own.
     fn of(git_dir: &Path, format: &str) -> std::io::Result<Self> {
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let mut tries = 0;
-        let view = loop {
-            let n = MADE.fetch_add(1, Ordering::Relaxed);
-            let name = format!("agent-terminal-refs-{}-{n}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => break Self(dir),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < VIEW_TRIES => tries += 1,
-                Err(e) => return Err(e),
-            }
-        };
+        let view = Self(crate::own_folder::create("refs")?);
         let dir = &view.0;
         std::fs::create_dir(dir.join("objects"))?;
         for shared in ["refs", "packed-refs"] {

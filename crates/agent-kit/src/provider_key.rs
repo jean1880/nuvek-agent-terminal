@@ -35,7 +35,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Makes `root` and the app folder above it private folders.
-fn private_root(root: &Path) -> std::io::Result<()> {
+pub(crate) fn private_root(root: &Path) -> std::io::Result<()> {
     if let Some(app) = root.parent() {
         private_dir(app)?;
     }

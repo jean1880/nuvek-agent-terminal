@@ -129,14 +129,36 @@ pub(crate) fn plan_lease(
 
 /// Creates the planned worktree and proves it.
 pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError> {
+    create_lease_by(plan, |plan| {
+        worktree::add(
+            &plan.source_repo,
+            &plan.branch,
+            &plan.path,
+            &plan.base_commit,
+        )
+    })
+}
+
+/// Creates the planned worktree without running a hook or filter of the repository, and proves it.
+pub(crate) fn create_lease_without_hooks(plan: &LeasePlan) -> Result<WorktreeLease, ToolError> {
+    create_lease_by(plan, |plan| {
+        worktree::add_empty(
+            &plan.source_repo,
+            &plan.branch,
+            &plan.path,
+            &plan.base_commit,
+        )?;
+        agent_kit::merge_queue::lay_out(&plan.source_repo, &plan.base_commit, &plan.path)
+    })
+}
+
+/// Makes the planned worktree with `make` and proves it.
+fn create_lease_by(
+    plan: &LeasePlan,
+    make: impl FnOnce(&LeasePlan) -> Result<(), String>,
+) -> Result<WorktreeLease, ToolError> {
     check_location(&plan.source_repo, &plan.path)?;
-    worktree::add(
-        &plan.source_repo,
-        &plan.branch,
-        &plan.path,
-        &plan.base_commit,
-    )
-    .map_err(unsupported)?;
+    make(plan).map_err(unsupported)?;
     let lease = WorktreeLease {
         source_repo: plan.source_repo.clone(),
         worktree: plan.path.clone(),

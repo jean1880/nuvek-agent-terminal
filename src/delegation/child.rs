@@ -16,6 +16,10 @@ use agent_core::delegation::wire::*;
 use agent_core::delegation::{AuthorityEpoch, ErrorCode, ProcessGeneration, ToolError, WorkerId};
 use agent_kit::store::delegation_typed::*;
 
+/// Makes the worktree of a planned lease.
+pub(super) type MakeLease =
+    fn(&super::workspace::LeasePlan) -> Result<super::workspace::WorktreeLease, ToolError>;
+
 #[derive(Clone)]
 pub(super) struct ChildSpec {
     pub worker: WorkerId,
@@ -304,6 +308,17 @@ impl Supervisor {
         caller: &WorkerId,
         r: SpawnRequest,
     ) -> Result<serde_json::Value, ToolError> {
+        self.spawn_worker_in(caller, r, super::workspace::create_lease)
+            .await
+    }
+
+    /// Starts a worker, whose worktree, when it gets one, `make_lease` makes.
+    pub(super) async fn spawn_worker_in(
+        self: &Rc<Self>,
+        caller: &WorkerId,
+        r: SpawnRequest,
+        make_lease: MakeLease,
+    ) -> Result<serde_json::Value, ToolError> {
         if let Some(v) = self
             .existing(caller, &ToolRequest::Spawn(r.clone()))
             .await?
@@ -548,7 +563,7 @@ impl Supervisor {
             }
         }
         let lease = if let Some(plan) = lease_plan {
-            match gtk4::gio::spawn_blocking(move || super::workspace::create_lease(&plan)).await {
+            match gtk4::gio::spawn_blocking(move || make_lease(&plan)).await {
                 Ok(Ok(l)) => Some(l),
                 _ => {
                     self.persist_worker_failure(

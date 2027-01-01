@@ -2825,6 +2825,7 @@ mod tests {
     mod inbox_tests;
     mod local_tests;
     mod peer_tests;
+    mod queue_agent_tests;
     mod report_tests;
     mod root_tests;
     mod stall_tests;

@@ -61,6 +61,9 @@ for line in sys.stdin:
         bootstrap = "startup check" in text
         if not bootstrap and (root / "silent-task").exists():
             continue
+        if not bootstrap and (root / "task-edits").exists():
+            for name, edited in json.loads((root / "task-edits").read_text()).items():
+                Path(name).write_text(edited)
         init_tools = tools + (["Agent"] if (root / "bad-init").exists() else [])
         emit({"type": "system", "subtype": "init", "session_id": "synthetic-session",
               "model": model, "cwd": str(root), "tools": init_tools,

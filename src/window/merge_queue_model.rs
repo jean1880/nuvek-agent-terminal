@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use agent_kit::merge_queue::{RESOLVE_TIME, RESOLVE_TRIES};
 use agent_kit::store::{MergeEntry, MergeQueue, MergeQueueSettings, MergeState};
 
 pub const DEFAULT_MINUTES: u64 = 60;
@@ -23,6 +24,7 @@ pub struct QueueForm {
     pub command: String,
     pub minutes: u64,
     pub readable: String,
+    pub resolver: Option<String>,
 }
 
 /// What a queue is doing in this process.
@@ -44,6 +46,7 @@ impl QueueForm {
                 command: String::new(),
                 minutes: DEFAULT_MINUTES,
                 readable: String::new(),
+                resolver: None,
             };
         };
         let folders: Vec<String> = s.readable.iter().map(|p| p.display().to_string()).collect();
@@ -52,6 +55,7 @@ impl QueueForm {
             command: s.test_command.clone(),
             minutes: s.timeout_secs.div_ceil(60).clamp(1, MAX_MINUTES),
             readable: folders.join(":"),
+            resolver: s.resolver.clone(),
         }
     }
 
@@ -84,6 +88,7 @@ impl QueueForm {
             test_command: command.to_owned(),
             timeout_secs: self.minutes.clamp(1, MAX_MINUTES) * 60,
             readable,
+            resolver: self.resolver.clone(),
         })
     }
 }
@@ -111,12 +116,57 @@ pub fn project_label<'a>(repo: &Path, mut repos: impl Iterator<Item = &'a Path>)
     }
 }
 
+/// Says what the agent that resolves conflicts may do and what it costs.
+pub fn resolver_note() -> String {
+    format!(
+        "When a branch conflicts, or fails the tests only together with the collecting branch, \
+         this agent tries to make one of the two. It uses that agent’s quota: at most \
+         {RESOLVE_TRIES} tries for a branch, {} minutes each. It may only edit files, in a \
+         worktree of its own. Its answer is merged only if it keeps every test of both sides and \
+         all tests pass.",
+        RESOLVE_TIME.as_secs() / 60
+    )
+}
+
+/// Returns the choices of agent, each with its profile, and which one is `chosen`.
+pub fn resolver_choices(
+    profiles: Vec<(String, String)>,
+    chosen: Option<&str>,
+) -> (Vec<(Option<String>, String)>, usize) {
+    let mut choices = vec![(None, "Off".to_owned())];
+    choices.extend(profiles.into_iter().map(|(id, name)| (Some(id), name)));
+    let Some(chosen) = chosen else {
+        return (choices, 0);
+    };
+    let at = choices
+        .iter()
+        .position(|(id, _)| id.as_deref() == Some(chosen));
+    let at = at.unwrap_or_else(|| {
+        choices.push((Some(chosen.to_owned()), format!("{chosen} (not available)")));
+        choices.len() - 1
+    });
+    (choices, at)
+}
+
+/// Returns whether an agent made the merge commit that was merged.
+fn merged_by_agent(entry: &MergeEntry) -> bool {
+    entry.resolution.answer.is_some() && entry.resolution.answer == entry.merge_commit
+}
+
 /// Says where an entry stands.
 pub fn entry_words(entry: &MergeEntry, activity: &Activity) -> String {
     let busy = matches!(activity, Activity::Running | Activity::Stopping);
-    match entry.state {
+    let tries = entry.resolution.tries;
+    let words = match entry.state {
+        MergeState::Queued if busy && entry.resolution.working => {
+            return format!("An agent is resolving it (try {tries} of {RESOLVE_TRIES})");
+        }
+        MergeState::Testing | MergeState::Passed if busy && entry.resolution.answer.is_some() => {
+            return "Testing the agent’s answer".to_owned();
+        }
         MergeState::Testing | MergeState::Passed if busy => "Testing".to_owned(),
         MergeState::Queued | MergeState::Testing | MergeState::Passed => "Waiting".to_owned(),
+        MergeState::Merged if merged_by_agent(entry) => "Merged as an agent resolved it".to_owned(),
         MergeState::Merged => "Merged".to_owned(),
         MergeState::AlreadyMerged => "Merged already, nothing to do".to_owned(),
         MergeState::Conflict => "Set aside: it conflicts with the collecting branch".to_owned(),
@@ -126,7 +176,34 @@ pub fn entry_words(entry: &MergeEntry, activity: &Activity) -> String {
         },
         MergeState::TimedOut => "Set aside: the tests ran past the time limit".to_owned(),
         MergeState::Unmergeable => "Set aside: it cannot be merged".to_owned(),
+    };
+    match (words.starts_with("Set aside"), tries) {
+        (true, 1) => format!("{words}; an agent tried once to resolve it"),
+        (true, 2..) => format!("{words}; an agent tried {tries} times to resolve it"),
+        _ => words,
     }
+}
+
+/// Returns what an entry has to tell: why no answer was taken, the tests an agent changed, and the output.
+pub fn entry_details(entry: &MergeEntry) -> String {
+    let output = entry.output_tail.trim_end();
+    let resolution = &entry.resolution;
+    let mut parts = Vec::new();
+    if !resolution.note.trim().is_empty() {
+        parts.push(format!("Agent:\n{}", resolution.note.trim_end()));
+    }
+    if !resolution.test_changes.trim().is_empty() {
+        let changes = resolution.test_changes.trim_end();
+        parts.push(format!(
+            "What the agent changed in files with tests:\n{changes}"
+        ));
+    }
+    match (output.trim().is_empty(), parts.is_empty()) {
+        (true, _) => {}
+        (false, true) => parts.push(output.to_owned()),
+        (false, false) => parts.push(format!("Output:\n{output}")),
+    }
+    parts.join("\n\n")
 }
 
 /// Says what a queue is doing.
@@ -174,6 +251,7 @@ pub(crate) mod tests {
             tests_started_at: None,
             tests_ended_at: None,
             finished_at: None,
+            resolution: Default::default(),
         }
     }
 
@@ -193,6 +271,7 @@ pub(crate) mod tests {
             command: " make test ".into(),
             minutes: 5,
             readable: "~/.cargo: ~/.rustup ::/opt/tools:~other".into(),
+            resolver: Some("claude".into()),
         };
         let repo = Path::new("/r/main");
         let read = form
@@ -219,6 +298,53 @@ pub(crate) mod tests {
         ] {
             assert!(blank.settings(repo, None).is_err());
         }
+    }
+
+    #[test]
+    fn an_entry_says_what_an_agent_did_about_it() {
+        let mut e = entry(1, MergeState::Queued);
+        assert_eq!(entry_details(&e), "");
+        e.output_tail = "tested\n".into();
+        assert_eq!(entry_details(&e), "tested");
+        e.resolution.tries = 1;
+        e.resolution.working = true;
+        let running = entry_words(&e, &Activity::Running);
+        assert_eq!(running, "An agent is resolving it (try 1 of 2)");
+        assert_eq!(entry_words(&e, &Activity::Idle), "Waiting");
+        e.resolution.working = false;
+        e.resolution.answer = Some("c".into());
+        e.resolution.test_changes = "+ test".into();
+        e.merge_commit = Some("c".into());
+        e.state = MergeState::Testing;
+        let testing = entry_words(&e, &Activity::Running);
+        assert_eq!(testing, "Testing the agent’s answer");
+        e.state = MergeState::Merged;
+        let merged = entry_words(&e, &Activity::Idle);
+        assert_eq!(merged, "Merged as an agent resolved it");
+        e.state = MergeState::Conflict;
+        e.resolution.tries = 2;
+        e.resolution.note = "It left a test out.".into();
+        assert!(entry_words(&e, &Activity::Idle).ends_with("tried 2 times to resolve it"));
+        assert_eq!(
+            entry_details(&e),
+            "Agent:\nIt left a test out.\n\nWhat the agent changed in files with tests:\n+ test\n\n\
+             Output:\ntested"
+        );
+    }
+
+    #[test]
+    fn no_agent_is_chosen_until_the_user_does_and_a_missing_one_stays_named() {
+        let offered = || vec![("claude".to_owned(), "Claude".to_owned())];
+        let (choices, at) = resolver_choices(offered(), None);
+        assert_eq!(
+            (choices[at].clone(), choices.len()),
+            ((None, "Off".into()), 2)
+        );
+        let (_, at) = resolver_choices(offered(), Some("claude"));
+        assert_eq!(at, 1);
+        let (choices, at) = resolver_choices(offered(), Some("gone"));
+        assert_eq!(choices[at].0.as_deref(), Some("gone"));
+        assert!(choices[at].1.contains("not available"));
     }
 
     #[test]
@@ -262,6 +388,7 @@ pub(crate) mod tests {
                 command: "true".into(),
                 minutes: 1,
                 readable: String::new(),
+                resolver: None,
             }
             .settings(Path::new("/r"), None)
             .expect("settings"),

@@ -738,6 +738,9 @@ impl Check<'_> {
         let (mut own_settings, mut placed) = (false, false);
         let settings = git_probe::settings(&list)?;
         for setting in settings.iter().filter(|s| !s.asked_with()) {
+            if may_fetch(setting) {
+                return Err(risky(setting));
+            }
             let file = setting.file.filter(|file| file.is_absolute());
             let users = file.filter(|_| matches!(setting.scope, "global" | "system"));
             if let Some(file) = users {
@@ -1067,6 +1070,14 @@ fn risky(setting: &Setting) -> Unproved {
     let key = user_keys::shown(setting);
     tracing::info!(key, "a setting makes git ask each time");
     Unproved(RISKY_SETTING)
+}
+
+/// Whether a setting has git fetch a missing object from a remote, whatever its value.
+fn may_fetch(setting: &Setting) -> bool {
+    matches!(
+        setting.parts(),
+        ("remote", Some(_), "promisor" | "partialclonefilter") | ("extensions", _, "partialclone")
+    )
 }
 
 /// Whether a setting is one that can start no program.

@@ -583,14 +583,62 @@ fn asking_git_starts_nothing_a_repository_names() {
         &["ls-files", "-s", "-z"],
         &["ls-files", "-z", "--", ".lfsconfig"],
     ] {
-        let answer = git.ask(&place.ws, words).expect("an answer");
+        let told = git.told(&place.ws, words);
         assert!(!place.marker().exists(), "{words:?}");
-        assert_eq!(answer.code == Some(0), words[0] != "ls-files", "{words:?}");
+        let whole = words[0] != "ls-files";
+        assert_eq!(told.is_ok(), whole, "{words:?}: a list with a gap");
     }
     for call in ["git status", "git fetch", "git switch main", "git log"] {
         assert!(asks(&place, call, &place.ws), "{call}");
     }
     assert!(!place.marker().exists());
+}
+
+/// Git is not asked for its files where it could fetch them, whoever set that up.
+#[test]
+fn no_files_are_listed_where_git_could_fetch_them() {
+    if !installed("git") {
+        return;
+    }
+    let place = Place::repository();
+    std::fs::create_dir(place.ws.join("vendor")).expect("dir");
+    place.write("vendor/f", "f");
+    place.git(&["add", "vendor/f"]);
+    place.git(&["commit", "-q", "-m", "vendor"]);
+    let tree = place.git(&["rev-parse", "HEAD:vendor"]);
+    place.git(&["sparse-checkout", "set", "--cone", "--sparse-index"]);
+    let object = place.ws.join(".git/objects").join(&tree[..2]);
+    std::fs::remove_file(object.join(&tree[2..])).expect("object");
+    place.config("remote.origin.url", FAR);
+    let argv = ["git", "status"].map(str::to_owned);
+    let folder = place.ws.to_string_lossy().into_owned();
+    let refused = || {
+        let env = place.variables();
+        let proof = git_settings::prove(&argv, Some(&folder), &place.ws, env, env);
+        proof.expect_err("a missing folder").0
+    };
+    let listed = refused();
+    assert_ne!(listed, git_settings::RISKY_SETTING, "the list is asked for");
+    for (key, value) in [
+        ("promisor", "true"),
+        ("promisor", "false"),
+        ("partialCloneFilter", "blob:none"),
+    ] {
+        user_settings(&place, &format!("[remote \"origin\"]\n\t{key} = {value}\n"));
+        assert_eq!(refused(), git_settings::RISKY_SETTING, "the user's {key}");
+    }
+    user_settings(&place, "");
+    for (key, value) in [
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialCloneFilter", "blob:none"),
+        ("extensions.partialClone", "origin"),
+    ] {
+        place.config("core.repositoryFormatVersion", "1");
+        place.config(key, value);
+        assert_eq!(refused(), git_settings::RISKY_SETTING, "{key}");
+        place.git(&["config", "--unset", key]);
+    }
+    assert_eq!(refused(), listed);
 }
 
 /// Settings that make git pick another program for a kept call are never trusted.
@@ -765,6 +813,7 @@ fn a_kept_submodule_that_leads_elsewhere_asks() {
     let lender = place.root.join("lender/.git/objects");
     let borrows = place.ws.join(".git/objects/info/alternates");
     std::fs::write(&borrows, format!("{}\n", lender.display())).expect("alternates");
+    std::fs::create_dir_all(&lender).expect("lender");
     assert!(asks(&place, "git fetch origin", &place.ws), "a lender");
     assert_status(&place, &place.ws, true, "a lender is no matter here");
 }

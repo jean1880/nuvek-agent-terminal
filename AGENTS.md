@@ -1274,7 +1274,9 @@ Architectural mandates, standards, and workflows for this codebase.
   is never run. Each variable that changes what git loads or starts must be the app's own
   (`git_programs.rs`, `COMPARED`). A question starts nothing (`asking_git_starts_nothing_a_repository_names`
   proves it for each, so add a new one there), and has one second for the whole check; no answer
-  asks. Do not read git's files in its place: an odd one is refused instead. Every setting in the
+  asks, and neither is one that comes with an `error:` or `fatal:` line an answer (older git lists
+  part of an index and ends well). `ls-files` is never asked where git could fetch what is missing
+  (`may_fetch`). Do not read git's files in its place: an odd one is refused instead. Every setting in the
   repository, or in a file inside it the user's settings take in, is on an allowlist; no hook the
   command may run is there, and its populated submodules pass too. A call that checks out files
   (`CHECKS_OUT`), or a fetch where submodules are set up, needs every nested repository in the

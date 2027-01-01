@@ -1,5 +1,6 @@
+use std::fs::File;
 use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -92,6 +93,12 @@ fn polled(code: libc::c_int) -> Proof<bool> {
     }
 }
 
+/// Whether git reported an error, which it may do and still end well with part of an answer.
+fn reports_error(said: &[u8]) -> bool {
+    said.split(|b| *b == b'\n')
+        .any(|line| line.starts_with(b"error:") || line.starts_with(b"fatal:"))
+}
+
 impl<'a> Git<'a> {
     /// Prepares questions to `program`, at most one second in all, for a call made in `folder`.
     pub fn new(program: PathBuf, folder: &Path, env: &'a [(String, String)]) -> Proof<Self> {
@@ -140,39 +147,16 @@ impl<'a> Git<'a> {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .process_group(0);
         let child = command.spawn().map_err(|_| NO_ANSWER)?;
         let mut child = Reaped(Some(child), self.deadline);
         let running = child.0.as_mut().ok_or(NO_ANSWER)?;
-        let mut pipe = running.stdout.take().ok_or(NO_ANSWER)?;
-        let mut out = Vec::new();
-        let mut chunk = vec![0; 64 << 10];
-        loop {
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            let mut ready = libc::pollfd {
-                fd: pipe.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let wait = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
-            if !polled(unsafe { libc::poll(&mut ready, 1, wait) })? {
-                self.in_time()?;
-                continue;
-            }
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    self.left = self
-                        .left
-                        .checked_sub(read)
-                        .ok_or(Unproved("a repository too large to read"))?;
-                    out.extend_from_slice(&chunk[..read]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(NO_ANSWER),
-            }
-            self.in_time()?;
+        let printed = running.stdout.take().ok_or(NO_ANSWER)?;
+        let said = running.stderr.take().ok_or(NO_ANSWER)?;
+        let [out, said] = self.read_both([OwnedFd::from(printed), OwnedFd::from(said)])?;
+        if reports_error(&said) {
+            return Err(NO_ANSWER);
         }
         loop {
             match running.try_wait() {
@@ -189,6 +173,45 @@ impl<'a> Git<'a> {
                 Err(_) => return Err(NO_ANSWER),
             }
         }
+    }
+
+    /// Reads two pipes side by side until both end, or refuses after the time or size cap.
+    fn read_both(&mut self, pipes: [OwnedFd; 2]) -> Proof<[Vec<u8>; 2]> {
+        let mut pipes = pipes.map(|pipe| Some(File::from(pipe)));
+        let mut texts = [Vec::new(), Vec::new()];
+        let mut chunk = vec![0; 64 << 10];
+        while pipes.iter().any(Option::is_some) {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            let wait = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+            let mut ready = pipes.each_ref().map(|pipe| libc::pollfd {
+                fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if !polled(unsafe { libc::poll(ready.as_mut_ptr(), 2, wait) })? {
+                self.in_time()?;
+                continue;
+            }
+            for ((pipe, text), ready) in pipes.iter_mut().zip(&mut texts).zip(&ready) {
+                let Some(file) = pipe.as_mut().filter(|_| ready.revents != 0) else {
+                    continue;
+                };
+                match file.read(&mut chunk) {
+                    Ok(0) => *pipe = None,
+                    Ok(read) => {
+                        self.left = self
+                            .left
+                            .checked_sub(read)
+                            .ok_or(Unproved("a repository too large to read"))?;
+                        text.extend_from_slice(&chunk[..read]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return Err(NO_ANSWER),
+                }
+            }
+            self.in_time()?;
+        }
+        Ok(texts)
     }
 
     /// Asks git `words` in `folder` and returns what it printed, or refuses when git failed.
@@ -336,6 +359,44 @@ mod tests {
         for slow in [folder, Path::new("/another/slow/one")] {
             assert!(Git::new(folder.join("git"), slow, &[]).is_err());
         }
+    }
+
+    /// An answer that comes with an error is refused, and one with hints or warnings is not.
+    #[test]
+    fn an_answer_that_comes_with_an_error_is_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let folder = tmp.path();
+        for (said, covered) in [
+            ("", true),
+            ("warning: lazy fetching disabled\\nhint: error: x\\n", true),
+            ("error: Could not read ab\\n", false),
+            ("warning: x\\nerror: Could not read ab\\n", false),
+            ("fatal: x", false),
+        ] {
+            let text =
+                format!("#!/bin/sh\nprintf '100644 ab 0\\ta\\0'\nprintf '{said}' >&2\nexit 0\n");
+            let answer = script(folder, &text).told(folder, &["x"]);
+            let list = covered.then(|| b"100644 ab 0\ta\0".to_vec());
+            assert_eq!(answer.ok(), list, "{said}");
+        }
+    }
+
+    /// A program that fills both of its pipes is read to the end, and both count.
+    #[test]
+    fn both_pipes_are_read_together() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let folder = tmp.path();
+        let fill = "head -c 300000 /dev/zero";
+        let text = format!("#!/bin/sh\n{fill} >&2\n{fill}\n{fill} >&2\n{fill}\n");
+        let answer = script(folder, &text).told(folder, &["x"]);
+        assert_eq!(answer.map(|out| out.len()), Ok(600_000));
+        let mut git = script(folder, &format!("#!/bin/sh\n{fill} >&2\n"));
+        git.left = 200_000;
+        assert!(git.told(folder, &["x"]).is_err(), "errors count as well");
+        let mut git = script(folder, "#!/bin/sh\nexec sleep 600 >&-\n");
+        let start = Instant::now();
+        assert!(git.told(folder, &["x"]).is_err());
+        assert!(start.elapsed() < TIME_CAP * 2);
     }
 
     /// Only the variables git needs to find its settings reach it.

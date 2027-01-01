@@ -499,6 +499,7 @@ mod tests {
                 project.join("run"),
                 project.join("bin/planted"),
                 home.join("tool"),
+                home.join("ssh"),
             ] {
                 std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
                 std::fs::write(&file, "#!/bin/sh\n").expect("file");
@@ -541,7 +542,7 @@ mod tests {
             ("core.pager", "/bin/cat -u"),
             ("pager.log", "false"),
             ("core.fsmonitor", "true"),
-            ("core.sshcommand", "ssh -i ~/.ssh/key"),
+            ("core.sshcommand", "~/ssh -i ~/.ssh/key"),
             ("core.pager", ""),
             ("mergetool.x.cmd", "x \"$MERGED\""),
             ("core.excludesfile", "~/.gitignore"),
@@ -605,11 +606,11 @@ mod tests {
         for (key, value) in [
             ("core.fsmonitor", ".git/hooks/fsm"),
             ("pager.log", "./run"),
-            ("core.sshcommand", "ssh -o ProxyCommand=x"),
-            ("core.sshcommand", "ssh -F run"),
-            ("core.pager", "ssh host"),
-            ("core.editor", "ssh host"),
-            ("gpg.program", "ssh"),
+            ("core.sshcommand", "~/ssh -o ProxyCommand=x"),
+            ("core.sshcommand", "~/ssh -F run"),
+            ("core.pager", "~/ssh host"),
+            ("core.editor", "~/ssh host"),
+            ("gpg.program", "~/ssh"),
             ("core.hookspath", ".git/tools"),
             ("core.hookspath", &beside.project.to_string_lossy()),
             ("core.attributesfile", "attributes"),
@@ -650,26 +651,26 @@ mod tests {
     #[test]
     fn every_program_of_a_piped_pager_is_judged() {
         let beside = Beside::new();
-        for value in ["cat | less -RFX", "~/tool|cat -u | cat"] {
+        for value in ["cat | ~/tool -RFX", "~/tool|cat -u | cat"] {
             assert!(beside.judged("core.pager", value), "{value}");
             assert!(beside.judged("pager.log", value), "{value}");
             assert!(!beside.judged("core.editor", value), "{value}");
         }
         for value in [
             "cat | ./run",
-            "planted | less",
+            "planted | cat",
             "cat | sh",
             "cat || cat",
             "cat |",
             "cat |\n./run",
             "cat\n| cat",
             "cat |\tcat",
-            "cat | less; cat",
-            "cat | less > x",
-            "cat | less '+!run'",
-            "less '+!run'",
+            "cat | ~/tool; cat",
+            "cat | ~/tool > x",
+            "cat | ~/tool '+!run'",
+            "~/tool '+!run'",
             "cat --pager='sh run'",
-            "cat | less $X",
+            "cat | ~/tool $X",
         ] {
             assert!(!beside.judged("core.pager", value), "{value}");
         }

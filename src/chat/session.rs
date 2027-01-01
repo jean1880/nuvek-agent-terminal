@@ -4951,13 +4951,14 @@ impl Inner {
                 .borrow_mut()
                 .insert(id.clone(), Some(reply));
             let (weak, id) = (Rc::downgrade(self), id.clone());
-            let late = self.surroundings.clock.wait(REPLY_WAITS);
-            glib::spawn_future_local(async move {
-                late.await;
+            let give_up = move || {
                 if let Some(inner) = weak.upgrade() {
                     inner.give_up_control(&id);
                 }
-            });
+            };
+            self.surroundings
+                .clock
+                .call_after(REPLY_WAITS, Box::new(give_up));
         }
         let result = self.adapter.borrow_mut().encode(Command::Control {
             id: id.clone(),

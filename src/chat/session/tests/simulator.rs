@@ -33,12 +33,15 @@ impl Signal {
     }
 }
 
+/// What is due on a clock, by its time and then the order it was asked for.
+type Waits = BTreeMap<(Duration, u64), Box<dyn FnOnce()>>;
+
 /// A clock that moves only when the test moves it.
 #[derive(Default)]
 pub(super) struct SimulatedClock {
     now: Cell<Duration>,
     asked: Cell<u64>,
-    waits: RefCell<BTreeMap<(Duration, u64), Rc<Signal>>>,
+    waits: RefCell<Waits>,
 }
 
 impl SimulatedClock {
@@ -48,14 +51,14 @@ impl SimulatedClock {
 
     /// Moves to the earliest wait due by `limit` and ends it, or returns false when there is none.
     fn end_next_wait(&self, limit: Duration) -> bool {
-        let Some(wait) = self.waits.borrow_mut().first_entry().and_then(|first| {
+        let Some((due, end)) = self.waits.borrow_mut().first_entry().and_then(|first| {
             let due = first.key().0;
             (due <= limit).then(|| (due, first.remove()))
         }) else {
             return false;
         };
-        self.now.set(wait.0);
-        wait.1.raise();
+        self.now.set(due);
+        end();
         true
     }
 }
@@ -63,12 +66,17 @@ impl SimulatedClock {
 impl Clock for SimulatedClock {
     fn wait(&self, span: Duration) -> Wait {
         let signal = Rc::new(Signal::default());
+        let ended = signal.clone();
+        self.call_after(span, Box::new(move || ended.raise()));
+        Box::pin(async move { signal.taken().await })
+    }
+
+    fn call_after(&self, span: Duration, f: Box<dyn FnOnce()>) {
         let order = self.asked.get();
         self.asked.set(order + 1);
         self.waits
             .borrow_mut()
-            .insert((self.now.get() + span, order), signal.clone());
-        Box::pin(async move { signal.taken().await })
+            .insert((self.now.get() + span, order), f);
     }
 }
 

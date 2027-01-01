@@ -137,7 +137,24 @@ fn an_unanswered_control_request_is_given_up_on_the_tests_clock() {
 }
 
 #[test]
-fn a_replay_starts_no_process_opens_no_socket_and_leaves_its_home_empty() {
+fn the_real_clock_calls_back_straight_from_its_timer() {
+    let ctx = glib::MainContext::default();
+    let body = || {
+        let called = Rc::new(Cell::new(false));
+        let told = called.clone();
+        Surroundings::default()
+            .clock
+            .call_after(Duration::from_millis(1), Box::new(move || told.set(true)));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!called.get());
+        ctx.iteration(false);
+        assert!(called.get(), "it took more than one turn of the loop");
+    };
+    ctx.with_thread_default(body).expect("the default context");
+}
+
+#[test]
+fn a_replay_starts_no_process_and_ends_with_no_socket_left_open_and_an_empty_home() {
     let sockets = open_sockets();
     in_loop(|ctx| {
         let replay = Replay::of_claude(ctx, APPROVED_EDIT);

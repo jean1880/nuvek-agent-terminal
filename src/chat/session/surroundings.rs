@@ -18,8 +18,10 @@ pub(super) type OnExit = Box<dyn FnOnce(Option<i32>)>;
 
 /// The clock a session's waits and deadlines follow.
 pub(super) trait Clock {
-    /// Returns a wait that ends `span` from now.
+    /// Returns a wait of `span`.
     fn wait(&self, span: Duration) -> Wait;
+    /// Calls `f` once, `span` from now, straight from the timer.
+    fn call_after(&self, span: Duration, f: Box<dyn FnOnce()>);
 }
 
 /// A started agent as its session reaches it, stopped when dropped.
@@ -74,6 +76,10 @@ struct MainLoopClock;
 impl Clock for MainLoopClock {
     fn wait(&self, span: Duration) -> Wait {
         Box::pin(glib::timeout_future(span))
+    }
+
+    fn call_after(&self, span: Duration, f: Box<dyn FnOnce()>) {
+        glib::timeout_add_local_once(span, f);
     }
 }
 

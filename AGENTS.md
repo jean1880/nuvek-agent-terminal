@@ -1828,12 +1828,13 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   never a delay or the gap a poll happens to leave; replacing a poll with a wait removes that gap.
   A flaky test is fixed only once it fails on demand (`cargo nextest run -p <crate> <test>
   --stress-count 200`, or `make test-one` again and again for the app) and the fix names why.
-- **A session's clock and agents can be swapped**: a `ChatSession` waits and launches only through
-  its `Surroundings` (`session/surroundings.rs`), so a new wait there asks
-  `surroundings.clock`, never glib. `session/tests/simulator.rs` plays a recorded Claude session
+- **A session's clock and agents can be swapped**: a `ChatSession` launches, and times what runs
+  on the main thread, only through its `Surroundings` (`session/surroundings.rs`), so a new timer
+  there asks `surroundings.clock`, never glib. `session/tests/simulator.rs` plays a recorded Claude session
   (`crates/agent-core/tests/fixtures/claude-*.ndjson`) as the agent, on a clock the test moves;
   `replay_tests` prove it starts no process. Work off the main thread (the git and ripgrep check,
-  Codex's permission check, the agy transcript read, a side process) still takes real time.
+  Codex's permission check, the agy transcript read, a side process, and the thread read before a
+  switch, `with_thread_handoff`) still takes, and times out on, real time.
 
 ## 🛠️ Development Workflow
 

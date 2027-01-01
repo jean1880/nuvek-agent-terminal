@@ -510,6 +510,57 @@ fn native_right_to_left_code_is_marked_where_it_is() {
     stage.close();
 }
 
+/// Checks that a sub-agent's new step is shown while the main loop is never idle.
+#[test]
+#[ignore = "native GTK; run alone in an isolated display"]
+fn native_a_sub_agent_step_is_shown_while_the_main_loop_is_busy() {
+    let history = [item_started(
+        "agent",
+        ItemKind::Subagent,
+        "Explore",
+        serde_json::json!({"description": "Find it", "prompt": "Look for the writers"}),
+    )];
+    let Some(stage) = Stage::new(900, &history) else {
+        return;
+    };
+    stage.inner().open_subagent("agent");
+    let panel = stage
+        .inner()
+        .subagent_panel
+        .borrow()
+        .clone()
+        .expect("the page");
+    let page: gtk4::Widget = panel.dialog().clone().upcast();
+    assert!(pump_until(&stage.ctx, 5, || page.is_mapped()));
+    settle(&stage.ctx);
+    let busy = glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
+    let sink = stage.view.sink();
+    sink(&Envelope::item_started(
+        "late",
+        ItemKind::AssistantMessage,
+        "",
+        None,
+        Some("agent"),
+    ));
+    sink(&Envelope::snapshot(
+        "late",
+        StreamKind::Assistant,
+        "A late step",
+    ));
+    let shown = || {
+        descendants(&page)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+            .any(|l| l.text().contains("A late step"))
+    };
+    for _ in 0..50 {
+        stage.ctx.iteration(false);
+    }
+    assert!(shown(), "the step waited for an idle loop");
+    busy.remove();
+    stage.close();
+}
+
 /// Checks that a sub-agent's page stays put while the pointer selects in it.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]

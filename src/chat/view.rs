@@ -1217,7 +1217,7 @@ impl Inner {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
             if let Some(inner) = weak.upgrade() {
                 inner.flush_queued.set(false);
                 let ids: Vec<String> = std::mem::take(&mut *inner.dirty.borrow_mut());
@@ -1237,6 +1237,7 @@ impl Inner {
                     inner.refresh_subagents(&changed);
                 }
             }
+            glib::ControlFlow::Break
         });
     }
 

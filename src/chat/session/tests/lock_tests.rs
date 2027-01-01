@@ -406,3 +406,28 @@ fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
         session.shutdown(false);
     });
 }
+
+#[test]
+fn a_thread_without_its_lock_starts_the_program_that_was_checked() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let tools = place.home.join("tools");
+        std::fs::rename(place.program(&tools), tools.join("sh")).expect("name");
+        let inside = place.project.join("bin");
+        let search = format!("{}:/usr/bin:/bin", tools.display());
+        let given = format!("{}:{search}", inside.display());
+        let dir = place.project.to_string_lossy().into_owned();
+        let open = open_session("sh", vec!["first".into()], dir);
+        let (session, seen) = place.open(open, &[("PATH", &given)]);
+        let ran = || lines(tools.join("ran"));
+        assert!(
+            pump_until(ctx, 20, || !ran().is_empty()),
+            "another program was started: {:?}",
+            notices(&seen)
+        );
+        assert_eq!(ran()[0], format!("first {search}"));
+        assert!(notices(&seen).iter().any(|t| t.ends_with(ASKS_NOTICE)));
+        session.shutdown(false);
+    });
+}

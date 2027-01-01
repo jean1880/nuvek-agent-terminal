@@ -101,15 +101,19 @@ fn helper() -> Result<PathBuf, String> {
         .ok_or_else(|| "the app was updated while it ran; restart it".to_owned())
 }
 
-/// Why a start is not locked: it asks instead, or there is no start at all.
-enum Failure {
-    Asks(String),
-    NoStart(String),
+/// The program a locked agent could not have changed, and the `PATH` without the folders it could.
+struct Checked {
+    path: String,
+    search: String,
 }
 
-impl From<String> for Failure {
-    fn from(why: String) -> Self {
-        Self::Asks(why)
+impl Checked {
+    /// Makes a start run exactly this program.
+    fn bind(self, spec: &mut SpawnSpec) {
+        if let Some(program) = spec.argv.first_mut() {
+            *program = self.path;
+        }
+        spec.env.push(("PATH".to_owned(), self.search));
     }
 }
 
@@ -227,31 +231,47 @@ impl Wanted {
     }
 }
 
+/// Finds the program of a start, or returns why it must not run at all.
+#[cfg(target_os = "linux")]
+async fn checked(spec: &SpawnSpec) -> Result<Checked, String> {
+    let folder = spec.cwd.clone();
+    let asked = Wanted {
+        argv: spec.argv.clone(),
+        folder: folder
+            .ok_or_else(|| "the thread has no folder".to_owned())?
+            .into(),
+        helper: PathBuf::new(),
+        copies: PathBuf::new(),
+        environ: crate::agent_proc::locked_environ(&spec.env, &spec.unset),
+    };
+    let found = gtk4::gio::spawn_blocking(move || asked.program())
+        .await
+        .unwrap_or_else(|_| Err("its program could not be looked for".to_owned()))?;
+    Ok(Checked {
+        path: found.path,
+        search: found.search,
+    })
+}
+
+/// Returns the program of a start as it is, where there is no lock.
+#[cfg(not(target_os = "linux"))]
+async fn checked(spec: &SpawnSpec) -> Result<Checked, String> {
+    Ok(Checked {
+        path: spec.argv.first().cloned().unwrap_or_default(),
+        search: std::env::var("PATH").unwrap_or_default(),
+    })
+}
+
 /// Puts a start in the lock, or returns why it cannot be.
 #[cfg(target_os = "linux")]
-async fn lock(spec: &mut SpawnSpec) -> Result<(), Failure> {
+async fn lock(spec: &mut SpawnSpec, found: &Checked) -> Result<(), String> {
     use crate::agent_proc::{key_root, locked_environ, Lock};
     let mut as_is = AgentEnv {
         env: spec.env.clone(),
         unset: spec.unset.clone(),
     };
-    let asked = Wanted {
-        argv: spec.argv.clone(),
-        folder: spec
-            .cwd
-            .clone()
-            .ok_or_else(|| "the thread has no folder".to_owned())?
-            .into(),
-        helper: PathBuf::new(),
-        copies: PathBuf::new(),
-        environ: locked_environ(&spec.env, &spec.unset),
-    };
-    let found = gtk4::gio::spawn_blocking(move || asked.program())
-        .await
-        .unwrap_or_else(|_| Err("its program could not be looked for".to_owned()));
-    let found = found.map_err(Failure::NoStart)?;
     if let Some(why) = agent_core::agent_lock::variables_rule_out(|name| as_is.lookup(name)) {
-        return Err(why.to_owned().into());
+        return Err(why.to_owned());
     }
     let folder = spec.cwd.clone().unwrap_or_default();
     for (name, value) in agent_core::agent_lock::SET_VARIABLES {
@@ -279,7 +299,7 @@ async fn lock(spec: &mut SpawnSpec) -> Result<(), Failure> {
     let mut built = build(wanted.clone()).await;
     if matches!(built, Err(Refusal::SignInEnds)) {
         info!("renewing Claude's sign-in before its lock");
-        as_is.env.push(("PATH".to_owned(), found.search));
+        as_is.env.push(("PATH".to_owned(), found.search.clone()));
         if let Err(why) = crate::claude_probe::probe_claude(&found.path, &as_is).await {
             warn!(why, "Claude could not be asked to renew its sign-in");
         }
@@ -298,9 +318,9 @@ async fn lock(spec: &mut SpawnSpec) -> Result<(), Failure> {
 
 /// Puts a start in the lock, which only Linux has.
 #[cfg(not(target_os = "linux"))]
-async fn lock(_spec: &mut SpawnSpec) -> Result<(), Failure> {
-    let _ = (helper, AgentEnv::default, Failure::NoStart);
-    Err("the lock works only on Linux".to_owned().into())
+async fn lock(_spec: &mut SpawnSpec, _found: &Checked) -> Result<(), String> {
+    let _ = (helper, AgentEnv::default);
+    Err("the lock works only on Linux".to_owned())
 }
 
 impl Inner {
@@ -361,7 +381,10 @@ impl Inner {
         self.state.borrow_mut().alive = true;
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let locked = lock(&mut spec).await;
+            let locked = match checked(&spec).await {
+                Ok(found) => Ok((lock(&mut spec, &found).await, found)),
+                Err(why) => Err(why),
+            };
             let Some(inner) = weak.upgrade() else { return };
             if inner.generation.get() != generation || inner.stopping.get() {
                 return;
@@ -374,9 +397,9 @@ impl Inner {
                 return;
             };
             let refused = match locked {
-                Ok(()) => None,
-                Err(Failure::Asks(why)) => Some(why),
-                Err(Failure::NoStart(why)) => {
+                Ok((Ok(()), _)) => None,
+                Ok((Err(why), found)) => Some((why, found)),
+                Err(why) => {
                     warn!(%why, "the agent was not started");
                     let message = format!("The agent was not started: {why}.");
                     if inner.rollback.borrow().is_some() {
@@ -390,11 +413,12 @@ impl Inner {
                     return;
                 }
             };
-            if let Some(why) = refused {
+            if let Some((why, found)) = refused {
                 warn!(%why, "the agent's lock could not start");
                 inner.lock.refused.set(true);
-                let spec = inner.launch_spec();
+                let mut spec = inner.launch_spec();
                 if inner.lock.asks() {
+                    found.bind(&mut spec);
                     inner.tell_hold(format!(
                         "The system lock could not start: {why}. {ASKS_NOTICE}"
                     ));

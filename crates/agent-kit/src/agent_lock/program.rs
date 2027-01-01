@@ -74,7 +74,8 @@ pub fn program(
         let places = search.iter().map(|dir| base.join(dir).join(name));
         places.into_iter().find(|path| runs(path))
     };
-    if let Some(path) = found.as_ref().filter(|path| goes_through(path, &folders)) {
+    let path = found.ok_or_else(|| format!("its program {name} was not found on its PATH"))?;
+    if goes_through(&path, &folders) {
         return Err(format!(
             "its program {} is in a folder a locked agent can write to; \
              install it somewhere else",
@@ -85,12 +86,8 @@ pub fn program(
         .iter()
         .filter(|dir| dir.is_absolute() && !goes_through(dir, &folders));
     let kept = std::env::join_paths(kept).map_err(|e| format!("PATH cannot be used: {e}"))?;
-    let path = found.map_or_else(
-        || name.to_owned(),
-        |path| path.to_string_lossy().into_owned(),
-    );
     Ok(Program {
-        path,
+        path: path.to_string_lossy().into_owned(),
         search: kept.to_string_lossy().into_owned(),
     })
 }
@@ -171,9 +168,6 @@ mod tests {
             place.find("@/bin/linked", "").expect("found").path,
             at("bin/linked")
         );
-        assert_eq!(
-            place.find("missing", "@/bin").expect("kept").path,
-            "missing"
-        );
+        assert!(place.find("missing", "@/bin").is_err());
     }
 }

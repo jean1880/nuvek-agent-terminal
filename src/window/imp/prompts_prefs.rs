@@ -312,6 +312,15 @@ impl Prompts {
         self.window.upgrade()
     }
 
+    /// Rebuilds the rows once the current click handler has returned.
+    fn rebuild_soon(self: &Rc<Self>) {
+        let this = Rc::clone(self);
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+            this.rebuild();
+            glib::ControlFlow::Break
+        });
+    }
+
     /// Draws one row per prompt and then the new-prompt form.
     fn rebuild(self: &Rc<Self>) {
         let (Some(group), Some(add_row), Some(empty), Some(window)) = (
@@ -637,8 +646,7 @@ impl Prompts {
             match result {
                 Ok(_) => {
                     window.imp().schedule_config_save();
-                    let this = Rc::clone(&this);
-                    glib::idle_add_local_once(move || this.rebuild());
+                    this.rebuild_soon();
                 }
                 Err(why) => this.toast(&why, None),
             }
@@ -660,8 +668,7 @@ impl Prompts {
             window.imp().schedule_config_save();
             let name = removed.name.trim().to_owned();
             this.toast(&format!("Deleted /{name}"), Some((index, removed)));
-            let this = Rc::clone(&this);
-            glib::idle_add_local_once(move || this.rebuild());
+            this.rebuild_soon();
         });
         let shown = PromptRow {
             row,
@@ -1066,8 +1073,11 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
         assert_eq!(prompts()[1].folder, None);
 
+        let busy =
+            glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
         nth("Duplicate", 1).emit_clicked();
         crate::testutil::settle(&ctx);
+        busy.remove();
         assert_eq!(prompts().len(), 3);
         assert_eq!(prompts()[2].name, "review2-copy");
         assert_eq!(expanders()[2].title(), "/review2-copy");

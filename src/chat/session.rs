@@ -7092,6 +7092,8 @@ pub(crate) mod tests {
     mod capacity_tests;
     mod continuation_tests;
     mod delegated_tests;
+    mod fault_tests;
+    mod faults;
     mod handoff_tests;
     mod remote_tests;
     mod replay_tests;

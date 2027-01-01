@@ -1835,6 +1835,11 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   `replay_tests` prove it starts no process. Work off the main thread (the git and ripgrep check,
   Codex's permission check, the agy transcript read, a side process, and the thread read before a
   switch, `with_thread_handoff`) still takes, and times out on, real time.
+- **A seed chooses what goes wrong**: `session/tests/faults.rs` turns one number into a list of
+  faults (an exit, also mid-line, a hang, a late answer or reply, two events swapped, a stdin no
+  longer read), and `Replay::run` needs that list alone. `fault_tests` run a few seeds; `FAULT_SEEDS`
+  and `FAULT_FROM` ask for more, and each failing seed is printed with its faults. A panic in a
+  spawned task is dropped by the main loop, so the simulator keeps it and fails the run.
 
 ## 🛠️ Development Workflow
 

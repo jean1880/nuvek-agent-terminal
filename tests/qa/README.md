@@ -55,8 +55,9 @@ always run beside them:
 | `Makefile`, workflows, `tools/`, `tests/qa/`, `packaging/` and other tooling | The guard tests alone; the scripts' own tests run beside them |
 | Documentation | The guard tests alone |
 
-A change of code that no test matches fails: add a test. So does a run whose count differs from
-the count selected. What these rules cannot see, such as a window module used by another, the
+A change where no test matches any of the changed code fails: add a test. When only some of the
+changed files have no test, the run passes and its log ends with `Changed without a test: …`,
+naming them. A run whose count differs from the count selected fails. What these rules cannot see, such as a window module used by another, the
 whole suite finds on master. Logs are in `target/qa-artifacts/changed`.
 
 **Coverage** counts every line llvm-cov instruments. `COVERAGE_FLOOR` only goes up: raise it

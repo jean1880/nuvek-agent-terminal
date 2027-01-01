@@ -1,8 +1,5 @@
 name: make check
 
-# Given a base, the tests of the code changed since it (`make test-changed`); without one, the
-# whole suite. Lint and the scripts' own tests run beside the tests: they share no build with
-# them. `check` is the one result to require, and passes only when both did.
 on:
   workflow_call:
     inputs:
@@ -32,6 +29,9 @@ jobs:
             libgtksourceview-5-dev libglib2.0-dev-bin xvfb xauth dbus-x11 python3
       - name: Install Rust checks
         run: rustup component add rustfmt clippy
+      - name: Name the compiler
+        id: toolchain
+        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Restore the dependencies master built (build-cache.yml)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -39,8 +39,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-lint-deps-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-lint-deps-
+          key: ${{ runner.os }}-lint-deps-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-lint-deps-rustc-${{ steps.toolchain.outputs.rustc }}-
       - name: make lint test-qa
         run: make lint test-qa
 
@@ -50,8 +50,8 @@ jobs:
     outputs:
       tested_commit: ${{ steps.gate.outputs.tested_commit }}
     steps:
-      # The whole history: the changed files are those since the merge base.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out with the history the merge base needs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Install native test dependencies
@@ -70,6 +70,9 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
+      - name: Name the compiler
+        id: toolchain
+        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Restore the dependencies master built (build-cache.yml)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -77,13 +80,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-test-deps-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-test-deps-
+          key: ${{ runner.os }}-test-deps-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-test-deps-rustc-${{ steps.toolchain.outputs.rustc }}-
       - name: Run the tests
         id: gate
         env:
           NEXTEST_PROFILE: ci
-          # The display tests' parallel parts: two fit GitHub's small runner.
           DISPLAY_PARTS: ${{ github.server_url == 'https://github.com' && 2 || 4 }}
           BASE: ${{ inputs.base }}
         run: |
@@ -117,8 +119,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # Runs after a failure too: a required check that is skipped counts as passed. It is skipped
-  # only with the whole gate.
   check:
     needs: [lint, tests]
     if: always() && needs.tests.result != 'skipped'

@@ -1,10 +1,5 @@
 name: CI
 
-# A pull request gets lint and the tests of the code it changes (`make check-changed`; `gate /
-# check` is the required check). A push to master or a beta branch gets the whole suite once under
-# coverage, which also proves the merged result and holds COVERAGE_FLOOR, and keeps the build
-# cache pull requests start from. A release runs the whole suite and coverage on its own commit
-# (release.yml). A draft pull request runs nothing until it is marked ready for review.
 on:
   push:
     branches: [master, "beta/**"]
@@ -22,7 +17,6 @@ permissions:
   contents: read
 
 jobs:
-  # Run by hand there is no base, so the whole suite runs.
   gate:
     if: github.event_name != 'push' && !github.event.pull_request.draft
     uses: ./.github/workflows/quality-gate.yml

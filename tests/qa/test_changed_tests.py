@@ -259,9 +259,28 @@ else:
         self.selected("src/lonely.rs")
         run = self.run_tool({"config::tests::c": False})
         self.assertEqual(run.returncode, 1)
-        self.assertIn("no test covers src/lonely.rs", run.stderr)
         self.assertIn("no test matches this change", run.stderr)
+        self.assertEqual(run.stdout.splitlines()[-1], "Changed without a test: src/lonely.rs")
         self.assertNotIn("tests run", run.stdout)
+
+    def test_an_asset_whose_users_have_no_tests_fails_alone(self):
+        """A file that got no tests is not taken for documentation."""
+        self.put("src/lonely.rs", 'const ART: &str = include_str!("../assets/art.txt");\n')
+        self.put("assets/art.txt", "a\n")
+        self.commit()
+        self.selected("assets/art.txt")
+        run = self.run_tool({"config::tests::c": False})
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(run.stdout.splitlines()[-1], "Changed without a test: assets/art.txt")
+
+    def test_files_without_a_test_are_listed_last_when_others_have_some(self):
+        """The run passes, and its last line names them."""
+        self.put("src/lonely.rs", 'const ART: &str = include_str!("../assets/art.txt");\n')
+        self.put("assets/art.txt", "a\n")
+        self.selected("src/chat/view/transcript.rs")
+        run = self.run_tool({"chat::view::tests::a": False})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.splitlines()[-1], "Changed without a test: assets/art.txt, src/lonely.rs")
 
     def test_documentation_runs_the_guard_tests_and_passes(self):
         """The one change that needs no test of its own."""

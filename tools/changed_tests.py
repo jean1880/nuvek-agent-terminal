@@ -65,7 +65,14 @@ class Selection:
 
     picks: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    untested: list = field(default_factory=list)
     needs_tests: bool = False
+
+    def settle(self, path):
+        """Records a changed file that got neither tests nor a note as one without a test."""
+        if all(path != found for found, *_ in [*self.picks, *self.notes]):
+            self.needs_tests = True
+            self.untested.append(path)
 
     def add(self, path, reason, pick):
         """Adds tests for a changed file."""
@@ -356,6 +363,7 @@ def select(root, changed, old):
             select_mentions(tree, path, selection)
         else:
             selection.add(path, "no rule covers it, so the whole suite", EVERYTHING)
+        selection.settle(path)
     return selection
 
 
@@ -378,7 +386,8 @@ def show(selection):
     print("always: the repository-wide tests (tests/, and those that read the source tree)")
     previous = None
     rows = [(path, f"{reason}: {describe(pick)}") for path, reason, pick in selection.picks]
-    for path, line in sorted([*rows, *selection.notes], key=lambda row: row[0]):
+    untested = [(path, "no test found for it") for path in selection.untested]
+    for path, line in sorted([*rows, *selection.notes, *untested], key=lambda row: row[0]):
         if path != previous:
             print(path)
         print(f"    {line}")
@@ -425,13 +434,20 @@ def run(selection, options):
     """Counts the selected tests, runs them and returns the exit status."""
     start = options.command.index("run")
     tests = listed_tests([*options.command[:start], "list", *options.command[start + 1:], "--run-ignored", "all", "--message-format", "json"])
-    own = [pick for _, _, pick in selection.picks]
-    for path in sorted({path for path, _, _ in selection.picks}):
-        if not any(count(tests, [pick for changed, _, pick in selection.picks if changed == path])):
-            print(f"no test covers {path}", file=sys.stderr)
-    if selection.needs_tests and not any(count(tests, own)):
+    untested = sorted({*selection.untested, *(path for path, _, _ in selection.picks if not any(
+        count(tests, [pick for changed, _, pick in selection.picks if changed == path])))})
+    if selection.needs_tests and not any(count(tests, [pick for _, _, pick in selection.picks])):
         print("no test matches this change: add one, or run the whole suite with `make check`", file=sys.stderr)
-        return 1
+        status = 1
+    else:
+        status = run_picks(selection, tests, options)
+    if untested:
+        print(f"Changed without a test: {', '.join(untested)}", flush=True)
+    return status
+
+
+def run_picks(selection, tests, options):
+    """Runs the selected tests, normal then display, and returns the exit status."""
     normal, display = count(tests, picks_of(selection))
     print(f"selected {normal} tests and {display} display tests of {len(tests)}", flush=True)
     status = 0

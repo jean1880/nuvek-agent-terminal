@@ -158,7 +158,9 @@ Everything runs through the Makefile. [tests/qa/README.md](tests/qa/README.md) h
 |---|---|
 | `make test` | While you work: the whole suite, in parallel |
 | `make test-one T=<name>` | Rerun the tests whose names contain `<name>` |
-| `make check` | Before you push: what CI runs (fmt, Clippy, the no-default-features build, the suite, the display tests) |
+| `make check-changed` | Before you push: what a pull request runs (fmt, Clippy, the no-default-features build, the scripts' tests, and the tests of the code you changed since `origin/master`; `BASE=<ref>` compares with another) |
+| `make test-changed` | The same without lint and the scripts' tests |
+| `make check` | The whole suite and the display tests with lint, as a release runs them: for a change that reaches far |
 | `make coverage` | When you add a lot of code: coverage must stay above `COVERAGE_FLOOR` |
 | `make test-stress T=<name>` | To show a flaky test is really fixed |
 
@@ -204,7 +206,9 @@ checks this (`tools/comment_rule.py`).
 
 ## Pull requests
 
-1. **Run `make check`** and make sure it passes.
+1. **Run `make check-changed`** and make sure it passes. The pull request runs the same: lint and
+   the tests of the changed code, not the whole suite. The whole suite runs once the change is on
+   `master`, and that run must be green before a release.
 2. **Open the pull request against `master`** and fill in the template. Its title follows the
    same Conventional Commits format.
 3. **Link the issue** with `Fixes #123`, so it closes on merge.

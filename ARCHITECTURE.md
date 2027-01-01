@@ -465,7 +465,8 @@ make deps         install build dependencies
 cargo build       build the workspace
 make start-local  run a local build in its own D-Bus session
 make test         the suite, GTK tests on a private virtual display
-make check        what CI runs: lint, suite, display tests one at a time
+make check-changed  what a pull request runs: lint and the tests of the changed code
+make check        what a release runs: lint, suite, display tests
 make package      a local .deb
 ```
 

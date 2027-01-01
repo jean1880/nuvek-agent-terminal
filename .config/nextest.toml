@@ -1,7 +1,7 @@
 # cargo-nextest: every test in its own process, so one test's GTK, glib or global state can
 # never leak into another's. Run through the Makefile (`make test`, `make check`), which gives
 # the run a private display, D-Bus session and XDG directories. The #[ignore]d display tests
-# run in `make test-display` (part of `make check`), one at a time.
+# run in `make test-display` (part of `make check`), in parallel parts that each run one at a time.
 
 [profile.default]
 # Quiet unless something is wrong: slow and failing tests, and the summary.

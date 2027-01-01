@@ -1,0 +1,9 @@
+{
+  "name": "agent-terminal-claude-probe",
+  "private": true,
+  "description": "The Claude Code version agent-releases.yml compares the latest release with.",
+  "license": "MIT",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.358"
+  }
+}

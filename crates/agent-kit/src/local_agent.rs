@@ -216,7 +216,7 @@ pub fn sessions_dir(xdg_state: Option<&str>, home: Option<&str>) -> Option<PathB
 
 /// Runs the Local agent runner.
 pub fn main(args: &[String], user_agent: &str) -> i32 {
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+    if crate::platform::protect_memory().is_err() {
         eprintln!("agent-terminal --local-agent: cannot protect this process's memory");
         return 2;
     }

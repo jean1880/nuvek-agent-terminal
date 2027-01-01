@@ -28,7 +28,9 @@ splits them into `DISPLAY_PARTS` parts that run at once (`tools/display_parts.py
 the CPUs, at most 8; CI sets 2). Each part has its own Xvfb display, D-Bus session, XDG
 directories under `target/test-home/part-N` and runtime directory, and runs one test at a time.
 Each part's output is in `target/qa-artifacts/display-parts/part-N.log`, a failing part is
-printed and named with its tests, and interrupting the run ends every part. `make coverage`
+printed and named with its tests, and interrupting the run ends every part. The parts share your
+`HOME`. The run fails unless the parts together ran exactly the tests nextest selects. Cargo build
+flags go in `BUILD_ARGS`; `ARGS` refuses them. `make coverage`
 still runs them one at a time. A new `#[ignore]`d test is picked up
 automatically; the only ones never run are named in `.config/nextest.toml`'s
 `default-filter`, each with its reason (network, a benchmark, a measurement). Screenshots the

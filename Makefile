@@ -40,7 +40,7 @@ help:
 	@echo "  make package              - Generate a .deb package using cargo-deb"
 	@echo "  make clean                - Remove build artifacts"
 	@echo "  make test                 - Run the test suite (parallel, about 35 s)"
-	@echo "  make test-display [DISPLAY_PARTS=N] - Display tests in N parallel parts (default: half the CPUs, at most 8)"
+	@echo "  make test-display [DISPLAY_PARTS=N] - Display tests in N parallel parts, each with its own XDG folders (default: half the CPUs, at most 8; build flags go in BUILD_ARGS)"
 	@echo "  make test-one T=<name>    - Tests matching <name>, display tests included (.env overrides: see .env.example)"
 	@echo "  make test-ci T=<name>     - Tests matching <name> in a container standing for CI's (docker or podman; CI_IMAGE=$(CI_IMAGE))"
 	@echo "  make ci-clean             - Remove test-ci's image and build volumes"
@@ -127,10 +127,14 @@ test: $(TEST_HOME)
 
 DISPLAY_PARTS ?= 0
 DISPLAY_LOGS = $(QA_ARTIFACTS)/display-parts
+BUILD_ARGS ?=
+BUILD_FLAGS = --features% -F% --all-features --no-default-features --cargo-profile% --release -r --target% \
+	--package% -p% --exclude% --lib --bins --bin% --tests --test --test=% --examples --example% --benches --bench%
 # Builds once, then runs the display tests in parallel parts that never call cargo's build.
 test-display: $(TEST_HOME)
+	$(if $(filter $(BUILD_FLAGS),$(ARGS)),@echo "test-display: put build flags in BUILD_ARGS='...' instead of ARGS: $(filter $(BUILD_FLAGS),$(ARGS))" >&2; exit 2)
 	mkdir -p $(DISPLAY_LOGS)
-	cargo nextest list --locked --workspace --all-targets --list-type binaries-only --message-format json \
+	cargo nextest list --locked --workspace --all-targets $(BUILD_ARGS) --list-type binaries-only --message-format json \
 		> $(DISPLAY_LOGS)/binaries.json
 	cargo metadata --locked --format-version 1 > $(DISPLAY_LOGS)/cargo.json
 	env $(DISPLAY_ENV) python3 tools/display_parts.py --parts $(DISPLAY_PARTS) --home $(TEST_HOME) --logs $(DISPLAY_LOGS) \
@@ -159,7 +163,8 @@ test-ci:
 		-v "$(CURDIR):/src:ro" -v $(CI_TARGET_VOLUME):/target -v $(CI_CARGO_VOLUME):/usr/local/cargo/registry \
 		-e CARGO_TARGET_DIR=/target -e T -e ARGS $(CI_TAG) \
 		sh -c 'tar -C /src --exclude=./target --exclude=./fuzz/target --exclude=./.git --exclude=./.env -cf - . \
-			| tar --no-same-owner -xf - && exec make test-one NEXTEST_PROFILE=ci'
+			| tar --no-same-owner -xf - && { make test-one NEXTEST_PROFILE=ci || exit $$?; } \
+			&& { grep -qs "<testcase" target/nextest/ci/junit.xml || { echo "test-ci: no test matched T=$$T" >&2; exit 4; }; }'
 
 # Removes the image and the volumes test-ci made for this folder.
 ci-clean:

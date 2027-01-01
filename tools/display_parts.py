@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
 import re
 import shutil
@@ -16,6 +17,33 @@ STOP_GRACE = 20.0
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 FAILED_TEST = re.compile(r"^\s*(?:FAIL|TIMEOUT|ABORT|SIG[A-Z]+)\s+\[[^\]]*\]\s+(?:\([^)]*\)\s+)?(\S+ \S+)\s*$", re.M)
 RAN = re.compile(r"Summary \[[^\]]*\]\s+(\d+)(?:/\d+)? tests? run")
+RUN_ONLY_SWITCHES = {"--no-fail-fast", "--fail-fast", "--ff", "--nff", "--no-capture", "--nocapture", "--hide-progress-bar"}
+RUN_ONLY_OPTIONS = {"-j", "--jobs", "--test-threads", "--no-tests", "--max-fail", "--retries", "--flaky-result",
+                    "--failure-output", "--success-output", "--status-level", "--final-status-level", "--show-progress"}
+
+
+def list_command(command):
+    """Returns the command that lists the tests a run command selects."""
+    start = command.index("run", command.index("nextest"))
+    kept = [*command[:start], "list"]
+    words = iter(command[start + 1:])
+    for word in words:
+        name = word.split("=", 1)[0]
+        if name in RUN_ONLY_OPTIONS:
+            if "=" not in word:
+                next(words, None)
+        elif name not in RUN_ONLY_SWITCHES and not re.fullmatch(r"-j\d+", word):
+            kept.append(word)
+    return [*kept, "--message-format", "json"]
+
+
+def selected_tests(command):
+    """Returns how many tests nextest selects for a run command, or None when it cannot say."""
+    listing = subprocess.run(list_command(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    if listing.returncode:
+        return None
+    suites = json.loads(listing.stdout)["rust-suites"].values()
+    return sum(case["filter-match"]["status"] == "matches" for suite in suites for case in suite["testcases"].values())
 
 
 def default_parts():
@@ -24,7 +52,7 @@ def default_parts():
 
 
 class Part:
-    """One share of the run, with its own process group, display, bus and home."""
+    """One share of the run, with its own process group, display, bus and XDG folders."""
 
     def __init__(self, number, count, options):
         """Starts the part's command, writing its output to the part's log."""
@@ -118,7 +146,13 @@ def main(arguments=None):
     for number in STOP_SIGNALS:
         signal.signal(number, lambda got, _frame: received.append(got))
     parts = []
-    print(f"running in {count} parts, each with its own display, D-Bus session and home", flush=True)
+    selected = selected_tests(options.command)
+    if received:
+        return 128 + received[0]
+    if selected is None:
+        print("nextest could not list the selected tests", file=sys.stderr)
+        return 1
+    print(f"running {selected} tests in {count} parts, each with its own display, D-Bus session and XDG folders", flush=True)
     try:
         for number in range(1, count + 1):
             if received:
@@ -135,6 +169,8 @@ def main(arguments=None):
     if received:
         print(f"interrupted: every part was stopped; their output is in {options.logs}", file=sys.stderr)
         return 128 + received[0]
+    ran = sum(int(found) for part in parts for found in RAN.findall(part.text())[-1:])
+    print(f"nextest selected {selected} tests; the parts ran {ran}", flush=True)
     failed = [part for part in parts if part.process.returncode]
     for part in failed:
         print(f"FAILED {part.name} (status {part.process.returncode}, {part.log})", file=sys.stderr)
@@ -142,8 +178,8 @@ def main(arguments=None):
             print(f"    {test}", file=sys.stderr)
     if failed:
         return 1
-    if not sum(int(ran) for part in parts for ran in RAN.findall(part.text())[-1:]):
-        print("no tests ran in any part", file=sys.stderr)
+    if not selected or ran != selected:
+        print("the parts did not run exactly the selected tests", file=sys.stderr)
         return 1
     print(f"all {count} parts passed")
     return 0

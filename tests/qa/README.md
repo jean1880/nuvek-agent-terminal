@@ -137,16 +137,23 @@ python3 tests/qa/agent_release.py codex --version 0.172.0
 ```
 
 It needs `npm`, and for Claude's sandboxed workers `bubblewrap` and `socat`. Exit status: 0 the
-release fits, 1 it does not, 2 it could not be checked (the registry or the download failed, or this
-machine has no sandbox). Status 2 is never a pass.
+release fits, 1 it does not, 2 something that can be checked was not (the registry or the download
+failed, this machine has no sandbox, or a request was refused for a reason the check does not know).
+Status 2 is never a pass.
 
-The comparison is the `agent_fit` example of `agent-kit`. It holds no list of its own: the command
-lines, requests, tool names and parsers are the ones `agent-core` gives the app.
+Started as root, as in a job's container, it downloads and runs the release as `nobody`, and refuses to
+start while that user can open root's home or the checkout's `.git`. That is all the isolation there is:
+the release is its vendor's own package, and it runs with network access and no sandbox around it.
+
+The comparison is the `agent_fit` example of `agent-kit`. The command lines, requests, tool names
+and parsers are the ones `agent-core` gives the app. Its only own list is the answers and refusals it
+expects without an account, in `examples/agent_fit/answers.rs`; an answer in any other shape is a
+mismatch.
 
 | | Checked without signing in | Out of reach |
 |---|---|---|
 | Claude | Every command line the app starts it with; every control request; the answer to `initialize`; `system/init`, with the tools `--tools` really gave | Messages, thinking, tool calls and approvals; an account's plan and usage |
-| Codex | The methods, requests and approval answers of the adapter against the protocol `codex app-server generate-json-schema` describes; every start up to an open thread; `model/list` and `account/read` | What its notifications carry during a turn; an account's plan and usage |
+| Codex | The methods, requests and approval answers of the adapter against the protocol `codex app-server generate-json-schema` describes; every start up to an open thread; `model/list` and `account/read` | What its notifications carry during a turn; an account's plan and usage; resuming a thread |
 
 Claude describes its session only once it has a message, so the check sends one. It does so only after
 `initialize` said nobody is signed in, and the API address it is given leads nowhere.

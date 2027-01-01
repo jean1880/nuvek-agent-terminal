@@ -5,10 +5,14 @@ import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 import qa_env
 
@@ -17,6 +21,9 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 LOOKUP_SECONDS = 90
 INSTALL_SECONDS = 300
 CHECK_SECONDS = 900
+LOOK_SECONDS = 10
+END_SECONDS = 5
+UNPRIVILEGED = "nobody"
 
 
 @dataclass(frozen=True)
@@ -50,13 +57,74 @@ def pinned_version(agent):
     return pins["dependencies"][agent.package]
 
 
-def npm(arguments, env, timeout):
+def live_members(session):
+    """Returns the processes of a session that still run."""
+    members = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, _, _, owner = stat.read_text(errors="replace").rpartition(")")[2].split()[:4]
+        except (OSError, ValueError):
+            continue
+        if int(owner) == session and state != "Z":
+            members.append(int(stat.parent.name))
+    return members
+
+
+def end_session(session):
+    """Kills every process of a session."""
+    deadline = time.monotonic() + END_SECONDS
+    while (members := live_members(session)) and time.monotonic() < deadline:
+        for member in members:
+            try:
+                os.kill(member, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.02)
+
+
+def run(command, env, timeout, account=None, capture=False):
+    """Runs a command in a session of its own, ends whatever it leaves, and returns its result."""
+    pipe = subprocess.PIPE if capture else None
+    identity = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []} if account else {}
+    with subprocess.Popen(
+        command, cwd=env["HOME"], env=env, stdin=subprocess.DEVNULL, stdout=pipe, stderr=pipe,
+        text=True, errors="replace", start_new_session=True, **identity,
+    ) as process:
+        try:
+            output, errors = process.communicate(timeout=timeout)
+        finally:
+            end_session(process.pid)
+    return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+
+def unprivileged_account():
+    """Returns the account that runs a release when this process is root."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        return pwd.getpwnam(UNPRIVILEGED)
+    except KeyError:
+        raise NotChecked(f"root may not run a release, and there is no user {UNPRIVILEGED}") from None
+
+
+def hand_over(folders, env, account):
+    """Gives folders to an account that must not see root's home or the checkout's git data."""
+    look = ["/bin/sh", "-c", '[ -r "$1" ] || [ -x "$1" ]', "sh"]
+    try:
+        for folder in folders:
+            for path in [folder, *folder.rglob("*")]:
+                os.chown(path, account.pw_uid, account.pw_gid)
+        for private in [Path(pwd.getpwuid(0).pw_dir), qa_env.ROOT / ".git"]:
+            if run([*look, str(private)], env, LOOK_SECONDS, account).returncode != 1:
+                raise NotChecked(f"{account.pw_name} can open {private}; close it with chmod 700")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise NotChecked(f"root cannot hand the release to {account.pw_name}: {error}") from None
+
+
+def npm(arguments, env, timeout, account):
     """Runs npm in an empty home and returns its output."""
     try:
-        result = subprocess.run(
-            ["npm", *arguments], cwd=env["HOME"], env=env, timeout=timeout,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-        )
+        result = run(["npm", *arguments], env, timeout, account, capture=True)
     except subprocess.TimeoutExpired:
         raise NotChecked(f"npm gave no answer in {timeout} s") from None
     except OSError as error:
@@ -66,10 +134,10 @@ def npm(arguments, env, timeout):
     return result.stdout
 
 
-def latest_version(agent, env):
+def latest_version(agent, env, account):
     """Asks the registry for an agent's latest version."""
     try:
-        answer = npm(["view", f"{agent.package}@latest", "version", "--json"], env, LOOKUP_SECONDS)
+        answer = npm(["view", f"{agent.package}@latest", "version", "--json"], env, LOOKUP_SECONDS, account)
     except NotChecked as error:
         raise NotChecked(f"the version source cannot be reached: {error}") from None
     try:
@@ -95,13 +163,13 @@ def program_path(key, modules):
     return modules / f"@anthropic-ai/claude-code-linux-{machine}{libc}/claude"
 
 
-def install(key, version, folder, env):
+def install(key, version, folder, env, account):
     """Installs one release in a folder, running none of its scripts, and returns its program."""
     package = AGENTS[key].package
     npm(
         ["install", "--prefix", str(folder), "--ignore-scripts", "--no-audit", "--no-fund",
          "--no-save", f"{package}@{version}"],
-        env, INSTALL_SECONDS,
+        env, INSTALL_SECONDS, account,
     )
     program = program_path(key, folder / "node_modules")
     if not program.is_file():
@@ -119,15 +187,15 @@ def build_checker():
     return qa_env.ROOT / target / "debug/examples/agent_fit"
 
 
-def compare(checker, key, program, version, env):
+def compare(checker, key, program, version, env, account):
     """Runs the checker and returns its exit status."""
+    command = [str(checker), key, str(program), version]
     try:
-        status = subprocess.run(
-            [str(checker), key, str(program), version], env=env, cwd=env["HOME"],
-            stdin=subprocess.DEVNULL, timeout=CHECK_SECONDS,
-        ).returncode
+        status = run(command, env, CHECK_SECONDS, account).returncode
     except subprocess.TimeoutExpired:
         raise NotChecked(f"the check did not end in {CHECK_SECONDS} s") from None
+    except OSError as error:
+        raise NotChecked(f"the checker did not start: {error.strerror}") from None
     if status not in (FITS, MISMATCH, NOT_CHECKED):
         raise NotChecked(f"the check ended with status {status}")
     return status
@@ -143,15 +211,20 @@ def check(key, version, checker):
             root = Path(temporary)
             home = root / "home"
             home.mkdir(mode=0o700)
+            folder = root / "release"
+            folder.mkdir()
             env = qa_env.isolated_env(home)
-            version = version or latest_version(agent, env)
+            account = unprivileged_account()
+            if account:
+                checker = shutil.copy(checker, root / "checker")
+                root.chmod(0o711)
+                hand_over([home, folder], env, account)
+            version = version or latest_version(agent, env, account)
             label = f"{agent.name} {version}"
             news = "the pinned version" if version == pinned else f"new, {pinned} is pinned"
             print(f"{label}: {news}", flush=True)
-            folder = root / "release"
-            folder.mkdir()
-            program = install(key, version, folder, env)
-            status = compare(checker, key, program, version, env)
+            program = install(key, version, folder, env, account)
+            status = compare(checker, key, program, version, env, account)
     except NotChecked as error:
         print(f"RESULT {label}: NOT CHECKED, {error}")
         return NOT_CHECKED

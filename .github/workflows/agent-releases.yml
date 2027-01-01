@@ -35,6 +35,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap socat
       - name: Build the checker
         run: cargo build --locked -p agent-kit --example agent_fit
+      - name: Close root's home and the git data to the user that runs the release
+        run: |
+          if [ "$(id -u)" = 0 ]; then
+            chmod 700 "$(getent passwd root | cut -d: -f6)" .git
+          fi
       - name: Check the latest release without an account
         env:
           AGENT: ${{ matrix.agent }}

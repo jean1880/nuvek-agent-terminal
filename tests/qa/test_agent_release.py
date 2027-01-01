@@ -3,6 +3,8 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import pwd
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -111,6 +113,72 @@ class AgentReleaseTests(unittest.TestCase):
 
     def test_a_programs_words_cannot_start_a_log_command(self):
         self.assertEqual(agent_release.readable("a\n::error::b\x1b[0m\r"), "a ::error::b [0m")
+
+    def runs(self, pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def test_a_timeout_ends_what_a_command_started(self):
+        pid = self.root / "pid"
+        start = f"sleep 300 & echo $! > '{pid}'; wait"
+        for limit, steps, reason in [
+            ("LOOKUP_SECONDS", {"view": start}, "npm gave no answer in 1 s"),
+            ("INSTALL_SECONDS", {"install": start}, "npm gave no answer in 1 s"),
+            ("CHECK_SECONDS", {"checker": start}, "the check did not end in 1 s"),
+            ("CHECK_SECONDS", {"checker": f"set -m; {start}"}, "the check did not end in 1 s"),
+        ]:
+            with self.subTest(steps=steps), patch.object(agent_release, limit, 1):
+                pid.unlink(missing_ok=True)
+                status, output = self.run_check(**steps)
+                self.assertEqual(status, agent_release.NOT_CHECKED)
+                self.assertIn(reason, output)
+                self.assertFalse(self.runs(pid.read_text().strip()))
+
+    def test_a_command_that_ends_leaves_nothing_running(self):
+        pid = self.root / "pid"
+        status, _ = self.run_check(checker=f"sleep 300 & echo $! > '{pid}'")
+        self.assertEqual(status, agent_release.FITS)
+        self.assertFalse(self.runs(pid.read_text().strip()))
+
+    def run_as_root(self, look):
+        account = pwd.getpwuid(os.getuid())
+        used = []
+        real = agent_release.run
+
+        def recorded(command, env, timeout, account=None, capture=False):
+            used.append((Path(command[0]).name, account))
+            if command[0] == "/bin/sh":
+                return subprocess.CompletedProcess(command, look)
+            return real(command, env, timeout, capture=capture)
+
+        with patch.object(agent_release.os, "geteuid", return_value=0), \
+                patch.object(agent_release.pwd, "getpwnam", return_value=account), \
+                patch.object(agent_release, "run", side_effect=recorded):
+            status, output = self.run_check()
+        return status, output, used, account
+
+    def test_root_hands_every_step_to_an_unprivileged_account(self):
+        status, _, used, account = self.run_as_root(look=1)
+        self.assertEqual(status, agent_release.FITS)
+        self.assertEqual(used, [(name, account) for name in ["sh", "sh", "npm", "npm", "checker"]])
+
+    def test_root_runs_no_release_unless_its_private_files_are_closed(self):
+        for look in [0, 2]:
+            with self.subTest(look=look):
+                status, output, used, _ = self.run_as_root(look)
+                self.assertEqual(status, agent_release.NOT_CHECKED)
+                self.assertIn("close it with chmod 700", output)
+                self.assertEqual(len(used), 1)
+
+    def test_root_without_an_unprivileged_account_checks_nothing(self):
+        with patch.object(agent_release.os, "geteuid", return_value=0), \
+                patch.object(agent_release.pwd, "getpwnam", side_effect=KeyError):
+            status, output = self.run_check()
+        self.assertEqual(status, agent_release.NOT_CHECKED)
+        self.assertIn("there is no user nobody", output)
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ pub fn idle_binding() -> DelegationBinding {
 }
 
 /// Checks one installed program against the app's adapter for it.
-pub fn check(agent: Agent, program: &Program, expected: &str) -> Report {
+pub fn check(agent: Agent, program: &Program, expected: &str, as_root: bool) -> Report {
     let mut report = Report::default();
     let reported = match program.run(&["--version"]) {
         Ok(text) => text,
@@ -64,7 +64,7 @@ pub fn check(agent: Agent, program: &Program, expected: &str) -> Report {
     }
     report.pass(format!("--version reports {expected}"));
     match agent {
-        Agent::Claude => claude::check(program, expected, claude::is_root(), &mut report),
+        Agent::Claude => claude::check(program, expected, as_root, &mut report),
         Agent::Codex => codex::check(program, &mut report),
     }
     report
@@ -98,7 +98,7 @@ fn main() -> ExitCode {
             return ExitCode::from(Verdict::Unchecked.exit_code());
         }
     };
-    let report = check(agent, &program, expected);
+    let report = check(agent, &program, expected, claude::is_root());
     for line in report.lines(&format!("{name} {expected}")) {
         println!("{line}");
     }

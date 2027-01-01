@@ -97,7 +97,7 @@ fn run(agent: Agent, body: &str, changes: &[(&str, &str)], setup: impl Fn(&Path)
     let path = stand_in(dir.path(), &body);
     let program =
         Program::new(&path, &dir.path().join("home"), Duration::from_secs(20)).expect("home");
-    check(agent, &program, VERSION)
+    check(agent, &program, VERSION, false)
 }
 
 fn claude(changes: &[(&str, &str)]) -> Report {

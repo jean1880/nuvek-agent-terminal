@@ -28,16 +28,18 @@ mod agy_transcript;
 mod codex_policy;
 mod delegated;
 mod limit;
+mod lock;
 mod reply_questions;
 mod scheduled;
 mod surroundings;
 
 pub(crate) use limit::OwnTurnOutcome;
+pub(crate) use lock::set_agent_lock_enabled;
 pub(crate) use scheduled::ScheduledOutcome;
 use surroundings::{AgentLink, Surroundings};
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
-use crate::agent_proc::{run_side, AgentEnv, ExitWatch, SpawnSpec, StopPhase, AGY_TIMEOUT};
+use crate::agent_proc::{run_side, AgentEnv, ExitWatch, Lock, SpawnSpec, StopPhase, AGY_TIMEOUT};
 use crate::delegation::seam::{
     ChildPolicy, DelegationHooks, DelegationLaunchFacts, GateVerdict, SessionOptions, TurnBoundary,
 };
@@ -307,6 +309,7 @@ struct Inner {
     remote_needs_terminal: Cell<bool>,
     remote_deny_only: RefCell<HashSet<String>>,
     remote_bypass_told: Cell<bool>,
+    lock: lock::LockState,
 }
 
 /// What a thread on another machine starts its agent with.
@@ -370,6 +373,7 @@ fn remote_spec(remote: &RemoteLaunch, argv: &[String], unset: &[String]) -> Spaw
         env: Vec::new(),
         unset,
         key_file: Default::default(),
+        lock: Lock::Off,
     }
 }
 
@@ -963,6 +967,7 @@ impl ChatSession {
             remote_needs_terminal: Cell::new(false),
             remote_deny_only: RefCell::default(),
             remote_bypass_told: Cell::new(false),
+            lock: lock::LockState::default(),
         });
         *inner.weak_self.borrow_mut() = Some(Rc::downgrade(&inner));
         if remote_refused.is_some() {
@@ -1996,7 +2001,13 @@ impl Inner {
         self.set_forced(forced);
         let next = ProcessGeneration(self.process_generation.get() + 1);
         self.abandon_unspawned_binding();
-        let binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
+        let hold = self.plan_hold();
+        let mut binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
+        if hold != lock::Hold::Free && binding.take().is_some() {
+            if let Some(hooks) = &self.hooks {
+                hooks.launch_abandoned(next);
+            }
+        }
         self.bound_generation.set(binding.is_some());
         if binding.is_some() {
             self.unspawned_binding.set(Some(next.0));
@@ -2055,6 +2066,11 @@ impl Inner {
             env,
             unset,
             key_file: Default::default(),
+            lock: if hold == lock::Hold::Locked {
+                Lock::Wanted
+            } else {
+                Lock::Off
+            },
         }
     }
 
@@ -2098,6 +2114,10 @@ impl Inner {
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
     ) {
+        if matches!(spec.lock, Lock::Wanted) {
+            self.spawn_in_lock(generation, spec, writes, prompts);
+            return;
+        }
         if let Some(key) = crate::agent_proc::take_provider_key(&mut spec) {
             self.spawn_with_key_file(generation, spec, key, writes, prompts);
             return;
@@ -2267,13 +2287,25 @@ impl Inner {
     }
 
     /// Sends a held start's writes to its process or queues their messages again.
-    fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
+    fn flush_or_keep(
+        self: &Rc<Self>,
+        generation: u64,
+        writes: Vec<String>,
+        prompts: Vec<QueuedPrompt>,
+    ) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
-        if spawned {
-            self.flush_start_writes(generation, writes);
-        } else {
+        if !spawned {
             self.keep_unsent_prompts(prompts);
+        } else if self.awaits_asking() {
+            *self.starting.borrow_mut() = Some(PendingStart {
+                generation,
+                writes,
+                prompts,
+            });
+            self.limit_asking(generation);
+        } else {
+            self.flush_start_writes(generation, writes);
         }
     }
 
@@ -2737,6 +2769,9 @@ impl Inner {
         if !self.reported.get() && self.adapter.borrow().handshake_answered() {
             self.mark_up();
         }
+        if !self.settle_asking(generation) {
+            return;
+        }
         self.dispatch_envelopes(generation, envelopes);
     }
 
@@ -2860,9 +2895,9 @@ impl Inner {
             .borrow_mut()
             .insert(request.clone(), ticket);
         let weak = Rc::downgrade(self);
+        let check = self.surroundings.checker.check(check);
         glib::spawn_future_local(async move {
-            let wait = crate::always_allow::HiddenCheck::WAIT;
-            let checked = check.in_background(wait).await;
+            let checked = check.await;
             if let Some(inner) = weak.upgrade() {
                 inner.finish_check(generation, (&request, ticket), env, &checked);
             }
@@ -3137,6 +3172,10 @@ impl Inner {
                 crate::always_allow::Hidden::Checked,
             ),
         };
+        let asks_all = self.lock.asks();
+        if asks_all {
+            self.ask_only.borrow_mut().insert(request.clone());
+        }
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
             && !placeless
@@ -3216,7 +3255,7 @@ impl Inner {
                 });
         let accept_edit = codex_accept_edit || claude_child_accept_edit || local_child_accept_edit;
         let bypass = match &self.child {
-            None => self.state.borrow().mode == Mode::Bypass,
+            None => self.state.borrow().mode == Mode::Bypass && !asks_all,
             Some(child) => child.gate.root_bypass(),
         };
         let bridge = self.bound_generation.get()
@@ -3593,6 +3632,7 @@ impl Inner {
         let _stopping = ScopedFlag::set(&self.stopping);
         let program = self.open.borrow().program.clone();
         crate::claude_probe::note_thinking_refused(&program);
+        let waiting = self.starting.borrow_mut().take().map(|held| held.prompts);
         self.finish_process(code, true, None);
         let id = format!("thinking-unavailable-{}", self.generation.get());
         for env in [
@@ -3615,9 +3655,16 @@ impl Inner {
             self.emit(env.item(id.clone()));
         }
         self.start_process();
+        let mut all_sent = true;
         for sent in prompts {
             if !self.dispatch_in_flight(&sent.text, sent.handoff.clone(), &sent.images) {
+                all_sent = false;
                 self.held_retries.borrow_mut().push_back(sent);
+            }
+        }
+        if all_sent {
+            for queued in waiting.into_iter().flatten() {
+                self.note_unspawned_prompt(queued);
             }
         }
         true
@@ -3910,14 +3957,14 @@ impl Inner {
                         let proc = self.proc.borrow();
                         let mut starting = self.starting.borrow_mut();
                         match (proc.as_ref().filter(|p| p.is_alive()), starting.as_mut()) {
-                            (Some(p), _) => {
+                            (_, Some(pending)) => {
+                                pending.writes.extend(lines);
+                                true
+                            }
+                            (Some(p), None) => {
                                 for line in &lines {
                                     p.write_line(line);
                                 }
-                                true
-                            }
-                            (None, Some(pending)) => {
-                                pending.writes.extend(lines);
                                 true
                             }
                             (None, None) => false,
@@ -4296,11 +4343,8 @@ impl Inner {
         }
     }
 
-    /// Keeps a message written into a start that has not spawned yet.
+    /// Keeps a message written into a start that holds its writes.
     fn note_unspawned_prompt(&self, queued: QueuedPrompt) {
-        if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
-            return;
-        }
         if let Some(pending) = self.starting.borrow_mut().as_mut() {
             pending.prompts.push(queued);
         }
@@ -4830,6 +4874,11 @@ impl Inner {
     fn set_mode(self: &Rc<Self>, mode: Mode) {
         if self.remote.is_some() && mode == Mode::Bypass {
             self.refuse_mode(REMOTE_NO_BYPASS, true);
+            return;
+        }
+        let asks_all = self.lock.asks() && self.state.borrow().alive;
+        if asks_all && !matches!(mode, Mode::Ask | Mode::Plan) {
+            self.refuse_mode(lock::ASKS_REFUSES_MODE, true);
             return;
         }
         if let Some(child) = &self.child {
@@ -7092,7 +7141,11 @@ pub(crate) mod tests {
     mod capacity_tests;
     mod continuation_tests;
     mod delegated_tests;
+    mod fault_tests;
+    mod faults;
     mod handoff_tests;
+    #[cfg(target_os = "linux")]
+    mod lock_tests;
     mod remote_tests;
     mod replay_tests;
     mod scheduled_tests;

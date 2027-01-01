@@ -59,6 +59,10 @@ fn main() -> glib::ExitCode {
     if std::env::args().nth(1).as_deref() == Some(agent_kit::mcp_guardian::GUARDIAN_FLAG) {
         return glib::ExitCode::from(agent_kit::mcp_guardian::main() as u8);
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(agent_core::agent_lock::LOCK_ARG) {
+        return glib::ExitCode::from(agent_kit::agent_lock::main(std::env::args().skip(2)));
+    }
     if std::env::args().nth(1).as_deref() == Some(agent_core::delegation::BRIDGE_ARG) {
         return match cross_agent_mcp::run() {
             Ok(()) => glib::ExitCode::SUCCESS,

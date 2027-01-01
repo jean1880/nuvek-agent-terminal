@@ -35,6 +35,33 @@ pub struct SpawnSpec {
     pub env: Vec<(String, String)>,
     pub unset: Vec<String>,
     pub key_file: KeyFileHold,
+    pub lock: Lock,
+}
+
+/// Whether a process runs in the agent lock, and what is kept for it there.
+#[derive(Debug, Clone, Default)]
+pub enum Lock {
+    #[default]
+    Off,
+    Wanted,
+    Held(Holds),
+}
+
+/// What a locked process needs kept until it has ended.
+#[derive(Debug, Clone, Default)]
+pub struct Holds {
+    pub copies: Vec<KeyFileHold>,
+    #[cfg(target_os = "linux")]
+    pub names: Option<std::sync::Arc<agent_kit::agent_lock::Names>>,
+}
+
+impl Holds {
+    /// Lets go of everything, once the process has ended.
+    fn release(self) {
+        drop(self.copies);
+        #[cfg(target_os = "linux")]
+        drop(self.names);
+    }
 }
 
 type ExitCallback = Box<dyn FnOnce(Option<i32>)>;
@@ -70,6 +97,7 @@ struct Shared {
     killed: Cell<bool>,
     watchers: RefCell<Vec<PhaseCallback>>,
     key_file: RefCell<KeyFileHold>,
+    holds: RefCell<Holds>,
     environs: [Environ; 2],
     argv: Vec<String>,
 }
@@ -145,16 +173,16 @@ fn app_pid() -> libc::pid_t {
 }
 
 /// Runs in the forked child, before exec.
-fn die_with_app(parent: libc::pid_t) {
+fn die_with_app(parent: libc::pid_t, signal: libc::c_int) {
     #[cfg(target_os = "linux")]
     unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
+        libc::prctl(libc::PR_SET_PDEATHSIG, signal as libc::c_ulong);
         if libc::getppid() != parent {
             libc::_exit(1);
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = parent;
+    let _ = (parent, signal);
 }
 
 /// Whether anything [`AgentProcess::spawn`] hands gio holds a NUL.
@@ -202,13 +230,26 @@ impl AgentProcess {
             launcher.set_cwd(cwd);
         }
         let parent = app_pid();
+        let holds = match &spec.lock {
+            Lock::Off => None,
+            Lock::Wanted => return Err("the agent's lock was not prepared".to_owned()),
+            Lock::Held(holds) => Some(holds.clone()),
+        };
+        let locked = holds.is_some();
         launcher.set_child_setup(move || {
             unsafe {
                 libc::setsid();
+                if locked {
+                    libc::signal(SIGTERM, libc::SIG_IGN);
+                }
             }
-            die_with_app(parent);
+            die_with_app(parent, if locked { SIGKILL } else { SIGTERM });
         });
-        let started = child_environ(&spec.env, &spec.unset);
+        let started = if locked {
+            locked_environ(&spec.env, &spec.unset)
+        } else {
+            child_environ(&spec.env, &spec.unset)
+        };
         launcher.set_environ(&lines(&started));
         let argv: Vec<&OsStr> = spec.argv.iter().map(|a| OsStr::new(a.as_str())).collect();
         let subprocess = launcher
@@ -251,6 +292,7 @@ impl AgentProcess {
             killed: Cell::new(false),
             watchers: RefCell::new(Vec::new()),
             key_file: RefCell::new(spec.key_file.clone()),
+            holds: RefCell::new(holds.unwrap_or_default()),
             environs: [started, child_environ(&[], &[])],
             argv: spec.argv.clone(),
         });
@@ -503,6 +545,7 @@ fn spawn_waiter(shared: Rc<Shared>) {
         }
         shared.exited.set(true);
         drop(shared.key_file.take());
+        shared.holds.take().release();
         shared.queue.borrow_mut().clear();
         shared.exit_code.set(Some(code));
         shared.notify();
@@ -580,7 +623,7 @@ impl std::fmt::Debug for AgentEnv {
     }
 }
 
-type Environ = Vec<(OsString, OsString)>;
+pub type Environ = Vec<(OsString, OsString)>;
 
 pub const KEEPS_FOLDER: (&str, &str) = ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
 
@@ -588,6 +631,20 @@ pub const KEEPS_FOLDER: (&str, &str) = ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DI
 fn child_environ(env: &[(String, String)], unset: &[String]) -> Environ {
     child_environ_from(
         std::env::vars_os(),
+        crate::utils::known_shell_path(),
+        env,
+        unset,
+    )
+}
+
+/// Returns every variable of a process started now in the agent lock.
+pub fn locked_environ(env: &[(String, String)], unset: &[String]) -> Environ {
+    let kept = |name: &OsString| {
+        name.to_str()
+            .is_some_and(agent_core::agent_lock::keeps_variable)
+    };
+    child_environ_from(
+        std::env::vars_os().filter(|(name, _)| kept(name)),
         crate::utils::known_shell_path(),
         env,
         unset,
@@ -693,6 +750,14 @@ pub async fn write_key_file_in(
     Ok(KeyFileHold(Some(std::sync::Arc::new(file))))
 }
 
+/// Writes `text` to a new private file kept for one agent process, blocking.
+pub fn write_private_copy(root: &std::path::Path, text: &str) -> Result<KeyFileHold, String> {
+    instance_in(root)
+        .and_then(|instance| agent_kit::provider_key::KeyFile::write_new(&instance, text))
+        .map(|file| KeyFileHold(Some(std::sync::Arc::new(file))))
+        .map_err(|e| format!("a private copy could not be written: {e}"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub static TEST_KEY_ROOT: RefCell<Option<Result<std::path::PathBuf, String>>> =
@@ -700,7 +765,7 @@ thread_local! {
 }
 
 /// Returns the folder key files go in.
-fn key_root() -> Result<std::path::PathBuf, String> {
+pub fn key_root() -> Result<std::path::PathBuf, String> {
     #[cfg(test)]
     if let Some(root) = TEST_KEY_ROOT.with(|r| r.borrow().clone()) {
         return root;
@@ -770,7 +835,6 @@ pub struct KeyFileHold(Option<std::sync::Arc<agent_kit::provider_key::KeyFile>>)
 
 impl KeyFileHold {
     /// The file's path, if it holds one.
-    #[cfg(test)]
     pub fn path(&self) -> Option<&std::path::Path> {
         self.0
             .as_deref()
@@ -832,7 +896,7 @@ pub async fn run_side_full(
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
     );
     let parent = app_pid();
-    launcher.set_child_setup(move || die_with_app(parent));
+    launcher.set_child_setup(move || die_with_app(parent, SIGTERM));
     if let Some(cwd) = &cwd {
         launcher.set_cwd(cwd);
     }

@@ -208,6 +208,11 @@ impl Replayed {
     }
 }
 
+/// Returns the priority GTK redraws at, where neither a redraw nor the work waits for the other.
+fn beside_redraws() -> glib::Priority {
+    glib::Priority::from(120)
+}
+
 fn reduce_history<'a>(
     model: &mut Transcript,
     activity: &mut agent_core::activity::Activity,
@@ -1220,7 +1225,7 @@ impl Inner {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
+        glib::idle_add_local_full(beside_redraws(), move || {
             if let Some(inner) = weak.upgrade() {
                 inner.flush_queued.set(false);
                 let ids: Vec<String> = std::mem::take(&mut *inner.dirty.borrow_mut());
@@ -1240,6 +1245,7 @@ impl Inner {
                     inner.refresh_subagents(&changed);
                 }
             }
+            glib::ControlFlow::Break
         });
     }
 

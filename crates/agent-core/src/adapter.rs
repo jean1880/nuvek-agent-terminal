@@ -447,6 +447,10 @@ pub trait Adapter {
     fn handshake_answered(&self) -> bool {
         false
     }
+    /// Returns why the running process refused the handshake, if it did.
+    fn handshake_refused(&self) -> Option<String> {
+        None
+    }
     /// Returns whether a prompt starts or queues work in the main session.
     fn prompt_starts_turn(&self, _text: &str) -> bool {
         true
@@ -481,6 +485,8 @@ pub trait Adapter {
     fn active_turn(&self) -> Option<String> {
         None
     }
+    /// Sets whether the next process asks before every command, whatever rules allow it.
+    fn ask_every_command(&mut self, _on: bool) {}
     /// Marks this adapter as driving a supervised delegation child.
     fn supervise_as_child(&mut self) {}
     /// Makes a supervised child run its commands in its agent's own sandbox.

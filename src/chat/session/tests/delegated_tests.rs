@@ -406,6 +406,26 @@ fn a_folder_in_a_claude_call_is_never_where_it_is_judged() {
     });
 }
 
+/// Checks that a worker is never put in the user's lock, so no failed lock changes how it asks.
+#[test]
+fn a_worker_is_outside_the_system_lock_and_keeps_its_own_gate() {
+    in_loop(|ctx| {
+        let _lock = crate::chat::session::lock::LockGuard::on("/nonexistent/helper".into());
+        let dir = tempfile::tempdir().expect("dir");
+        let (session, seen) = claude_child(ctx, dir.path(), Mode::Ask, TestGate::defer(false));
+        assert!(matches!(
+            session.inner.launch_spec().lock,
+            crate::agent_proc::Lock::Off
+        ));
+        assert!(!session.inner.lock.asks());
+        assert!(!seen
+            .borrow()
+            .iter()
+            .any(|e| matches!(&e.event, Event::Notice { .. })));
+        session.shutdown(false);
+    });
+}
+
 /// A task starts a turn as a stored `DelegatedMessage`.
 #[test]
 fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued() {

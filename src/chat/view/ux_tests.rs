@@ -1467,6 +1467,9 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         let (window, view) = shown_view(width, &demo::queue_envelopes(), &ctx);
         window.set_default_size(width, height);
         view.set_text_scale(scale);
+        if let Ok(pointer) = crate::testutil::XKeyboard::open(&window) {
+            pointer.point(&window, 1.0, 1.0);
+        }
         settle(&ctx);
         let before = (window.width(), window.height());
         let inner = view.inner().expect("inner");

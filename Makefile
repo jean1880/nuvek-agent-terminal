@@ -48,6 +48,7 @@ help:
 	@echo "  make bench T=<name>       - Benchmarks/measurements matching <name>: optimised build, output shown"
 	@echo "  ARGS='<nextest flags>'    - Extra flags for test, test-display, test-one, test-stress, bench"
 	@echo "  make check                - Everything CI and a release run: lint, all tests, display tests"
+	@echo "  make agent-release AGENT=<claude or codex> - Check its latest release against the adapters"
 	@echo "  make coverage             - Instrumented run, HTML report, fails under COVERAGE_FLOOR ($(COVERAGE_FLOOR)%)"
 	@echo "  make hooks                - Opt in to the pre-commit hook (fmt and clippy)"
 	@echo "  make test-deps            - Install cargo-nextest and cargo-llvm-cov"
@@ -193,6 +194,11 @@ test-stress: $(TEST_HOME)
 # The QA scripts' own unit tests (package smoke, live-smoke checks): no network, no quota.
 test-qa:
 	python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+# Checks the latest release of AGENT (claude or codex) against the app's adapters.
+.PHONY: agent-release
+agent-release:
+	python3 tests/qa/agent_release.py $(AGENT)
 
 .PHONY: delegation-proof
 DELEGATION_PROOF_ARGS ?= $(PROOF_ARGS)

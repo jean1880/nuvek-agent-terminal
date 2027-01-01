@@ -294,6 +294,30 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 - **Secrets are masked** in approval cards, tool cards, questions and notices, not only in
   the store.
 
+### The system lock
+
+**Run Claude in a System Lock** (Settings → Agents, Linux, off by default, experimental)
+starts a Claude thread's agent inside limits the system enforces. They hold for every command,
+including one you approved. It needs `bubblewrap` and applies when a thread's agent next starts.
+
+- **Writing:** only the project folder, its git repository and Claude's own record of the
+  thread. Git's settings and hooks are read-only, so `git config` fails and commits work.
+  Package caches can be used, but what is added to them is dropped when the agent stops.
+- **Reading:** everything except keys, sign-ins, browser profiles, other agents' folders,
+  network drives and running services' sockets.
+- **Network:** port 443 on any site, and name lookup. A server on another port cannot be
+  reached, including one a test starts on this computer.
+- **If the lock cannot start,** the thread says why and asks before every command, whatever
+  your rules allow.
+- **What it does not stop:** sending what the agent reads to any site on port 443, sending UDP,
+  reading Claude's own sign-in, and leaving code in the project that you or a tool run later,
+  outside the lock.
+- **What does not work in it:** sub-agents in other apps, `git push`, signed commits, and tool
+  servers or hooks that need another port or write outside the project. A thread open for longer
+  than Claude's sign-in lasts (some hours) has to start its agent again.
+
+Agents on another machine, sub-agents, and the other agents are not locked.
+
 ### Git safety net
 
 - **Turn checkpoints**: in a git repository, the working tree is snapshotted into

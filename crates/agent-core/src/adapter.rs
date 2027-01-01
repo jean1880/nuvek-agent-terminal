@@ -481,6 +481,8 @@ pub trait Adapter {
     fn active_turn(&self) -> Option<String> {
         None
     }
+    /// Sets whether the next process asks before every command, whatever rules allow it.
+    fn ask_every_command(&mut self, _on: bool) {}
     /// Marks this adapter as driving a supervised delegation child.
     fn supervise_as_child(&mut self) {}
     /// Makes a supervised child run its commands in its agent's own sandbox.

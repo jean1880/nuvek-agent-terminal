@@ -135,6 +135,7 @@ until it is fixed.
 | `skip_load_animation` | `false` | Show the window as soon as it is ready |
 | `pattern_auto_approval` | `true` | Answer requests that match a saved approval rule without asking |
 | `confirm_rule_modification` | `true` | Confirm, or loosen, a rule's pattern when choosing Always allow |
+| `agent_lock` | `false` | Linux, experimental: start Claude threads in a system lock (needs bubblewrap). See [The system lock](features.md#the-system-lock) |
 | `permission_sources` | `[]` | Extra `permissions.toml`-style files that import reads and export writes (absolute or `~/`) |
 | `suggest_quick_replies` | `true` | Offer quick replies under a Codex or Antigravity reply that ends with a question |
 | `check_updates_on_startup` | `true` | Ask GitHub for the latest release once, a few seconds after startup |

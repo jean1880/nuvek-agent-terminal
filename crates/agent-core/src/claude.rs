@@ -16,6 +16,7 @@ use crate::event::{
 
 const SEEN_CAP: usize = 20_000;
 const FOLDER_HOOK: &str = "agent-terminal-folder";
+const EVERY_COMMAND_TOOL: &str = "Bash|Monitor|PowerShell";
 const FOLDERS_CAP: usize = 1_000;
 
 /// An unanswered `can_use_tool` request.
@@ -79,6 +80,7 @@ pub struct ClaudeAdapter {
     mode: Option<Mode>,
     current_effort: std::cell::RefCell<Option<String>>,
     child: bool,
+    asks_every_command: bool,
     last_total_cost: Option<f64>,
     resume_base_pending: std::cell::Cell<bool>,
     api_key_source: Option<String>,
@@ -137,6 +139,7 @@ impl ClaudeAdapter {
             mode: None,
             current_effort: std::cell::RefCell::new(None),
             child: false,
+            asks_every_command: false,
             last_total_cost: None,
             resume_base_pending: std::cell::Cell::new(false),
             api_key_source: None,
@@ -970,9 +973,18 @@ impl ClaudeAdapter {
             }
             self.folders.insert(tool.to_owned(), folder.to_owned());
         }
+        let verdict = if self.asks_every_command {
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": "The system lock could not start for this thread.",
+            }})
+        } else {
+            json!({})
+        };
         let answer = json!({
             "type": "control_response",
-            "response": {"subtype": "success", "request_id": id, "response": {}},
+            "response": {"subtype": "success", "request_id": id, "response": verdict},
         });
         self.outbox
             .actions
@@ -1353,6 +1365,10 @@ impl Adapter for ClaudeAdapter {
         argv
     }
 
+    fn ask_every_command(&mut self, on: bool) {
+        self.asks_every_command = on;
+    }
+
     fn supervise_as_child(&mut self) {
         self.child = true;
     }
@@ -1367,7 +1383,12 @@ impl Adapter for ClaudeAdapter {
         let id = self.next_id("init");
         self.init_id = Some(id.clone());
         self.init_answered = false;
-        let hook = json!({"matcher": "Bash", "hookCallbackIds": [FOLDER_HOOK]});
+        let matcher = if self.asks_every_command {
+            EVERY_COMMAND_TOOL
+        } else {
+            "Bash"
+        };
+        let hook = json!({"matcher": matcher, "hookCallbackIds": [FOLDER_HOOK]});
         let request = json!({"subtype": "initialize", "hooks": {"PreToolUse": [hook]}});
         vec![self.control_line(&id, request)]
     }
@@ -4351,6 +4372,35 @@ mod tests {
         assert_eq!(a.approval_folder("r1").as_deref(), Some("/w/sub"));
         a.feed(&ask("r3", "t1"));
         assert_eq!(a.approval_folder("r3"), None);
+    }
+
+    #[test]
+    fn asking_every_command_answers_each_hook_with_ask() {
+        let hook = json!({"type": "control_request", "request_id": "h1", "request": {
+            "subtype": "hook_callback", "callback_id": FOLDER_HOOK,
+            "input": {"cwd": "/w", "tool_name": "Bash", "tool_use_id": "t1"}}})
+        .to_string();
+        let answered = |a: &mut ClaudeAdapter| {
+            a.feed(&hook);
+            let actions = a.drain_outbox().actions;
+            let [Action::Write(lines)] = &actions[..] else {
+                panic!("one answer: {actions:?}");
+            };
+            serde_json::from_str::<Value>(&lines[0]).expect("json")["response"]["response"].clone()
+        };
+        let mut a = ClaudeAdapter::new();
+        a.handshake();
+        assert_eq!(answered(&mut a), json!({}));
+        a.ask_every_command(true);
+        let line = a.handshake().remove(0);
+        assert!(line.contains(EVERY_COMMAND_TOOL), "{line}");
+        assert_eq!(
+            answered(&mut a)["hookSpecificOutput"]["permissionDecision"],
+            "ask"
+        );
+        a.ask_every_command(false);
+        assert!(!a.handshake().remove(0).contains(EVERY_COMMAND_TOOL));
+        assert_eq!(answered(&mut a), json!({}));
     }
 
     #[test]

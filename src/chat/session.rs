@@ -28,15 +28,17 @@ mod agy_transcript;
 mod codex_policy;
 mod delegated;
 mod limit;
+mod lock;
 mod reply_questions;
 mod scheduled;
 
 pub(crate) use limit::OwnTurnOutcome;
+pub(crate) use lock::set_agent_lock_enabled;
 pub(crate) use scheduled::ScheduledOutcome;
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
 use crate::agent_proc::{
-    run_side, AgentEnv, AgentProcess, ExitWatch, SpawnSpec, StopPhase, AGY_TIMEOUT,
+    run_side, AgentEnv, AgentProcess, ExitWatch, Lock, SpawnSpec, StopPhase, AGY_TIMEOUT,
 };
 use crate::delegation::seam::{
     ChildPolicy, DelegationHooks, DelegationLaunchFacts, GateVerdict, SessionOptions, TurnBoundary,
@@ -306,6 +308,7 @@ struct Inner {
     remote_needs_terminal: Cell<bool>,
     remote_deny_only: RefCell<HashSet<String>>,
     remote_bypass_told: Cell<bool>,
+    lock: lock::LockState,
 }
 
 /// What a thread on another machine starts its agent with.
@@ -369,6 +372,7 @@ fn remote_spec(remote: &RemoteLaunch, argv: &[String], unset: &[String]) -> Spaw
         env: Vec::new(),
         unset,
         key_file: Default::default(),
+        lock: Lock::Off,
     }
 }
 
@@ -948,6 +952,7 @@ impl ChatSession {
             remote_needs_terminal: Cell::new(false),
             remote_deny_only: RefCell::default(),
             remote_bypass_told: Cell::new(false),
+            lock: lock::LockState::default(),
         });
         *inner.weak_self.borrow_mut() = Some(Rc::downgrade(&inner));
         if remote_refused.is_some() {
@@ -1981,7 +1986,13 @@ impl Inner {
         self.set_forced(forced);
         let next = ProcessGeneration(self.process_generation.get() + 1);
         self.abandon_unspawned_binding();
-        let binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
+        let hold = self.plan_hold();
+        let mut binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
+        if hold != lock::Hold::Free && binding.take().is_some() {
+            if let Some(hooks) = &self.hooks {
+                hooks.launch_abandoned(next);
+            }
+        }
         self.bound_generation.set(binding.is_some());
         if binding.is_some() {
             self.unspawned_binding.set(Some(next.0));
@@ -2040,6 +2051,11 @@ impl Inner {
             env,
             unset,
             key_file: Default::default(),
+            lock: if hold == lock::Hold::Locked {
+                Lock::Wanted
+            } else {
+                Lock::Off
+            },
         }
     }
 
@@ -2083,6 +2099,10 @@ impl Inner {
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
     ) {
+        if matches!(spec.lock, Lock::Wanted) {
+            self.spawn_in_lock(generation, spec, writes, prompts);
+            return;
+        }
         if let Some(key) = crate::agent_proc::take_provider_key(&mut spec) {
             self.spawn_with_key_file(generation, spec, key, writes, prompts);
             return;
@@ -3124,6 +3144,10 @@ impl Inner {
                 crate::always_allow::Hidden::Checked,
             ),
         };
+        let asks_all = self.lock.asks();
+        if asks_all {
+            self.ask_only.borrow_mut().insert(request.clone());
+        }
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
             && !placeless
@@ -3203,7 +3227,7 @@ impl Inner {
                 });
         let accept_edit = codex_accept_edit || claude_child_accept_edit || local_child_accept_edit;
         let bypass = match &self.child {
-            None => self.state.borrow().mode == Mode::Bypass,
+            None => self.state.borrow().mode == Mode::Bypass && !asks_all,
             Some(child) => child.gate.root_bypass(),
         };
         let bridge = self.bound_generation.get()
@@ -4815,6 +4839,11 @@ impl Inner {
     fn set_mode(self: &Rc<Self>, mode: Mode) {
         if self.remote.is_some() && mode == Mode::Bypass {
             self.refuse_mode(REMOTE_NO_BYPASS, true);
+            return;
+        }
+        let asks_all = self.lock.asks() && self.state.borrow().alive;
+        if asks_all && !matches!(mode, Mode::Ask | Mode::Plan) {
+            self.refuse_mode(lock::ASKS_REFUSES_MODE, true);
             return;
         }
         if let Some(child) = &self.child {
@@ -7075,6 +7104,8 @@ pub(crate) mod tests {
     mod continuation_tests;
     mod delegated_tests;
     mod handoff_tests;
+    #[cfg(target_os = "linux")]
+    mod lock_tests;
     mod remote_tests;
     mod scheduled_tests;
     mod switch_tests;

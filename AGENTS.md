@@ -1136,6 +1136,20 @@ Architectural mandates, standards, and workflows for this codebase.
   configuration, and `thread/start` with a writable sandbox then trusts the folder and loads
   them, so a server a worker wrote would run, unsandboxed, before the read-back saw its name.
   The launch takes the names from the layers too and sets each `enabled = false`.
+- **The system lock is a list of what is allowed, and never falls back silently**: with
+  `agent_lock` on (default off, Linux), a local Claude thread the user started runs in bubblewrap
+  with a Landlock and seccomp layer inside (`agent_core::agent_lock`, `agent_kit::agent_lock`,
+  `chat/session/lock.rs`). `prepare` builds the mounts, hidden paths last, from the user's folders
+  and git's own files only; nothing in the project may widen it. The binary's own `--agent-lock`
+  helper checks every writable mount from the inside, then becomes the agent. Package caches and
+  Claude's configuration are private overlays, and its sign-in is a copy that cannot renew itself.
+  A readable folder is an overlay, not a bind, because a socket in a bind can be connected to.
+  A new path that is writable, a new socket, or a new inherited variable needs a probe that fails
+  in the lock and a control that succeeds outside it (`tests/agent_lock.rs`). When `check` fails,
+  the thread says why, leaves Accept edits, refuses Accept edits and dangerous permissive mode, and
+  every command asks (`Adapter::ask_every_command`). A locked or asking thread gets no delegation
+  bridge, since a worker would run outside the lock.
+
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
   or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,

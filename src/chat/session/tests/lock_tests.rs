@@ -1,0 +1,246 @@
+use super::super::lock::{LockGuard, ASKS_NOTICE, ASKS_REFUSES_MODE, LOCKED_NOTICE};
+use super::*;
+use agent_core::claude::ClaudeAdapter;
+use agent_core::event::ResponseCapability;
+
+const HELPER: &str = "#!/bin/sh\ncheck=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    \
+    --check) check=1;;\n    --) shift; break;;\n  esac\n  shift\ndone\n\
+    if [ -n \"$check\" ]; then echo 'the agent lock holds'; exit 0; fi\n\
+    exec env --default-signal=TERM \"$@\"\n";
+
+/// A home folder with a project whose agent is a script.
+struct Place {
+    tmp: tempfile::TempDir,
+    home: std::path::PathBuf,
+    project: std::path::PathBuf,
+}
+
+impl Place {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = std::fs::canonicalize(tmp.path()).expect("real").join("u");
+        let project = home.join("app");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(home.join(".claude")).expect("config");
+        std::fs::write(home.join(".claude.json"), "{}").expect("state");
+        crate::agent_proc::TEST_KEY_ROOT
+            .with(|r| *r.borrow_mut() = Some(Ok(tmp.path().join("run/keys"))));
+        std::fs::create_dir(tmp.path().join("run")).expect("run");
+        Self { tmp, home, project }
+    }
+
+    fn helper(&self, text: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.tmp.path().join("helper");
+        std::fs::write(&path, text).expect("helper");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    fn start(&self, body: &str, mode: Mode) -> (Rc<ChatSession>, Seen) {
+        let store = Rc::new(Store::open_in_memory().expect("store"));
+        let thread = fresh(&store, &self.project.to_string_lossy());
+        let (sink, seen) = make_sink();
+        let open = OpenSession {
+            mode,
+            ..scripted(&self.project, body)
+        };
+        let env = LaunchEnv {
+            env: vec![("HOME".into(), self.home.to_string_lossy().into_owned())],
+            unset: vec!["CLAUDE_CONFIG_DIR".into()],
+        };
+        let session = ChatSession::with_env(
+            Box::new(ClaudeAdapter::new()),
+            open,
+            store,
+            thread,
+            sink,
+            env,
+        );
+        (session, seen)
+    }
+
+    /// The private copies now on disk.
+    fn copies(&self) -> usize {
+        std::fs::read_dir(self.tmp.path().join("run/keys"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "key"))
+            .count()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        crate::agent_proc::TEST_KEY_ROOT.with(|r| *r.borrow_mut() = None);
+    }
+}
+
+fn notices(seen: &Seen) -> Vec<String> {
+    seen.borrow()
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::Notice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn running(session: &ChatSession) -> bool {
+    session
+        .inner
+        .proc
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.is_alive())
+}
+
+fn command_card(request: &str) -> Envelope {
+    Envelope::new(Event::ApprovalRequested {
+        tool: "Bash".into(),
+        title: None,
+        input: serde_json::json!({"command": "cargo test"}),
+        reason: None,
+        options: vec![
+            Decision::Allow,
+            Decision::AllowForSession,
+            Decision::AllowAlways,
+            Decision::Deny,
+        ],
+        response: ResponseCapability::Live,
+        remembers: None,
+    })
+    .request(request)
+}
+
+#[test]
+fn a_lock_that_cannot_start_says_why_and_asks_before_every_command() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let lock =
+            LockGuard::on(place.helper("#!/bin/sh\necho 'the floor is missing' >&2\nexit 1\n"));
+        let (session, seen) = place.start("cat > \"$D/stdin.log\"", Mode::AcceptEdits);
+        assert!(pump_until(ctx, 20, || running(&session)), "never started");
+        let told = notices(&seen);
+        assert!(
+            told.iter()
+                .any(|t| t.starts_with("The system lock could not start: ")
+                    && t.ends_with(ASKS_NOTICE)),
+            "{told:?}"
+        );
+        assert_eq!(session.status().mode, Mode::Ask, "edits ask too");
+        let args = place.project.join("args.log");
+        assert!(pump_until(ctx, 5, || !lines(args.clone()).is_empty()));
+        assert!(
+            lines(args)[0].contains("--permission-mode default"),
+            "the agent itself starts asking"
+        );
+        let stdin = place.project.join("stdin.log");
+        assert!(
+            pump_until(ctx, 5, || lines(stdin.clone())
+                .iter()
+                .any(|l| l.contains("Bash|Monitor|PowerShell"))),
+            "every command reaches the app"
+        );
+
+        session.inner.state.borrow_mut().mode = Mode::Bypass;
+        let (card, auto) = session.inner.gate_approval(command_card("r1"), None);
+        assert!(!auto, "no mode answers for the user");
+        assert!(
+            matches!(&card.event, Event::ApprovalRequested { options, .. }
+                if *options == [Decision::Allow, Decision::Deny]),
+            "no rule is offered: {card:?}"
+        );
+        session.inner.state.borrow_mut().mode = Mode::Ask;
+
+        for mode in [Mode::AcceptEdits, Mode::Bypass] {
+            session.set_mode(mode);
+            assert_eq!(session.status().mode, Mode::Ask, "{mode:?}");
+        }
+        assert!(notices(&seen).iter().any(|t| t == ASKS_REFUSES_MODE));
+
+        lock.set(false);
+        session.inner.stop_current();
+        session.inner.start_process();
+        assert!(pump_until(ctx, 20, || running(&session)));
+        session.inner.state.borrow_mut().mode = Mode::Bypass;
+        assert!(
+            session.inner.gate_approval(command_card("r2"), None).1,
+            "with the lock off the thread is as before"
+        );
+        session.shutdown(false);
+    });
+}
+
+#[test]
+fn with_the_lock_off_nothing_is_added_to_a_start() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let (session, seen) = place.start("cat > \"$D/stdin.log\"", Mode::AcceptEdits);
+        assert!(running(&session), "the process starts at once");
+        let spec = session.inner.launch_spec();
+        assert!(matches!(spec.lock, Lock::Off));
+        assert_eq!(spec.argv[0], "/bin/sh");
+        assert!(!spec.argv.iter().any(|a| a == "--settings"));
+        assert!(notices(&seen).is_empty());
+        let stdin = place.project.join("stdin.log");
+        assert!(pump_until(ctx, 5, || !lines(stdin.clone()).is_empty()));
+        assert!(!lines(stdin)[0].contains("Monitor"));
+        assert_eq!(place.copies(), 0);
+        session.shutdown(false);
+    });
+}
+
+/// Returns whether this computer lets bubblewrap make a lock.
+fn bubblewrap_works() -> bool {
+    let works = std::process::Command::new("bwrap")
+        .args(["--unshare-user", "--disable-userns", "--ro-bind", "/", "/"])
+        .args(["--tmpfs", "/tmp", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !works {
+        eprintln!("bubblewrap cannot make a lock here; skipping");
+    }
+    works
+}
+
+#[test]
+fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
+    if !bubblewrap_works() {
+        return;
+    }
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper(HELPER));
+        let body = "echo x > inside; echo x > ../beside || echo refused > result\n\
+                    echo \"$DBUS_SESSION_BUS_ADDRESS$XDG_RUNTIME_DIR\" > env.log\n\
+                    trap 'echo told > stopped; exit 0' TERM\n\
+                    echo up > up\n\
+                    while :; do sleep 0.05; done";
+        let (session, seen) = place.start(body, Mode::Ask);
+        let project = &place.project;
+        assert!(
+            pump_until(ctx, 20, || project.join("up").exists()),
+            "never ran: {:?}",
+            notices(&seen)
+        );
+        assert_eq!(notices(&seen), [LOCKED_NOTICE]);
+        assert!(project.join("inside").exists());
+        assert_eq!(lines(project.join("result")), ["refused"]);
+        assert!(!place.home.join("beside").exists());
+        assert_eq!(lines(project.join("env.log")), [""]);
+        assert!(lines(project.join("args.log"))[0].contains(r#""sandbox":{"enabled":false}"#));
+        assert_eq!(place.copies(), 1, "the state file's copy");
+        session.inner.stop_current();
+        assert!(
+            pump_until(ctx, 10, || project.join("stopped").exists()),
+            "the agent is asked to stop before it is killed"
+        );
+        assert!(
+            pump_until(ctx, 10, || place.copies() == 0),
+            "the copy outlived the agent"
+        );
+        session.shutdown(false);
+    });
+}

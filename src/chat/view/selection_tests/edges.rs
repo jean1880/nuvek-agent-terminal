@@ -630,6 +630,10 @@ fn native_the_sub_agent_page_stays_put_during_a_drag() {
         &label_point(&page, "number 38", 0),
         &label_point(&page, "number 39", 6),
     );
+    assert!(
+        pump_until(&stage.ctx, 5, || !panel.selection().marked().is_empty()),
+        "the drag across steps was not seen"
+    );
     let read = panel.texts().rows_read();
     for past in 0..6 {
         stage.go(&label_point(&page, "number 39", past));

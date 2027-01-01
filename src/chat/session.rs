@@ -30,14 +30,14 @@ mod delegated;
 mod limit;
 mod reply_questions;
 mod scheduled;
+mod surroundings;
 
 pub(crate) use limit::OwnTurnOutcome;
 pub(crate) use scheduled::ScheduledOutcome;
+use surroundings::{AgentLink, Surroundings};
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
-use crate::agent_proc::{
-    run_side, AgentEnv, AgentProcess, ExitWatch, SpawnSpec, StopPhase, AGY_TIMEOUT,
-};
+use crate::agent_proc::{run_side, AgentEnv, ExitWatch, SpawnSpec, StopPhase, AGY_TIMEOUT};
 use crate::delegation::seam::{
     ChildPolicy, DelegationHooks, DelegationLaunchFacts, GateVerdict, SessionOptions, TurnBoundary,
 };
@@ -182,7 +182,8 @@ struct Inner {
     launched_server: RefCell<Option<agent_core::provider::ModelProvider>>,
     launched_free: Cell<bool>,
     launch_env: RefCell<LaunchEnv>,
-    proc: RefCell<Option<AgentProcess>>,
+    surroundings: Surroundings,
+    proc: RefCell<Option<Box<dyn AgentLink>>>,
     claude_settings: RefCell<std::sync::Arc<crate::always_allow::ClaudeSettings>>,
     live: RefCell<LiveGate>,
     state: RefCell<State>,
@@ -707,6 +708,7 @@ impl ChatSession {
             env,
             SessionOptions::default(),
             Some((remote, listed)),
+            Surroundings::default(),
         )
     }
 
@@ -737,7 +739,18 @@ impl ChatSession {
         env: LaunchEnv,
         opts: SessionOptions,
     ) -> Rc<Self> {
-        Self::build_with(adapter, open, store, thread, sink, env, opts, None)
+        let surroundings = Surroundings::default();
+        Self::build_with(
+            adapter,
+            open,
+            store,
+            thread,
+            sink,
+            env,
+            opts,
+            None,
+            surroundings,
+        )
     }
 
     /// Builds a session, on another machine when `remote` is given.
@@ -751,6 +764,7 @@ impl ChatSession {
         env: LaunchEnv,
         mut opts: SessionOptions,
         remote: Option<(RemoteLaunch, HostCheck)>,
+        surroundings: Surroundings,
     ) -> Rc<Self> {
         let (remote, host_check) = match remote {
             Some((remote, check)) => (Some(remote), Some(check)),
@@ -831,6 +845,7 @@ impl ChatSession {
             launched_server: RefCell::new(None),
             launched_free: Cell::new(false),
             launch_env: RefCell::new(env),
+            surroundings,
             proc: RefCell::new(None),
             claude_settings: RefCell::default(),
             live: RefCell::default(),
@@ -1251,7 +1266,7 @@ impl ChatSession {
             .borrow()
             .as_ref()
             .filter(|p| p.is_alive())
-            .map(AgentProcess::exit_watch)
+            .and_then(|p| p.exit_watch())
     }
 
     /// Returns the safe facts of the last spawned generation.
@@ -2325,23 +2340,23 @@ impl Inner {
             Rc::downgrade(self),
             Rc::downgrade(self),
         );
-        let spawned = AgentProcess::spawn(
+        let spawned = self.surroundings.launcher.launch(
             &spec,
-            move |line| {
+            Box::new(move |line| {
                 if let Some(s) = w_out.upgrade() {
                     s.on_line(generation, line, false);
                 }
-            },
-            move |line| {
+            }),
+            Box::new(move |line| {
                 if let Some(s) = w_err.upgrade() {
                     s.on_line(generation, line, true);
                 }
-            },
-            move |code| {
+            }),
+            Box::new(move |code| {
                 if let Some(s) = w_exit.upgrade() {
                     s.on_exit(generation, code);
                 }
-            },
+            }),
         );
         match spawned {
             Ok(proc) => {
@@ -2351,30 +2366,30 @@ impl Inner {
                 *self.launch_facts.borrow_mut() = facts;
                 let (pid, watch) = (proc.pid(), proc.exit_watch());
                 let w_long = Rc::downgrade(self);
-                proc.connect_long_line(move || {
+                proc.connect_long_line(Box::new(move || {
                     if let Some(s) = w_long.upgrade() {
                         s.on_frame_lost(generation);
                     }
-                });
+                }));
                 let w_write = Rc::downgrade(self);
-                proc.connect_write_failure(move |why| {
+                proc.connect_write_failure(Box::new(move |why| {
                     if let Some(s) = w_write.upgrade() {
                         s.on_write_failed(generation, &why);
                     }
-                });
+                }));
                 {
                     let mut watches = self.watches.borrow_mut();
                     watches.retain(|(_, w)| w.phase() != StopPhase::Exited);
-                    watches.push((process_generation, watch.clone()));
+                    watches.extend(watch.clone().map(|w| (process_generation, w)));
                 }
                 let handshake = self.adapter.borrow_mut().handshake();
                 for line in &handshake {
                     proc.write_line(line);
                 }
-                self.look_at_settings(&proc);
+                self.look_at_settings(&*proc);
                 *self.proc.borrow_mut() = Some(proc);
                 self.state.borrow_mut().alive = true;
-                if let Some(hooks) = &self.hooks {
+                if let (Some(hooks), Some(watch)) = (&self.hooks, watch) {
                     hooks.process_started(ProcessGeneration(process_generation), pid, watch);
                 }
             }
@@ -2383,7 +2398,7 @@ impl Inner {
     }
 
     /// Starts a new record of the settings a Claude process has seen, and reads them once.
-    fn look_at_settings(&self, proc: &AgentProcess) {
+    fn look_at_settings(&self, proc: &dyn AgentLink) {
         let given = proc.settings_given();
         let settings = std::sync::Arc::new(crate::always_allow::ClaudeSettings::new(given));
         self.claude_settings.replace(settings.clone());
@@ -2582,9 +2597,9 @@ impl Inner {
             me.finish_agy_read(ticket, record);
         });
         let weak = Rc::downgrade(self);
-        let deadline = self.agy_deadline.get();
+        let late = self.surroundings.clock.wait(self.agy_deadline.get());
         glib::spawn_future_local(async move {
-            glib::timeout_future(deadline).await;
+            late.await;
             let Some(me) = weak.upgrade() else { return };
             if me.agy_job.borrow().as_ref().map(|(t, _)| *t) == Some(ticket) {
                 warn!("the agy transcript read is late; showing the step without it");
@@ -2830,9 +2845,7 @@ impl Inner {
         let check =
             crate::always_allow::HiddenCheck::needed(&action, &workspace, cwd.as_deref(), || {
                 let proc = self.proc.borrow();
-                proc.as_ref()
-                    .map(AgentProcess::environs)
-                    .unwrap_or_default()
+                proc.as_ref().map(|p| p.environs()).unwrap_or_default()
             })?;
         Some(check.said(said))
     }
@@ -3262,9 +3275,9 @@ impl Inner {
             return;
         };
         let weak = Rc::downgrade(self);
-        let deadline = self.approval_deadline.get();
+        let deadline = self.surroundings.clock.wait(self.approval_deadline.get());
         glib::spawn_future_local(async move {
-            glib::timeout_future(deadline).await;
+            deadline.await;
             if let Some(inner) = weak.upgrade() {
                 inner.expire_approval(&request);
             }
@@ -3548,8 +3561,9 @@ impl Inner {
             ),
         });
         let weak = Rc::downgrade(self);
+        let pause = self.surroundings.clock.wait(Duration::from_secs(delay));
         glib::spawn_future_local(async move {
-            glib::timeout_future(Duration::from_secs(delay)).await;
+            pause.await;
             let Some(inner) = weak.upgrade() else { return };
             if inner.generation.get() == generation
                 && inner.startable_now()
@@ -3950,8 +3964,9 @@ impl Inner {
                     let generation = self.generation.get();
                     let process_generation = self.process_generation.get();
                     let epoch = self.adapter_epoch.get();
+                    let wake = self.surroundings.clock.wait(after);
                     glib::spawn_future_local(async move {
-                        glib::timeout_future(after).await;
+                        wake.await;
                         let Some(inner) = weak.upgrade() else { return };
                         if inner.generation.get() != generation
                             || inner.process_generation.get() != process_generation
@@ -4936,11 +4951,14 @@ impl Inner {
                 .borrow_mut()
                 .insert(id.clone(), Some(reply));
             let (weak, id) = (Rc::downgrade(self), id.clone());
-            glib::timeout_add_local_once(REPLY_WAITS, move || {
+            let give_up = move || {
                 if let Some(inner) = weak.upgrade() {
                     inner.give_up_control(&id);
                 }
-            });
+            };
+            self.surroundings
+                .clock
+                .call_after(REPLY_WAITS, Box::new(give_up));
         }
         let result = self.adapter.borrow_mut().encode(Command::Control {
             id: id.clone(),
@@ -7076,7 +7094,9 @@ pub(crate) mod tests {
     mod delegated_tests;
     mod handoff_tests;
     mod remote_tests;
+    mod replay_tests;
     mod scheduled_tests;
+    mod simulator;
     mod switch_tests;
     mod teardown_tests;
 

@@ -75,6 +75,7 @@ pub struct MergeQueueSettings {
 pub struct MergeQueue {
     pub id: String,
     pub settings: MergeQueueSettings,
+    pub stopped: bool,
 }
 
 /// One branch in a queue and what became of it.
@@ -97,7 +98,8 @@ pub struct MergeEntry {
     pub finished_at: Option<i64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, repo, collecting, test_command, timeout_secs, readable";
+const QUEUE_COLUMNS: &str =
+    "id, repo, collecting, test_command, timeout_secs, readable, stopped";
 
 const ENTRY_COLUMNS: &str = "id, queue_id, branch, branch_tip, state, before_commit,
     merge_commit, after_commit, test_command, exit_code, output_tail, queued_at,
@@ -126,6 +128,7 @@ fn row_to_queue(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueue> {
             timeout_secs: u64::try_from(timeout).unwrap_or(1),
             readable: serde_json::from_str(&readable).map_err(|e| unreadable(5, e.to_string()))?,
         },
+        stopped: r.get(6)?,
     })
 }
 
@@ -206,13 +209,35 @@ impl Store {
             .optional()?)
     }
 
-    /// Returns the queues that still have a branch to merge, to continue after a restart.
+    /// Returns every queue, the one set up or changed last first.
+    pub fn merge_queues(&self) -> Result<Vec<MergeQueue>> {
+        self.queues_where("ORDER BY updated_at DESC, rowid DESC")
+    }
+
+    /// Returns the queues with a branch to merge that the user did not stop, to continue after a restart.
     pub fn unfinished_merge_queues(&self) -> Result<Vec<MergeQueue>> {
-        let sql = format!(
-            "SELECT {QUEUE_COLUMNS} FROM merge_queues
-             WHERE id IN (SELECT queue_id FROM merge_queue_entries WHERE {UNFINISHED})
+        self.queues_where(&format!(
+            "WHERE stopped = 0
+                 AND id IN (SELECT queue_id FROM merge_queue_entries WHERE {UNFINISHED})
              ORDER BY created_at, id"
-        );
+        ))
+    }
+
+    /// Records whether the user stopped a queue, which then waits until it is started again.
+    pub fn set_merge_queue_stopped(&self, id: &str, stopped: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE merge_queues SET stopped = ?2 WHERE id = ?1",
+            params![id, stopped],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::NotFound(format!("merge queue {id}")))
+        }
+    }
+
+    fn queues_where(&self, rest: &str) -> Result<Vec<MergeQueue>> {
+        let sql = format!("SELECT {QUEUE_COLUMNS} FROM merge_queues {rest}");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_queue)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -414,6 +439,21 @@ mod tests {
         };
         assert_ne!(s.save_merge_queue(&other).expect("other"), id);
         assert!(s.unfinished_merge_queues().expect("none").is_empty());
+    }
+
+    #[test]
+    fn a_queue_the_user_stopped_is_not_continued_until_it_is_started() {
+        let s = Store::open_in_memory().expect("store");
+        let q = s.save_merge_queue(&settings()).expect("save");
+        s.enqueue_merge(&q, "feat", "aaa").expect("join");
+        s.set_merge_queue_stopped(&q, true).expect("stop");
+        assert!(s.unfinished_merge_queues().expect("read").is_empty());
+        s.save_merge_queue(&settings()).expect("save again");
+        let listed = s.merge_queues().expect("list");
+        assert!(listed[0].stopped, "its settings changed, not its state");
+        s.set_merge_queue_stopped(&q, false).expect("start");
+        assert_eq!(s.unfinished_merge_queues().expect("read").len(), 1);
+        assert!(s.set_merge_queue_stopped("gone", true).is_err());
     }
 
     #[test]

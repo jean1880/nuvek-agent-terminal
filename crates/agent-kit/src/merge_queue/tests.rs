@@ -44,7 +44,11 @@ fn fixture(test_command: &str) -> Option<Fixture> {
         readable: Vec::new(),
     };
     let id = store.save_merge_queue(&settings).unwrap();
-    let queue = MergeQueue { id, settings };
+    let queue = MergeQueue {
+        id,
+        settings,
+        stopped: false,
+    };
     Some(Fixture {
         _tmp: tmp,
         root,
@@ -1178,20 +1182,41 @@ fn a_queue_runs_through_the_store_writer() {
     assert_eq!(f.entry(id).state, MergeState::Merged);
 }
 
+/// Returns the system's bubblewrap when it starts as the queue starts it, else why not.
+fn working_bubblewrap() -> Result<Sandbox, String> {
+    let sandbox = Sandbox::find()?;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let view = View {
+        tree: &root,
+        objects: &root,
+        readable: &[],
+        home: None,
+    };
+    let out = sandbox
+        .command(&view, "exit 0")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(sandbox)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
 /// Returns the system's bubblewrap when it starts here, else says so.
 fn bubblewrap_or_skip() -> Option<Sandbox> {
-    let sandbox = Sandbox::find().ok()?;
-    let Sandbox::Bubblewrap(program) = &sandbox else {
-        return None;
-    };
-    let works = std::process::Command::new(program)
-        .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !works {
-        eprintln!("bubblewrap does not start here; skipping");
+    working_bubblewrap()
+        .inspect_err(|why| eprintln!("SKIPPED, the test sandbox does not start here: {why}"))
+        .ok()
+}
+
+#[test]
+fn sandbox_tests_say_whether_they_ran() {
+    match working_bubblewrap() {
+        Ok(_) => println!("merge queue sandbox tests: RUN, bubblewrap starts here"),
+        Err(why) => println!("merge queue sandbox tests: SKIPPED, nothing was confined: {why}"),
     }
-    works.then_some(sandbox)
 }
 
 #[test]

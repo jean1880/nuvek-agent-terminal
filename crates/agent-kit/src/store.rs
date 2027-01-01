@@ -7677,6 +7677,7 @@ mod tests {
             ("spend_ledger", "billing"),
             ("spend_ledger", "delegated"),
             ("review_drafts", "side"),
+            ("merge_queues", "stopped"),
         ];
 
         let tables: Vec<(String, String)> = s

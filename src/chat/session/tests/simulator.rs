@@ -187,6 +187,11 @@ fn is_interrupt(frame: &Value) -> bool {
     frame["request"]["subtype"] == "interrupt" || frame["method"] == "turn/interrupt"
 }
 
+/// What an agent says to the message `text` once its recording is over.
+fn answer_to(text: &str) -> String {
+    format!("You wrote: {text}")
+}
+
 /// What an agent prints for `line`, a message or an interrupt its recording has no place for.
 fn reply_to(line: &Value) -> Vec<Value> {
     let id = &line["id"];
@@ -209,7 +214,7 @@ fn reply_to(line: &Value) -> Vec<Value> {
     let Some(text) = message_in(line) else {
         return Vec::new();
     };
-    let (answer, own_id) = (format!("You wrote: {text}"), text.replace(' ', "-"));
+    let (answer, own_id) = (answer_to(text), text.replace(' ', "-"));
     if line["method"].is_null() {
         let content = json!([{"type": "text", "text": answer}]);
         let message = json!({"id": own_id, "role": "assistant", "content": content});
@@ -833,21 +838,19 @@ impl<'a> Replay<'a> {
             in_loop(|ctx| {
                 let replay = Replay::with_faults(ctx, recording, faults);
                 replay.live_through();
+                replay.check_the_rules();
                 let launches = replay.launches().len();
                 let replies = replay.replies.borrow().clone();
                 let agents = replay.launcher.agents.borrow().clone();
                 let fired = agents.iter().flat_map(|agent| agent.fired.borrow().clone());
-                let mut run = Run {
+                Run {
                     fired: fired.collect(),
                     transcript: replay.transcript(),
                     launches,
                     took: replay.clock.now(),
                     replies,
-                    broken: Vec::new(),
-                };
-                replay.check_the_rules();
-                run.broken = replay.broken.take();
-                run
+                    broken: replay.broken.take(),
+                }
             })
         };
         catch_unwind(AssertUnwindSafe(run))
@@ -1028,7 +1031,10 @@ impl<'a> Replay<'a> {
                     }
                     self.answer(&frame);
                 }
-                Pause::Finished if self.comes_to_rest() => return,
+                Pause::Finished if self.comes_to_rest() => {
+                    self.no_card_is_open_at_rest();
+                    return;
+                }
                 Pause::Finished | Pause::Silent => self.try_again(&mut stopped),
             }
         }

@@ -33,6 +33,59 @@ fn row(mut body: Body) -> String {
     format!("{body:?}")
 }
 
+/// Whether the turn that `probe` began shows the agent's answer to it and then completed.
+fn is_answered(seen: &[Envelope], probe: &str, driver: Driver) -> bool {
+    let asks = |shown: &Envelope| matches!(&shown.event, Event::ContentSnapshot { text, .. } if text == probe);
+    let Some(asked) = seen.iter().position(asks) else {
+        return false;
+    };
+    let after = &seen[asked..];
+    let end = after.iter().enumerate().find_map(|(at, shown)| {
+        let Event::TurnCompleted { state, .. } = &shown.event else {
+            return None;
+        };
+        Some((at, *state))
+    });
+    let Some((end, TurnState::Completed)) = end else {
+        return false;
+    };
+    let thread = thread_of(after[..end].iter(), driver);
+    let mut items = thread.order().iter().filter_map(|id| thread.get(id));
+    items
+        .any(|item| matches!(&item.body, Body::Assistant { text, .. } if *text == answer_to(probe)))
+}
+
+#[test]
+fn an_answer_counts_only_in_the_completed_turn_of_its_message() {
+    let text = |id: &str, kind: ItemKind, text: &str| {
+        let (title, input, parent) = (String::new(), None, None);
+        let started = Event::ItemStarted {
+            kind,
+            title,
+            input,
+            parent,
+        };
+        let text = text.to_owned();
+        let stream = StreamKind::Assistant;
+        [
+            Envelope::new(started).item(id),
+            Envelope::new(Event::ContentSnapshot { stream, text }).item(id),
+        ]
+    };
+    let asked = text("1", ItemKind::UserMessage, "Hello");
+    let answer = text("2", ItemKind::AssistantMessage, &answer_to("Hello"));
+    let other = text("3", ItemKind::AssistantMessage, "Something else");
+    let failed = [Envelope::turn_completed(TurnState::Failed, None)];
+    let completed = [Envelope::turn_completed(TurnState::Completed, None)];
+    let judged = |parts: &[&[Envelope]]| is_answered(&parts.concat(), "Hello", Driver::Claude);
+    assert!(judged(&[&asked, &answer, &completed]));
+    assert!(!judged(&[&asked, &answer]));
+    assert!(!judged(&[&asked, &other, &completed]));
+    assert!(!judged(&[&asked, &answer, &failed, &completed]));
+    assert!(!judged(&[&asked, &failed, &answer, &completed]));
+    assert!(!judged(&[&asked, &completed, &answer, &completed]));
+}
+
 /// Ends the run over a rule no later check can follow.
 fn give_up(name: &str, seen: impl Into<String>) -> ! {
     std::panic::panic_any(Failure::new(name, seen))
@@ -93,50 +146,27 @@ impl Replay<'_> {
 
     /// Checks that the agent answers what the user sends next, if only after it was started again.
     fn a_new_message_is_answered(&self) {
+        let mut probe = String::new();
         for _ in 0..MOST_TRIES {
-            let helped = self.helped.get();
-            self.say("One more thing.");
+            let before = (self.helped.get(), self.launches().len());
+            probe = self.say("One more thing.");
             self.live_through();
-            if self.the_newest_message_is_answered() {
+            if is_answered(&self.seen.borrow(), &probe, self.session.driver()) {
                 return;
             }
-            if self.helped.get() == helped {
+            if before == (self.helped.get(), self.launches().len()) {
                 break;
             }
         }
-        let newest = self.sent.borrow().last().cloned();
-        self.broke("a new message gets no answer", format!("{newest:?}"));
+        self.broke("a new message gets no answer", format!("{probe:?}"));
     }
 
-    /// Whether the thread shows an answer to the last message sent, in a turn that completed.
-    fn the_newest_message_is_answered(&self) -> bool {
-        let seen = self.seen.borrow();
-        let sent = self.sent.borrow();
-        let Some(newest) = sent.last() else {
-            return false;
-        };
-        let asked = seen.iter().rposition(
-            |shown| matches!(&shown.event, Event::ContentSnapshot { text, .. } if text == newest),
-        );
-        let Some(asked) = asked else {
-            return false;
-        };
-        let completed = seen[asked..].iter().any(|shown| {
-            matches!(
-                shown.event,
-                Event::TurnCompleted {
-                    state: TurnState::Completed,
-                    ..
-                }
-            )
-        });
-        let thread = thread_of(seen.iter(), self.session.driver());
-        let bodies = thread.order().iter().filter_map(|id| thread.get(id));
-        let answered = bodies
-            .map(|item| &item.body)
-            .skip_while(|body| !matches!(body, Body::User { text, .. } if text == newest))
-            .any(|body| matches!(body, Body::Assistant { text, .. } if !text.is_empty()));
-        completed && answered
+    /// Checks that no card waits for the user once nothing is left to do.
+    pub(super) fn no_card_is_open_at_rest(&self) {
+        let open: Vec<String> = self.cards.borrow().open.keys().cloned().collect();
+        if !open.is_empty() {
+            self.broke("a card is open at rest", open.join(", "));
+        }
     }
 
     /// How many times `text` was written to an agent.

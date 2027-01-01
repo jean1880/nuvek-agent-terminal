@@ -2275,10 +2275,16 @@ impl Inner {
     fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
-        if spawned {
-            self.flush_start_writes(generation, writes);
-        } else {
+        if !spawned {
             self.keep_unsent_prompts(prompts);
+        } else if self.awaits_asking() {
+            *self.starting.borrow_mut() = Some(PendingStart {
+                generation,
+                writes,
+                prompts,
+            });
+        } else {
+            self.flush_start_writes(generation, writes);
         }
     }
 
@@ -2741,6 +2747,9 @@ impl Inner {
         };
         if !self.reported.get() && self.adapter.borrow().handshake_answered() {
             self.mark_up();
+        }
+        if !self.settle_asking(generation) {
+            return;
         }
         self.dispatch_envelopes(generation, envelopes);
     }
@@ -3603,6 +3612,7 @@ impl Inner {
         let _stopping = ScopedFlag::set(&self.stopping);
         let program = self.open.borrow().program.clone();
         crate::claude_probe::note_thinking_refused(&program);
+        let waiting = self.starting.borrow_mut().take().map(|held| held.prompts);
         self.finish_process(code, true, None);
         let id = format!("thinking-unavailable-{}", self.generation.get());
         for env in [
@@ -3625,9 +3635,16 @@ impl Inner {
             self.emit(env.item(id.clone()));
         }
         self.start_process();
+        let mut all_sent = true;
         for sent in prompts {
             if !self.dispatch_in_flight(&sent.text, sent.handoff.clone(), &sent.images) {
+                all_sent = false;
                 self.held_retries.borrow_mut().push_back(sent);
+            }
+        }
+        if all_sent {
+            for queued in waiting.into_iter().flatten() {
+                self.note_unspawned_prompt(queued);
             }
         }
         true
@@ -3920,14 +3937,14 @@ impl Inner {
                         let proc = self.proc.borrow();
                         let mut starting = self.starting.borrow_mut();
                         match (proc.as_ref().filter(|p| p.is_alive()), starting.as_mut()) {
-                            (Some(p), _) => {
+                            (_, Some(pending)) => {
+                                pending.writes.extend(lines);
+                                true
+                            }
+                            (Some(p), None) => {
                                 for line in &lines {
                                     p.write_line(line);
                                 }
-                                true
-                            }
-                            (None, Some(pending)) => {
-                                pending.writes.extend(lines);
                                 true
                             }
                             (None, None) => false,
@@ -4305,11 +4322,8 @@ impl Inner {
         }
     }
 
-    /// Keeps a message written into a start that has not spawned yet.
+    /// Keeps a message written into a start that holds its writes.
     fn note_unspawned_prompt(&self, queued: QueuedPrompt) {
-        if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
-            return;
-        }
         if let Some(pending) = self.starting.borrow_mut().as_mut() {
             pending.prompts.push(queued);
         }

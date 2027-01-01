@@ -447,6 +447,10 @@ pub trait Adapter {
     fn handshake_answered(&self) -> bool {
         false
     }
+    /// Returns why the running process refused the handshake, if it did.
+    fn handshake_refused(&self) -> Option<String> {
+        None
+    }
     /// Returns whether a prompt starts or queues work in the main session.
     fn prompt_starts_turn(&self, _text: &str) -> bool {
         true

@@ -365,6 +365,37 @@ impl Inner {
         }
     }
 
+    /// Returns whether the running process has yet to agree to ask before every command.
+    pub(super) fn awaits_asking(&self) -> bool {
+        self.lock.asks() && !self.adapter.borrow().handshake_answered()
+    }
+
+    /// Sends what waited for the agent to agree to ask, or stops an agent that did not agree.
+    pub(super) fn settle_asking(self: &Rc<Self>, generation: u64) -> bool {
+        if !self.lock.asks() {
+            return true;
+        }
+        let refused = self.adapter.borrow().handshake_refused();
+        if let Some(why) = refused {
+            warn!(%why, "the agent did not agree to ask before every command");
+            self.give_up_on(
+                generation,
+                &format!(
+                    "The system lock could not start, and the agent did not agree to ask before \
+                     every command: {why}."
+                ),
+            );
+            return false;
+        }
+        if !self.awaits_asking() {
+            let held = self.starting.borrow_mut().take();
+            if let Some(held) = held {
+                self.flush_start_writes(held.generation, held.writes);
+            }
+        }
+        true
+    }
+
     /// Spawns a process in the lock, or one that asks before every command if it cannot start.
     pub(super) fn spawn_in_lock(
         self: &Rc<Self>,

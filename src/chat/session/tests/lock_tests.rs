@@ -431,3 +431,90 @@ fn a_thread_without_its_lock_starts_the_program_that_was_checked() {
         session.shutdown(false);
     });
 }
+
+/// Returns an agent that answers `initialize` with `reply` after noting what came before it.
+fn answering(reply: &str) -> String {
+    let script = r#"IFS= read -r first
+id=$(printf '%s' "$first" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+timeout 1 cat > "$D/early.log"
+echo '{"type":"control_response","response":{"request_id":"'$id'",REPLY}}'
+cat > "$D/late.log""#;
+    script.replace("REPLY", reply)
+}
+
+#[test]
+fn a_prompt_waits_until_every_command_asks() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let agent = answering(r#""subtype":"success","response":{}"#);
+        let (session, _seen) = place.start(&agent, Mode::Ask);
+        session.send_prompt("run the tests");
+        assert!(pump_until(ctx, 20, || running(&session)), "never started");
+        let late = place.project.join("late.log");
+        let came = || {
+            lines(late.clone())
+                .iter()
+                .any(|l| l.contains("run the tests"))
+        };
+        assert!(pump_until(ctx, 10, came), "the prompt never arrived");
+        assert!(lines(place.project.join("early.log")).is_empty());
+        assert!(running(&session));
+        session.shutdown(false);
+    });
+}
+
+#[test]
+fn no_prompt_runs_when_the_agent_refuses_to_ask() {
+    in_loop(|ctx| {
+        for reply in [
+            r#""subtype":"error","error":"hooks are switched off""#,
+            r#""subtype":"unknown""#,
+        ] {
+            let place = Place::new();
+            let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+            let (session, seen) = place.start(&answering(reply), Mode::Ask);
+            session.send_prompt("run the tests");
+            assert!(pump_until(ctx, 20, || running(&session)), "never started");
+            let stopped = || !running(&session) && !session.status().alive;
+            assert!(pump_until(ctx, 10, stopped), "it kept running: {reply}");
+            let told = seen.borrow().iter().any(|e| {
+                format!("{:?}", e.event).contains("did not agree to ask before every command")
+            });
+            assert!(told, "{:?}", seen.borrow());
+            pump_until(ctx, 1, || false);
+            for log in ["early.log", "late.log"] {
+                assert!(lines(place.project.join(log)).is_empty(), "{log}: {reply}");
+            }
+            assert_eq!(session.inner.queued_prompts.borrow().len(), 1);
+            assert_eq!(lines(place.project.join("args.log")).len(), 1);
+            session.shutdown(false);
+        }
+    });
+}
+
+#[test]
+fn a_waiting_prompt_is_sent_once_after_a_refused_flag() {
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let refuses = "case \"$*\" in *--thinking-display*) \
+                       echo \"error: unknown option '--thinking-display'\" >&2; exit 1;; esac\n";
+        let accepts = answering(r#""subtype":"success","response":{}"#);
+        crate::claude_probe::note_version("/bin/sh", "2.1.293 (Claude Code)");
+        let (session, _seen) = place.start(&format!("{refuses}{accepts}"), Mode::Ask);
+        session.send_prompt("run the tests");
+        let late = place.project.join("late.log");
+        let came = || {
+            let text = std::fs::read_to_string(&late).unwrap_or_default();
+            text.matches("run the tests").count()
+        };
+        assert!(pump_until(ctx, 20, || came() > 0), "the prompt was lost");
+        pump_until(ctx, 1, || false);
+        assert_eq!(came(), 1);
+        assert_eq!(lines(place.project.join("args.log")).len(), 2);
+        assert!(session.inner.queued_prompts.borrow().is_empty());
+        assert!(session.inner.starting.borrow().is_none());
+        session.shutdown(false);
+    });
+}

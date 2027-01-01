@@ -43,6 +43,7 @@ pub struct ClaudeAdapter {
     counter: u64,
     init_id: Option<String>,
     init_answered: bool,
+    init_refused: Option<String>,
     session_started: bool,
     model: Option<String>,
     turn_open: bool,
@@ -102,6 +103,7 @@ impl ClaudeAdapter {
             counter: 0,
             init_id: None,
             init_answered: false,
+            init_refused: None,
             session_started: false,
             model: None,
             turn_open: false,
@@ -1076,6 +1078,10 @@ impl ClaudeAdapter {
         let body = resp.get("response").cloned();
         let mut out = Vec::new();
 
+        if self.init_id.as_deref() == Some(id) && str_of(resp, "subtype") != Some("success") {
+            let why = str_of(resp, "error").unwrap_or("it gave no reason");
+            self.init_refused = Some(why.to_owned());
+        }
         let mode_set = self.mode_requests.remove(id);
         let model_set = self.model_requests.remove(id);
         if str_of(resp, "subtype") == Some("error") {
@@ -1383,6 +1389,7 @@ impl Adapter for ClaudeAdapter {
         let id = self.next_id("init");
         self.init_id = Some(id.clone());
         self.init_answered = false;
+        self.init_refused = None;
         let matcher = if self.asks_every_command {
             EVERY_COMMAND_TOOL
         } else {
@@ -1395,6 +1402,10 @@ impl Adapter for ClaudeAdapter {
 
     fn handshake_answered(&self) -> bool {
         self.init_answered
+    }
+
+    fn handshake_refused(&self) -> Option<String> {
+        self.init_refused.clone()
     }
 
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError> {
@@ -4417,14 +4428,20 @@ mod tests {
         }
         a.feed(&reply("success", "other-7"));
         assert!(!a.handshake_answered());
+        a.feed(&reply("error", "other-8"));
+        assert_eq!(a.handshake_refused(), None, "another request's error");
         a.feed(&reply("unexpected", "init-1"));
         assert!(!a.handshake_answered(), "an unknown reply is not success");
+        assert!(a.handshake_refused().is_some());
         a.feed(&reply("error", "init-1"));
         assert!(!a.handshake_answered(), "a refused initialize");
+        a.handshake();
+        assert_eq!(a.handshake_refused(), None, "a new process has not refused");
 
         let mut a = ClaudeAdapter::new();
         a.handshake();
         a.feed(&reply("success", "init-1"));
+        assert_eq!(a.handshake_refused(), None);
         assert!(
             a.handshake_answered(),
             "a bare success, with no event of its own"

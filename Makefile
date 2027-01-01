@@ -45,9 +45,11 @@ help:
 	@echo "  make test-ci T=<name>     - Tests matching <name> in a container standing for CI's (docker or podman; CI_IMAGE=$(CI_IMAGE))"
 	@echo "  make ci-clean             - Remove test-ci's image and build volumes"
 	@echo "  make test-stress T=<name> [N=30] - Tests matching <name>, run N times under a display, to prove a flaky test fixed"
-	@echo "  make bench T=<name>       - Benchmarks/measurements matching <name>: optimised build, output shown"
+	@echo "  make test-faults [N=1000] [FROM=1] - A recorded session under faults chosen from N seeds"
+	@echo "  make bench T=<name>       -Benchmarks/measurements matching <name>: optimised build, output shown"
 	@echo "  ARGS='<nextest flags>'    - Extra flags for test, test-display, test-one, test-stress, bench"
 	@echo "  make check                - Everything CI and a release run: lint, all tests, display tests"
+	@echo "  make agent-release AGENT=<claude or codex> - Check its latest release against the adapters"
 	@echo "  make coverage             - Instrumented run, HTML report, fails under COVERAGE_FLOOR ($(COVERAGE_FLOOR)%)"
 	@echo "  make hooks                - Opt in to the pre-commit hook (fmt and clippy)"
 	@echo "  make test-deps            - Install cargo-nextest and cargo-llvm-cov"
@@ -190,9 +192,20 @@ test-stress: $(TEST_HOME)
 	$(DISPLAY_RUN) $(NEXTEST) --retries 0 --no-fail-fast --stress-count $(or $(N),$(STRESS_COUNT)) \
 		--hide-progress-bar --status-level fail --final-status-level fail -E 'test($(T))'
 
+# A recorded session under faults chosen from N seeds, from seed FROM on; prints each failing seed.
+.PHONY: test-faults
+test-faults: $(TEST_HOME)
+	FAULT_SEEDS=$(or $(N),1000) FAULT_FROM=$(or $(FROM),1) $(DISPLAY_RUN) $(NEXTEST) --no-capture \
+		-E 'test(session_keeps_every_rule_under_the_faults_of_each_seed)'
+
 # The QA scripts' own unit tests (package smoke, live-smoke checks): no network, no quota.
 test-qa:
 	python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+# Checks the latest release of AGENT (claude or codex) against the app's adapters.
+.PHONY: agent-release
+agent-release:
+	python3 tests/qa/agent_release.py $(AGENT)
 
 .PHONY: delegation-proof
 DELEGATION_PROOF_ARGS ?= $(PROOF_ARGS)

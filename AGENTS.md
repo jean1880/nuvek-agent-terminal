@@ -1114,7 +1114,12 @@ Architectural mandates, standards, and workflows for this codebase.
   writing trust into the user's file. The user's own file, its servers and the launch's
   `approvalPolicy` and `sandbox` still apply. A project's `.codex/config.toml` (its `model`,
   effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
-  repository. The `-c` form with a dotted `projects."<path>"` key does not work.
+  repository. The `-c` form with a dotted `projects."<path>"` key does not work. On Windows the
+  keys are the two names Codex looks a folder up by (`windows_trust_keys`): lower case,
+  backslashes, plain and `\\?\`; any other spelling loses to the user's own trusted entry. The
+  folder and each one above it are also marked by where they really are (short names, junctions,
+  mapped drives: `codex_real_folders`, read before every launch), and a worker whose folder
+  cannot be resolved there is refused.
 - **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
   untrusted folder and has no setting for it (0.161), so before each process
   `Supervisor::load_project_instructions` reads them off the main thread
@@ -1136,6 +1141,32 @@ Architectural mandates, standards, and workflows for this codebase.
   configuration, and `thread/start` with a writable sandbox then trusts the folder and loads
   them, so a server a worker wrote would run, unsandboxed, before the read-back saw its name.
   The launch takes the names from the layers too and sets each `enabled = false`.
+- **The system lock is a list of what is allowed, and never falls back silently**: with
+  `agent_lock` on (default off, Linux), a local Claude thread the user started runs in bubblewrap
+  with a Landlock and seccomp layer inside (`agent_core::agent_lock`, `agent_kit::agent_lock`,
+  `chat/session/lock.rs`). `prepare` builds the mounts, hidden paths last, from the user's folders
+  and git's own files only; nothing in the project may widen it. The binary's own `--agent-lock`
+  helper checks every writable mount from the inside, then becomes the agent. Package caches are
+  private overlays. Claude's configuration is an empty folder in memory with `CONFIG_SHOWN` in it
+  and copies of the sign-in, settings and state that hold only listed keys; a copy that cannot be
+  made is a failed start. Every repository in the project is read-only, and so is what its
+  effective settings name there (`agent_lock/repository.rs`, with each folder on the way held in
+  place); a name that cannot be closed is a failed start, and commits are made in the Changes
+  panel. The project's `CLAUDE.md`, `CLAUDE.local.md`, `.claude` and `.mcp.json` are closed
+  too, a missing one by an empty folder in the project. Each holder, in any app process, keeps a
+  shared `flock` on the folder, and the last one to let go removes it if it is empty
+  (`agent_lock/names.rs`). A program a locked agent could have changed (`agent_lock/program.rs`) is
+  never started, by the probe, in the lock or asking; a thread that asks starts the very path that
+  was checked. A readable folder is an overlay, not a bind, because a socket in a bind can be
+  connected to; git's folders are binds, so that a commit made outside is seen, and their sockets
+  are hidden. A new path that is writable, a new socket, or a new inherited variable needs a probe
+  that fails in the lock and a control that succeeds outside it (`tests/agent_lock.rs`). When
+  `check` fails, the thread says why, leaves Accept edits, refuses Accept edits and dangerous
+  permissive mode, and every command asks (`Adapter::ask_every_command`). Nothing is written to an
+  asking agent until it has accepted the handshake that registers the asking hook; one that refuses
+  is stopped (`settle_asking`). A locked or asking thread gets no delegation bridge, since a worker
+  would run outside the lock.
+
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
   or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,
@@ -1536,7 +1567,8 @@ Architectural mandates, standards, and workflows for this codebase.
   run". History is sent and kept in whole exchanges. Its conversation is a `0600` file under
   `$XDG_STATE_HOME/agent-terminal/local`, which uninstall removes with the state folder. The
   runner makes itself non-dumpable first thing (`PR_SET_DUMPABLE` 0; it refuses to start
-  otherwise): its `/proc/<pid>/environ` and `mem` are closed to every other process of the user,
+  otherwise, and so always on macOS: `agent_kit::platform` holds each call that differs by
+  system, and one with no safe counterpart refuses there): its `/proc/<pid>/environ` and `mem` are closed to every other process of the user,
   its commands included, and non-root ptrace and core dumps are refused, since it holds the
   server key and the delegation capability. Removing the key variable once read only edits
   libc's copy (so commands do not inherit it); the kernel's copy of the starting environment
@@ -1828,6 +1860,19 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   never a delay or the gap a poll happens to leave; replacing a poll with a wait removes that gap.
   A flaky test is fixed only once it fails on demand (`cargo nextest run -p <crate> <test>
   --stress-count 200`, or `make test-one` again and again for the app) and the fix names why.
+- **A session's clock and agents can be swapped**: a `ChatSession` launches, and times what runs
+  on the main thread, only through its `Surroundings` (`session/surroundings.rs`), so a new timer
+  there asks `surroundings.clock`, never glib. `session/tests/simulator.rs` plays a recorded Claude or Codex
+  session (`crates/agent-core/tests/fixtures/*.ndjson`) as the agent, on a clock the test moves;
+  `replay_tests` prove it starts no process. The git and ripgrep check goes through
+  `surroundings.checker`. Other work off the main thread (Codex's permission check, the agy
+  transcript read, a side process, and the thread read before a switch, `with_thread_handoff`) still
+  takes, and times out on, real time.
+- **A seed chooses what goes wrong** in a simulated session (`fault_tests`) and the order a parent's
+  messages come in (`wake_rules`, `WAKE_SEEDS`); a run that breaks a rule (`simulator/rules.rs`) is
+  printed with its seed and the fewest faults it needs. Never weaken a rule to pass: a known bug's seeds
+  go on a named list with a `known_failure_` test.
+  Only its exact message is let through. For more seeds: `make test-faults N=5000 FROM=1`.
 
 ## 🛠️ Development Workflow
 
@@ -1850,7 +1895,10 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    resource-limited CI because mutants may allocate without bound. Fuzzing (`cargo fuzz`, the
    `fuzz/` crate: a workspace of its own on a dated nightly, targets for `agent-core`'s parsers
    and redaction) likewise runs only in CI (`fuzz.yml`, 2 GiB RSS a run); a new parser of
-   untrusted text gets a target there. Details: `tests/qa/README.md`.
+   untrusted text gets a target there. Details: `tests/qa/README.md`. `cross-platform.yml`
+   links `agent-core` and `agent-kit` with their tests for Apple silicon (cargo-zigbuild, nothing
+   is run), compiles `agent-core` for Windows and runs its tests there under Wine; a test known
+   to fail there carries `#[cfg_attr(windows, ignore = "fails on Windows: …")]` with the reason.
 6. **Installation**: do **NOT** run `make install` on developer/daily-driver
    machines. Deployment is the distribution packages built by the release workflow.
    A manual `make install` shadows the packaged install in PATH, so the machine silently keeps

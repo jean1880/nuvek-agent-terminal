@@ -2979,6 +2979,7 @@ pub(super) struct WorkerRt {
     pub pending_notices: Vec<String>,
     pub startups: u64,
     pub project_instructions: Option<String>,
+    pub real_folders: Vec<String>,
     pub parsed: RefCell<ParsedRow>,
 }
 /// A row's identity and workspace.
@@ -3687,6 +3688,7 @@ impl Supervisor {
             pending_notices: Vec::new(),
             startups: 0,
             project_instructions: None,
+            real_folders: Vec::new(),
             parsed: Default::default(),
         }
     }

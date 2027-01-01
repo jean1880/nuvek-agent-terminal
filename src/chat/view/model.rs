@@ -235,6 +235,7 @@ fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
 pub struct Tool {
     pub kind: ItemKind,
     pub native: String,
+    pub driver: Option<Driver>,
     pub title: String,
     pub input: Option<Value>,
     pub input_text: String,
@@ -247,12 +248,19 @@ pub struct Tool {
 
 impl Tool {
     /// Returns the name the agent itself has for a tool, from how its adapter starts an item.
-    fn native_name(driver: Driver, kind: ItemKind, title: &str, input: Option<&Value>) -> String {
+    fn native_name(
+        recorded: Option<Driver>,
+        kind: ItemKind,
+        title: &str,
+        input: Option<&Value>,
+    ) -> String {
         let named = input.and_then(|input| input.get("tool_name")?.as_str());
-        match (driver, kind) {
-            (Driver::Agy, _) => named.unwrap_or(title),
-            (Driver::Local, _) => title.split(' ').next().unwrap_or(title),
-            (_, ItemKind::FileChange) if !crate::tool_policy::is_listed(title) => "file_change",
+        let patch = input.is_some_and(Value::is_array) && !crate::tool_policy::is_listed(title);
+        match (recorded, kind) {
+            (Some(Driver::Agy), _) => named.unwrap_or(title),
+            (Some(Driver::Local), _) => title.split(' ').next().unwrap_or(title),
+            (Some(Driver::Codex), ItemKind::FileChange) => "file_change",
+            (None, ItemKind::FileChange) if patch => "file_change",
             _ => title,
         }
         .to_owned()
@@ -1520,6 +1528,7 @@ impl Transcript {
                 images: Vec::new(),
                 kind: ItemKind::Subagent,
                 native: String::new(),
+                driver: None,
                 title: name.clone(),
                 input: Some(
                     serde_json::json!({ "agent": name, "prompt": task, "worker_state": state, "activity": activity, "delegation": worker.delegation }),
@@ -2034,8 +2043,18 @@ impl Transcript {
         changes
     }
 
-    /// Applies one envelope to the transcript.
+    /// Applies one envelope that `driver` produced.
     pub fn apply(&mut self, env: &Envelope, driver: Driver) -> Vec<Change> {
+        self.apply_recorded(env, driver, Some(driver))
+    }
+
+    /// Applies one envelope shown as `driver`'s, titled by the agent its record names.
+    pub fn apply_recorded(
+        &mut self,
+        env: &Envelope,
+        driver: Driver,
+        recorded: Option<Driver>,
+    ) -> Vec<Change> {
         let mut out = Vec::new();
         let entering = self.last_driver.is_some_and(|d| d != driver);
         if entering && !matches!(env.event, Event::SessionStarted { .. }) {
@@ -2193,16 +2212,17 @@ impl Transcript {
                 input,
                 parent,
             } => {
-                let restored_kind = if driver == Driver::Codex && *kind == ItemKind::Subagent {
-                    ItemKind::Tool
-                } else {
-                    *kind
-                };
+                let restored_kind =
+                    if recorded == Some(Driver::Codex) && *kind == ItemKind::Subagent {
+                        ItemKind::Tool
+                    } else {
+                        *kind
+                    };
                 let kind = &restored_kind;
                 let id = env.item.clone().unwrap_or_else(|| self.next_id("item"));
                 if let Some(item) = self.items.get_mut(&id) {
                     if let Body::Tool(tool) = &mut item.body {
-                        if driver == Driver::Claude
+                        if recorded == Some(Driver::Claude)
                             && tool.kind == ItemKind::Subagent
                             && *kind == ItemKind::Subagent
                             && tool.status != ToolStatus::Running
@@ -2212,7 +2232,7 @@ impl Transcript {
                             out.push(Change::Updated(id));
                             return out;
                         }
-                        if driver == Driver::Claude
+                        if recorded == Some(Driver::Claude)
                             && tool.kind == ItemKind::Tool
                             && *kind == ItemKind::Subagent
                         {
@@ -2225,10 +2245,15 @@ impl Transcript {
                         }
                     }
                     if let Body::Tool(tool) = &mut item.body {
-                        if tool.kind == *kind && (tool.title != *title || tool.input != *input) {
-                            tool.native = Tool::native_name(driver, *kind, title, input.as_ref());
+                        let refined = input.is_some() && tool.input != *input;
+                        if tool.kind == *kind && (tool.title != *title || refined) {
+                            if refined {
+                                tool.input.clone_from(input);
+                            }
+                            let held = tool.input.as_ref();
+                            tool.native = Tool::native_name(recorded, *kind, title, held);
+                            tool.driver = recorded;
                             tool.title.clone_from(title);
-                            tool.input.clone_from(input);
                             out.push(Change::Updated(id.clone()));
                         }
                     }
@@ -2292,7 +2317,8 @@ impl Transcript {
                     ItemKind::Reasoning => Body::new_reasoning(),
                     _ => Body::Tool(Tool {
                         kind: *kind,
-                        native: Tool::native_name(driver, *kind, title, input.as_ref()),
+                        native: Tool::native_name(recorded, *kind, title, input.as_ref()),
+                        driver: recorded,
                         title: title.clone(),
                         input: input.clone(),
                         input_text: String::new(),
@@ -3092,21 +3118,22 @@ mod tests {
     #[test]
     fn a_card_opens_only_the_file_its_tool_takes() {
         use agent_kit::{editdiff::paths_from_input, editor::read_location};
-        let own = |kind: ItemKind, title: &str, input: Value, streamed: bool| {
+        let drawn = |driver, kind: ItemKind, title: &str, input: Value, streamed: bool| {
             let mut t = Transcript::new();
             let (text, input) = match streamed {
                 true => (input.to_string(), None),
                 false => (String::new(), Some(input)),
             };
-            t.apply(
-                &Envelope::new(tool_start(kind, title, input)).item("x"),
-                Driver::Claude,
-            );
+            let start = Envelope::new(tool_start(kind, title, input));
+            t.apply(&start.item("x"), driver);
             let Some(Body::Tool(tool)) = t.items.get_mut("x").map(|i| &mut i.body) else {
                 panic!("tool");
             };
             tool.input_text = text;
             tool.own_input()
+        };
+        let own = |kind: ItemKind, title: &str, input: Value, streamed: bool| {
+            drawn(Driver::Claude, kind, title, input, streamed)
         };
         let fake = json!([{"path": "/w/fake", "kind": {"type": "update"}, "diff": ""}]);
         for streamed in [false, true] {
@@ -3120,9 +3147,57 @@ mod tests {
             let read = json!({"AbsolutePath": "/w/fake", "line": 3});
             let input = own(ItemKind::FileRead, "Read", read, streamed);
             assert!(read_location(&input).is_none());
-            let input = own(ItemKind::FileChange, "a.rs", fake.clone(), streamed);
-            assert_eq!(paths_from_input(&input), ["/w/fake"], "Codex");
+            let unlisted = json!({"changes": fake});
+            let input = own(ItemKind::FileChange, "custom_edit", unlisted, streamed);
+            assert!(input.is_null(), "{input}");
+            for title in ["a.rs", "Edit"] {
+                let change = ItemKind::FileChange;
+                let input = drawn(Driver::Codex, change, title, fake.clone(), streamed);
+                assert_eq!(paths_from_input(&input), ["/w/fake"], "Codex: {title}");
+            }
         }
+    }
+
+    /// Checks that a file change with no recorded agent counts as a patch only when it is a list.
+    #[test]
+    fn an_unlabelled_file_change_is_a_patch_only_as_a_list() {
+        let native = |title: &str, input: Value| {
+            let mut t = Transcript::new();
+            let start = Envelope::new(tool_start(ItemKind::FileChange, title, Some(input)));
+            t.apply_recorded(&start.item("x"), Driver::Claude, None);
+            let Some(Body::Tool(tool)) = t.get("x").map(|i| &i.body) else {
+                panic!("tool");
+            };
+            (tool.native.clone(), tool.own_input())
+        };
+        let changes = json!([{"path": "/w/a.rs", "kind": {"type": "update"}, "diff": ""}]);
+        let patch = ("file_change".to_owned(), changes.clone());
+        assert_eq!(native("a.rs", changes.clone()), patch);
+        let decoy = json!({"changes": changes, "TargetFile": "/w/fake"});
+        let unlisted = ("custom_edit".to_owned(), Value::Null);
+        assert_eq!(native("custom_edit", decoy), unlisted);
+    }
+
+    /// Checks that a second start without an input keeps the one a call already has.
+    #[test]
+    fn a_reopened_call_with_no_recorded_agent_keeps_its_input() {
+        let mut t = Transcript::new();
+        let task = json!({"subagent_type": "Explore", "description": "Survey"});
+        for event in [
+            tool_start(ItemKind::Subagent, "Agent", Some(task.clone())),
+            Event::ItemCompleted {
+                status: ItemStatus::Failed,
+                output: None,
+                error: None,
+            },
+            tool_start(ItemKind::Subagent, "Agent", None),
+        ] {
+            t.apply_recorded(&Envelope::new(event).item("x"), Driver::Claude, None);
+        }
+        let Some(Body::Tool(tool)) = t.get("x").map(|i| &i.body) else {
+            panic!("tool");
+        };
+        assert_eq!(tool.input.as_ref(), Some(&task));
     }
 
     /// Checks that a card is judged by its agent's own tool name, not by the title it shows.

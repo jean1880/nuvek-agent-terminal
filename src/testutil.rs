@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use gtk4::glib;
 
+pub mod seeds;
+
 /// Captures a synthetic test window when the QA runner requests artefacts.
 pub fn capture_window(window: &gtk4::Window, name: &str) {
     use gtk4::prelude::*;

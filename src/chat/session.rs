@@ -28,16 +28,18 @@ mod agy_transcript;
 mod codex_policy;
 mod delegated;
 mod limit;
+mod lock;
 mod reply_questions;
 mod scheduled;
+mod surroundings;
 
 pub(crate) use limit::OwnTurnOutcome;
+pub(crate) use lock::set_agent_lock_enabled;
 pub(crate) use scheduled::ScheduledOutcome;
+use surroundings::{AgentLink, Surroundings};
 
 use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
-use crate::agent_proc::{
-    run_side, AgentEnv, AgentProcess, ExitWatch, SpawnSpec, StopPhase, AGY_TIMEOUT,
-};
+use crate::agent_proc::{run_side, AgentEnv, ExitWatch, Lock, SpawnSpec, StopPhase, AGY_TIMEOUT};
 use crate::delegation::seam::{
     ChildPolicy, DelegationHooks, DelegationLaunchFacts, GateVerdict, SessionOptions, TurnBoundary,
 };
@@ -182,7 +184,8 @@ struct Inner {
     launched_server: RefCell<Option<agent_core::provider::ModelProvider>>,
     launched_free: Cell<bool>,
     launch_env: RefCell<LaunchEnv>,
-    proc: RefCell<Option<AgentProcess>>,
+    surroundings: Surroundings,
+    proc: RefCell<Option<Box<dyn AgentLink>>>,
     claude_settings: RefCell<std::sync::Arc<crate::always_allow::ClaudeSettings>>,
     live: RefCell<LiveGate>,
     state: RefCell<State>,
@@ -306,6 +309,7 @@ struct Inner {
     remote_needs_terminal: Cell<bool>,
     remote_deny_only: RefCell<HashSet<String>>,
     remote_bypass_told: Cell<bool>,
+    lock: lock::LockState,
 }
 
 /// What a thread on another machine starts its agent with.
@@ -369,6 +373,7 @@ fn remote_spec(remote: &RemoteLaunch, argv: &[String], unset: &[String]) -> Spaw
         env: Vec::new(),
         unset,
         key_file: Default::default(),
+        lock: Lock::Off,
     }
 }
 
@@ -707,6 +712,7 @@ impl ChatSession {
             env,
             SessionOptions::default(),
             Some((remote, listed)),
+            Surroundings::default(),
         )
     }
 
@@ -737,7 +743,18 @@ impl ChatSession {
         env: LaunchEnv,
         opts: SessionOptions,
     ) -> Rc<Self> {
-        Self::build_with(adapter, open, store, thread, sink, env, opts, None)
+        let surroundings = Surroundings::default();
+        Self::build_with(
+            adapter,
+            open,
+            store,
+            thread,
+            sink,
+            env,
+            opts,
+            None,
+            surroundings,
+        )
     }
 
     /// Builds a session, on another machine when `remote` is given.
@@ -751,6 +768,7 @@ impl ChatSession {
         env: LaunchEnv,
         mut opts: SessionOptions,
         remote: Option<(RemoteLaunch, HostCheck)>,
+        surroundings: Surroundings,
     ) -> Rc<Self> {
         let (remote, host_check) = match remote {
             Some((remote, check)) => (Some(remote), Some(check)),
@@ -831,6 +849,7 @@ impl ChatSession {
             launched_server: RefCell::new(None),
             launched_free: Cell::new(false),
             launch_env: RefCell::new(env),
+            surroundings,
             proc: RefCell::new(None),
             claude_settings: RefCell::default(),
             live: RefCell::default(),
@@ -948,6 +967,7 @@ impl ChatSession {
             remote_needs_terminal: Cell::new(false),
             remote_deny_only: RefCell::default(),
             remote_bypass_told: Cell::new(false),
+            lock: lock::LockState::default(),
         });
         *inner.weak_self.borrow_mut() = Some(Rc::downgrade(&inner));
         if remote_refused.is_some() {
@@ -1251,7 +1271,7 @@ impl ChatSession {
             .borrow()
             .as_ref()
             .filter(|p| p.is_alive())
-            .map(AgentProcess::exit_watch)
+            .and_then(|p| p.exit_watch())
     }
 
     /// Returns the safe facts of the last spawned generation.
@@ -1981,7 +2001,13 @@ impl Inner {
         self.set_forced(forced);
         let next = ProcessGeneration(self.process_generation.get() + 1);
         self.abandon_unspawned_binding();
-        let binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
+        let hold = self.plan_hold();
+        let mut binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
+        if hold != lock::Hold::Free && binding.take().is_some() {
+            if let Some(hooks) = &self.hooks {
+                hooks.launch_abandoned(next);
+            }
+        }
         self.bound_generation.set(binding.is_some());
         if binding.is_some() {
             self.unspawned_binding.set(Some(next.0));
@@ -2040,6 +2066,11 @@ impl Inner {
             env,
             unset,
             key_file: Default::default(),
+            lock: if hold == lock::Hold::Locked {
+                Lock::Wanted
+            } else {
+                Lock::Off
+            },
         }
     }
 
@@ -2083,6 +2114,10 @@ impl Inner {
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
     ) {
+        if matches!(spec.lock, Lock::Wanted) {
+            self.spawn_in_lock(generation, spec, writes, prompts);
+            return;
+        }
         if let Some(key) = crate::agent_proc::take_provider_key(&mut spec) {
             self.spawn_with_key_file(generation, spec, key, writes, prompts);
             return;
@@ -2252,13 +2287,25 @@ impl Inner {
     }
 
     /// Sends a held start's writes to its process or queues their messages again.
-    fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
+    fn flush_or_keep(
+        self: &Rc<Self>,
+        generation: u64,
+        writes: Vec<String>,
+        prompts: Vec<QueuedPrompt>,
+    ) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
-        if spawned {
-            self.flush_start_writes(generation, writes);
-        } else {
+        if !spawned {
             self.keep_unsent_prompts(prompts);
+        } else if self.awaits_asking() {
+            *self.starting.borrow_mut() = Some(PendingStart {
+                generation,
+                writes,
+                prompts,
+            });
+            self.limit_asking(generation);
+        } else {
+            self.flush_start_writes(generation, writes);
         }
     }
 
@@ -2325,23 +2372,23 @@ impl Inner {
             Rc::downgrade(self),
             Rc::downgrade(self),
         );
-        let spawned = AgentProcess::spawn(
+        let spawned = self.surroundings.launcher.launch(
             &spec,
-            move |line| {
+            Box::new(move |line| {
                 if let Some(s) = w_out.upgrade() {
                     s.on_line(generation, line, false);
                 }
-            },
-            move |line| {
+            }),
+            Box::new(move |line| {
                 if let Some(s) = w_err.upgrade() {
                     s.on_line(generation, line, true);
                 }
-            },
-            move |code| {
+            }),
+            Box::new(move |code| {
                 if let Some(s) = w_exit.upgrade() {
                     s.on_exit(generation, code);
                 }
-            },
+            }),
         );
         match spawned {
             Ok(proc) => {
@@ -2351,30 +2398,30 @@ impl Inner {
                 *self.launch_facts.borrow_mut() = facts;
                 let (pid, watch) = (proc.pid(), proc.exit_watch());
                 let w_long = Rc::downgrade(self);
-                proc.connect_long_line(move || {
+                proc.connect_long_line(Box::new(move || {
                     if let Some(s) = w_long.upgrade() {
                         s.on_frame_lost(generation);
                     }
-                });
+                }));
                 let w_write = Rc::downgrade(self);
-                proc.connect_write_failure(move |why| {
+                proc.connect_write_failure(Box::new(move |why| {
                     if let Some(s) = w_write.upgrade() {
                         s.on_write_failed(generation, &why);
                     }
-                });
+                }));
                 {
                     let mut watches = self.watches.borrow_mut();
                     watches.retain(|(_, w)| w.phase() != StopPhase::Exited);
-                    watches.push((process_generation, watch.clone()));
+                    watches.extend(watch.clone().map(|w| (process_generation, w)));
                 }
                 let handshake = self.adapter.borrow_mut().handshake();
                 for line in &handshake {
                     proc.write_line(line);
                 }
-                self.look_at_settings(&proc);
+                self.look_at_settings(&*proc);
                 *self.proc.borrow_mut() = Some(proc);
                 self.state.borrow_mut().alive = true;
-                if let Some(hooks) = &self.hooks {
+                if let (Some(hooks), Some(watch)) = (&self.hooks, watch) {
                     hooks.process_started(ProcessGeneration(process_generation), pid, watch);
                 }
             }
@@ -2383,7 +2430,7 @@ impl Inner {
     }
 
     /// Starts a new record of the settings a Claude process has seen, and reads them once.
-    fn look_at_settings(&self, proc: &AgentProcess) {
+    fn look_at_settings(&self, proc: &dyn AgentLink) {
         let given = proc.settings_given();
         let settings = std::sync::Arc::new(crate::always_allow::ClaudeSettings::new(given));
         self.claude_settings.replace(settings.clone());
@@ -2582,9 +2629,9 @@ impl Inner {
             me.finish_agy_read(ticket, record);
         });
         let weak = Rc::downgrade(self);
-        let deadline = self.agy_deadline.get();
+        let late = self.surroundings.clock.wait(self.agy_deadline.get());
         glib::spawn_future_local(async move {
-            glib::timeout_future(deadline).await;
+            late.await;
             let Some(me) = weak.upgrade() else { return };
             if me.agy_job.borrow().as_ref().map(|(t, _)| *t) == Some(ticket) {
                 warn!("the agy transcript read is late; showing the step without it");
@@ -2722,6 +2769,9 @@ impl Inner {
         if !self.reported.get() && self.adapter.borrow().handshake_answered() {
             self.mark_up();
         }
+        if !self.settle_asking(generation) {
+            return;
+        }
         self.dispatch_envelopes(generation, envelopes);
     }
 
@@ -2830,9 +2880,7 @@ impl Inner {
         let check =
             crate::always_allow::HiddenCheck::needed(&action, &workspace, cwd.as_deref(), || {
                 let proc = self.proc.borrow();
-                proc.as_ref()
-                    .map(AgentProcess::environs)
-                    .unwrap_or_default()
+                proc.as_ref().map(|p| p.environs()).unwrap_or_default()
             })?;
         Some(check.said(said))
     }
@@ -2847,9 +2895,9 @@ impl Inner {
             .borrow_mut()
             .insert(request.clone(), ticket);
         let weak = Rc::downgrade(self);
+        let check = self.surroundings.checker.check(check);
         glib::spawn_future_local(async move {
-            let wait = crate::always_allow::HiddenCheck::WAIT;
-            let checked = check.in_background(wait).await;
+            let checked = check.await;
             if let Some(inner) = weak.upgrade() {
                 inner.finish_check(generation, (&request, ticket), env, &checked);
             }
@@ -3124,6 +3172,10 @@ impl Inner {
                 crate::always_allow::Hidden::Checked,
             ),
         };
+        let asks_all = self.lock.asks();
+        if asks_all {
+            self.ask_only.borrow_mut().insert(request.clone());
+        }
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
             && !placeless
@@ -3203,7 +3255,7 @@ impl Inner {
                 });
         let accept_edit = codex_accept_edit || claude_child_accept_edit || local_child_accept_edit;
         let bypass = match &self.child {
-            None => self.state.borrow().mode == Mode::Bypass,
+            None => self.state.borrow().mode == Mode::Bypass && !asks_all,
             Some(child) => child.gate.root_bypass(),
         };
         let bridge = self.bound_generation.get()
@@ -3262,9 +3314,9 @@ impl Inner {
             return;
         };
         let weak = Rc::downgrade(self);
-        let deadline = self.approval_deadline.get();
+        let deadline = self.surroundings.clock.wait(self.approval_deadline.get());
         glib::spawn_future_local(async move {
-            glib::timeout_future(deadline).await;
+            deadline.await;
             if let Some(inner) = weak.upgrade() {
                 inner.expire_approval(&request);
             }
@@ -3548,8 +3600,9 @@ impl Inner {
             ),
         });
         let weak = Rc::downgrade(self);
+        let pause = self.surroundings.clock.wait(Duration::from_secs(delay));
         glib::spawn_future_local(async move {
-            glib::timeout_future(Duration::from_secs(delay)).await;
+            pause.await;
             let Some(inner) = weak.upgrade() else { return };
             if inner.generation.get() == generation
                 && inner.startable_now()
@@ -3579,6 +3632,7 @@ impl Inner {
         let _stopping = ScopedFlag::set(&self.stopping);
         let program = self.open.borrow().program.clone();
         crate::claude_probe::note_thinking_refused(&program);
+        let waiting = self.starting.borrow_mut().take().map(|held| held.prompts);
         self.finish_process(code, true, None);
         let id = format!("thinking-unavailable-{}", self.generation.get());
         for env in [
@@ -3601,9 +3655,16 @@ impl Inner {
             self.emit(env.item(id.clone()));
         }
         self.start_process();
+        let mut all_sent = true;
         for sent in prompts {
             if !self.dispatch_in_flight(&sent.text, sent.handoff.clone(), &sent.images) {
+                all_sent = false;
                 self.held_retries.borrow_mut().push_back(sent);
+            }
+        }
+        if all_sent {
+            for queued in waiting.into_iter().flatten() {
+                self.note_unspawned_prompt(queued);
             }
         }
         true
@@ -3896,14 +3957,14 @@ impl Inner {
                         let proc = self.proc.borrow();
                         let mut starting = self.starting.borrow_mut();
                         match (proc.as_ref().filter(|p| p.is_alive()), starting.as_mut()) {
-                            (Some(p), _) => {
+                            (_, Some(pending)) => {
+                                pending.writes.extend(lines);
+                                true
+                            }
+                            (Some(p), None) => {
                                 for line in &lines {
                                     p.write_line(line);
                                 }
-                                true
-                            }
-                            (None, Some(pending)) => {
-                                pending.writes.extend(lines);
                                 true
                             }
                             (None, None) => false,
@@ -3950,8 +4011,9 @@ impl Inner {
                     let generation = self.generation.get();
                     let process_generation = self.process_generation.get();
                     let epoch = self.adapter_epoch.get();
+                    let wake = self.surroundings.clock.wait(after);
                     glib::spawn_future_local(async move {
-                        glib::timeout_future(after).await;
+                        wake.await;
                         let Some(inner) = weak.upgrade() else { return };
                         if inner.generation.get() != generation
                             || inner.process_generation.get() != process_generation
@@ -4281,11 +4343,8 @@ impl Inner {
         }
     }
 
-    /// Keeps a message written into a start that has not spawned yet.
+    /// Keeps a message written into a start that holds its writes.
     fn note_unspawned_prompt(&self, queued: QueuedPrompt) {
-        if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
-            return;
-        }
         if let Some(pending) = self.starting.borrow_mut().as_mut() {
             pending.prompts.push(queued);
         }
@@ -4817,6 +4876,11 @@ impl Inner {
             self.refuse_mode(REMOTE_NO_BYPASS, true);
             return;
         }
+        let asks_all = self.lock.asks() && self.state.borrow().alive;
+        if asks_all && !matches!(mode, Mode::Ask | Mode::Plan) {
+            self.refuse_mode(lock::ASKS_REFUSES_MODE, true);
+            return;
+        }
         if let Some(child) = &self.child {
             if !mode_within(mode, child.mode) {
                 self.refuse_mode(
@@ -4936,11 +5000,14 @@ impl Inner {
                 .borrow_mut()
                 .insert(id.clone(), Some(reply));
             let (weak, id) = (Rc::downgrade(self), id.clone());
-            glib::timeout_add_local_once(REPLY_WAITS, move || {
+            let give_up = move || {
                 if let Some(inner) = weak.upgrade() {
                     inner.give_up_control(&id);
                 }
-            });
+            };
+            self.surroundings
+                .clock
+                .call_after(REPLY_WAITS, Box::new(give_up));
         }
         let result = self.adapter.borrow_mut().encode(Command::Control {
             id: id.clone(),
@@ -7074,9 +7141,15 @@ pub(crate) mod tests {
     mod capacity_tests;
     mod continuation_tests;
     mod delegated_tests;
+    mod fault_tests;
+    mod faults;
     mod handoff_tests;
+    #[cfg(target_os = "linux")]
+    mod lock_tests;
     mod remote_tests;
+    mod replay_tests;
     mod scheduled_tests;
+    mod simulator;
     mod switch_tests;
     mod teardown_tests;
 

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod agent_lock;
 pub mod attachments;
 pub mod codex_docs;
 pub mod commit;
@@ -26,6 +28,7 @@ pub mod merge;
 pub mod native;
 pub mod ownership;
 pub mod paths;
+mod platform;
 pub mod provider_key;
 pub mod provider_models;
 pub mod remote;

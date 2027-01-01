@@ -217,6 +217,7 @@ pub struct CodexAdapter {
     child_sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
     share_child_mcp: Option<String>,
     project_instructions: Option<String>,
+    real_folders: Vec<String>,
     inherits_mcp: bool,
 }
 
@@ -281,6 +282,7 @@ impl CodexAdapter {
             child_sandbox: None,
             share_child_mcp: None,
             project_instructions: None,
+            real_folders: Vec::new(),
             inherits_mcp: false,
         }
     }
@@ -2416,7 +2418,7 @@ impl Adapter for CodexAdapter {
             argv.extend(
                 ["--disable", "multi_agent", "--disable", "multi_agent_v2"].map(str::to_owned),
             );
-            if let Some(projects) = codex_distrust_override(&session.cwd) {
+            if let Some(projects) = codex_distrust_override(&session.cwd, &self.real_folders) {
                 argv.extend(["-c".to_owned(), projects]);
             }
         }
@@ -2992,6 +2994,10 @@ impl Adapter for CodexAdapter {
 
     fn set_project_instructions(&mut self, text: Option<String>) {
         self.project_instructions = text;
+    }
+
+    fn set_real_folders(&mut self, folders: Vec<String>) {
+        self.real_folders = folders;
     }
 
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
@@ -4146,6 +4152,8 @@ mod tests {
         } else {
             "/work/repo"
         };
+        let real = vec![r"\\?\D:\real\repo".to_owned()];
+        child.set_real_folders(real.clone());
         let argv = child.argv(&OpenSession {
             cwd: cwd.into(),
             ..session(Mode::Ask, None)
@@ -4156,7 +4164,7 @@ mod tests {
             "--disable".into(),
             "multi_agent_v2".into(),
             "-c".into(),
-            codex_distrust_override(cwd).expect("an absolute folder"),
+            codex_distrust_override(cwd, &real).expect("an absolute folder"),
             "app-server".into()
         ]));
         let profile = OpenSession {
@@ -7830,7 +7838,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "fails on Windows: permission paths are / paths")]
+    #[cfg_attr(
+        windows,
+        ignore = "fails on Windows: permission cards drop the drive letter"
+    )]
     fn a_permission_request_is_a_card_whose_grant_is_what_it_shows() {
         let asked = json!({
             "fileSystem": {
@@ -8229,7 +8240,10 @@ mod tests {
 
     /// Checks that the session sends a granted path by where it really leads.
     #[test]
-    #[cfg_attr(windows, ignore = "fails on Windows: permission paths are / paths")]
+    #[cfg_attr(
+        windows,
+        ignore = "fails on Windows: permission cards drop the drive letter"
+    )]
     fn an_allow_can_name_a_granted_path_by_where_it_leads() {
         let mut a = in_turn();
         let (request, ..) = card(&a.feed(&permissions_frame(

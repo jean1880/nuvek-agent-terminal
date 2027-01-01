@@ -1116,7 +1116,10 @@ Architectural mandates, standards, and workflows for this codebase.
   effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
   repository. The `-c` form with a dotted `projects."<path>"` key does not work. On Windows the
   keys are the two names Codex looks a folder up by (`windows_trust_keys`): lower case,
-  backslashes, plain and `\\?\`; any other spelling loses to the user's own trusted entry.
+  backslashes, plain and `\\?\`; any other spelling loses to the user's own trusted entry. The
+  folder and each one above it are also marked by where they really are (short names, junctions,
+  mapped drives: `codex_real_folders`, read before every launch), and a worker whose folder
+  cannot be resolved there is refused.
 - **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
   untrusted folder and has no setting for it (0.161), so before each process
   `Supervisor::load_project_instructions` reads them off the main thread

@@ -249,6 +249,7 @@ impl Supervisor {
             fresh_readback()?;
             session.share_child_mcp(self.codex_mcp_folder(&spec));
             session.set_project_instructions(self.project_instructions(worker));
+            session.set_real_folders(self.real_folders(worker));
             session.rebind_start();
             let notices = self
                 .state
@@ -718,6 +719,37 @@ impl Supervisor {
             .and_then(|w| w.project_instructions.clone())
     }
 
+    /// What [`Supervisor::resolve_codex_folder`] read for this worker's next process.
+    fn real_folders(&self, worker: &WorkerId) -> Vec<String> {
+        self.state
+            .borrow()
+            .workers
+            .get(worker)
+            .map(|w| w.real_folders.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reads where a Codex worker's folder really is, or refuses the launch.
+    async fn resolve_codex_folder(&self, spec: &ChildSpec) -> Result<(), ToolError> {
+        if spec.driver != Driver::Codex {
+            return Ok(());
+        }
+        let cwd = spec.cwd.to_string_lossy().into_owned();
+        let read = gtk4::gio::spawn_blocking(move || {
+            agent_core::delegation::launch::codex_real_folders(&cwd, cfg!(windows), |folder| {
+                let real = std::fs::canonicalize(folder).ok()?;
+                real.to_str().map(str::to_owned)
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err("the worker's folder could not be read".to_owned()));
+        let folders = read.map_err(|why| error(ErrorCode::UnsupportedWorkspace, &why))?;
+        if let Some(w) = self.state.borrow_mut().workers.get_mut(&spec.worker) {
+            w.real_folders = folders;
+        }
+        Ok(())
+    }
+
     /// The supervisor's record of the worktree a worker runs in.
     fn lease_holding(&self, spec: &ChildSpec) -> Option<super::workspace::WorktreeLease> {
         spec.lease.clone().or_else(|| {
@@ -795,6 +827,7 @@ impl Supervisor {
                     )
                 })??;
         }
+        self.resolve_codex_folder(spec).await?;
         if spec.driver == Driver::Agy {
             self.recheck_agy(&spec.worker).await?;
         }
@@ -970,6 +1003,7 @@ impl Supervisor {
         session.set_delegation_worker(worker.clone());
         session.share_child_mcp(self.codex_mcp_folder(spec));
         session.set_project_instructions(self.project_instructions(&spec.worker));
+        session.set_real_folders(self.real_folders(&spec.worker));
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);
         let notices = if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {

@@ -681,10 +681,51 @@ fn windows_trust_keys(cwd: &str) -> Option<Vec<String>> {
     )
 }
 
+/// Where a Codex child's folder and every folder above it really are, on Windows.
+pub fn codex_real_folders(
+    cwd: &str,
+    windows: bool,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    if !windows {
+        return Ok(Vec::new());
+    }
+    if windows_trust_keys(cwd).is_none() {
+        return Err(format!("{cwd} is not an absolute folder"));
+    }
+    let slashes = ['\\', '/'];
+    std::iter::successors(Some(cwd), |folder| {
+        let folder = folder.trim_end_matches(slashes);
+        folder.rfind(slashes).map(|at| &folder[..=at])
+    })
+    .take_while(|folder| windows_trust_keys(folder).is_some())
+    .map(|folder| {
+        resolve(folder)
+            .filter(|real| windows_trust_keys(real).is_some())
+            .ok_or_else(|| {
+                format!("where {folder} really is could not be read, so Codex might trust it")
+            })
+    })
+    .collect()
+}
+
+/// The names of a folder, of where it really is, and of every folder above either.
+fn windows_distrusted(cwd: &str, real: &[String]) -> Option<Vec<String>> {
+    let mut names = windows_trust_keys(cwd)?;
+    for folder in real {
+        for name in windows_trust_keys(folder)? {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Some(names)
+}
+
 /// The `-c` value that has a Codex child load no project configuration.
-pub fn codex_distrust_override(cwd: &str) -> Option<String> {
+pub fn codex_distrust_override(cwd: &str, real: &[String]) -> Option<String> {
     let folders: Vec<String> = if cfg!(windows) {
-        windows_trust_keys(cwd)?
+        windows_distrusted(cwd, real)?
     } else {
         std::path::Path::new(cwd)
             .is_absolute()
@@ -2228,10 +2269,10 @@ mod tests {
                  \"/a\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}",
             )
         };
-        assert_eq!(codex_distrust_override(cwd).as_deref(), Some(expected));
+        assert_eq!(codex_distrust_override(cwd, &[]).as_deref(), Some(expected));
         for not_absolute in ["", "relative/folder"] {
             assert_eq!(
-                codex_distrust_override(not_absolute),
+                codex_distrust_override(not_absolute, &[]),
                 None,
                 "{not_absolute}"
             );
@@ -2286,6 +2327,92 @@ mod tests {
                 "{cwd}"
             );
         }
+    }
+
+    /// Returns the names a child in `cwd` distrusts when the disk answers as `disk` says.
+    fn distrusted_on(cwd: &str, disk: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        let real = codex_real_folders(cwd, true, |folder| {
+            disk.iter()
+                .find(|(given, _)| *given == folder)
+                .map(|(_, real)| (*real).to_owned())
+        })?;
+        Ok(windows_distrusted(cwd, &real).expect("absolute folders"))
+    }
+
+    #[test]
+    fn a_short_name_is_distrusted_by_its_long_name_too() {
+        let names = distrusted_on(
+            r"C:\PROGRA~1\repo",
+            &[
+                (r"C:\PROGRA~1\repo", r"\\?\C:\Program Files\repo"),
+                (r"C:\PROGRA~1\", r"\\?\C:\Program Files"),
+                (r"C:\", r"\\?\C:\"),
+            ],
+        )
+        .expect("resolved");
+        for name in [
+            r"c:\progra~1\repo",
+            r"c:\progra~1",
+            r"c:\program files\repo",
+            r"\\?\c:\program files\repo",
+            r"c:\program files",
+            r"c:\",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+        let unique: BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn a_mapped_drive_and_a_junction_above_the_folder_are_distrusted_where_they_lead() {
+        let names = distrusted_on(
+            "Z:/link/repo",
+            &[
+                ("Z:/link/repo", r"\\?\D:\deep\repo"),
+                ("Z:/link/", r"\\?\E:\other"),
+                ("Z:/", r"\\?\UNC\nas\team\"),
+            ],
+        )
+        .expect("resolved");
+        for name in [
+            r"z:\link\repo",
+            r"d:\deep\repo",
+            r"d:\deep",
+            r"e:\other",
+            r"\\?\unc\nas\team\",
+            r"\\nas\team\",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_resolved_is_refused_on_windows_only() {
+        for disk in [
+            &[][..],
+            &[(r"C:\a", r"\\?\C:\a")],
+            &[(r"C:\a", "odd"), (r"C:\", r"C:\")],
+        ] {
+            let why = distrusted_on(r"C:\a", disk).expect_err("unresolved");
+            assert!(why.contains("Codex might trust it"), "{why}");
+        }
+        assert!(codex_real_folders("relative", true, |f| Some(f.to_owned())).is_err());
+        assert_eq!(codex_real_folders("/a/b", false, |_| None), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn every_folder_above_a_share_is_resolved_up_to_the_share() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        codex_real_folders(r"\\nas\team\x\y", true, |folder| {
+            asked.borrow_mut().push(folder.to_owned());
+            Some(folder.to_owned())
+        })
+        .expect("resolved");
+        assert_eq!(
+            *asked.borrow(),
+            [r"\\nas\team\x\y", r"\\nas\team\x\", r"\\nas\team\"]
+        );
     }
 
     #[test]

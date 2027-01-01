@@ -127,6 +127,11 @@ impl ChatSession {
             .set_project_instructions(text);
     }
 
+    /// Where the next process's folder and the folders above it really are.
+    pub(crate) fn set_real_folders(&self, folders: Vec<String>) {
+        self.inner.adapter.borrow_mut().set_real_folders(folders);
+    }
+
     /// Stops the process for a rebind and returns that generation's watch.
     pub(crate) fn rebind_stop(&self) -> Option<ExitWatch> {
         self.inner.rebinding.set(true);

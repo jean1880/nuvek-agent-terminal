@@ -284,13 +284,12 @@ fn fit_height(
     }
 }
 
-/// Re-fits the bin once a frame has given the strip its new style, `afresh` without its steady height.
+/// Measures the strip afresh and re-fits the bin, once a frame has given the strip its new style.
 fn fit_height_once_styled(
     bin: &adw::BreakpointBin,
     root: &gtk4::Box,
     pending_mode: &gtk4::Label,
     steady_height: &Rc<Cell<i32>>,
-    afresh: bool,
 ) {
     let (root, pending_mode) = (root.downgrade(), pending_mode.downgrade());
     let steady_height = steady_height.clone();
@@ -300,9 +299,7 @@ fn fit_height_once_styled(
             return gtk4::glib::ControlFlow::Continue;
         }
         if let (Some(root), Some(pending_mode)) = (root.upgrade(), pending_mode.upgrade()) {
-            if afresh {
-                steady_height.set(0);
-            }
+            steady_height.set(0);
             fit_height(bin, &root, &pending_mode, &steady_height);
         }
         gtk4::glib::ControlFlow::Break
@@ -484,15 +481,17 @@ impl Header {
         bin.set_child(Some(&root));
         bin.set_width_request(MIN_WIDTH);
         let steady_height = Rc::new(Cell::new(0));
-        bin.connect_current_breakpoint_notify({
+        let refit = {
             let (root, pending_mode) = (root.downgrade(), pending_mode.downgrade());
             let steady_height = steady_height.clone();
-            move |bin| {
+            move |bin: &adw::BreakpointBin| {
                 if let (Some(root), Some(pending_mode)) = (root.upgrade(), pending_mode.upgrade()) {
-                    fit_height_once_styled(bin, &root, &pending_mode, &steady_height, false);
+                    fit_height_once_styled(bin, &root, &pending_mode, &steady_height);
                 }
             }
-        });
+        };
+        bin.connect_current_breakpoint_notify(refit.clone());
+        bin.connect_map(refit);
         let breakpoint = |below: f64| {
             let b = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
                 adw::BreakpointConditionLengthType::MaxWidth,
@@ -733,7 +732,6 @@ impl Header {
             &self.root,
             &self.pending_mode,
             &self.steady_height,
-            true,
         );
     }
 

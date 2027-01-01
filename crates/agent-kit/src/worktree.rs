@@ -231,7 +231,7 @@ pub fn has_uncommitted(path: &Path) -> Result<bool, String> {
     let status = git_raw(
         path,
         ["status", "--porcelain", "--untracked-files=normal"],
-        &[],
+        &[("PATH", crate::git::absolute_path())],
         QUERY_TIMEOUT_SECS,
     )?;
     Ok(!status.is_empty())

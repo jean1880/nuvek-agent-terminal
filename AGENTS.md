@@ -783,14 +783,20 @@ Architectural mandates, standards, and workflows for this codebase.
   in bubblewrap (`confine.rs`): no network, no environment, no host process, an empty home, the
   system and the folders the user names read-only, the scratch tree alone writable. A named folder
   is refused when it is or holds the home folder, when it is, holds or lies in a folder of
-  credentials, an agent's settings or `/run`, and when a socket lies directly in it. Without a
+  credentials, an agent's settings or `/run`, and when a socket lies directly in it (not when one
+  lies deeper, which the reference tells the user). Without a
   bubblewrap that starts, the queue stops and tests nothing. A branch can still weaken the tests
   it is judged by, and use the processor, memory and disk until the time limit. The collecting
   branch is checked again before it moves: never the default branch (nor `main` or `master`, nor
   any branch when git cannot tell which is the default), a symbolic ref, or one checked out,
   rebased or bisected anywhere (each HEAD followed through every symbolic ref), nor one with a
   second name, which git would let be checked out. While it moves, the queue claims it with a
-  linked worktree of its own (`claim.rs`), so git refuses to check it out. A checkout git let
+  linked worktree of its own (`claim.rs`), so git refuses to check it out. A claim is known by the
+  mark the queue writes in it and by the place it names, never by its name: a user's worktree
+  called like one is a checkout as any other. Git is found once, in the absolute folders of `PATH`
+  (`git::host_git`), because a relative one would be looked up among a branch's files, and the
+  queue's git calls end with the app (`exec::die_with_app`), so none moves a branch after
+  `recover` ended the claim. A checkout git let
   through before the claim is waited for: the branch moves only when, half a second after the
   claim, no checkout has it out, holds an `index.lock` or `HEAD.lock`, or has a fresh index. A move
   is never undone, and no lock is ever deleted, only named. What remains is a checkout that stalls

@@ -894,7 +894,9 @@ The first branch of a project opens **Merge Queue Settings**:
   type here, never one read from the repository.
 - **Time limit**: how many minutes the tests of one branch may run.
 - **Folders the tests may read**: for toolchains or caches in your home folder, which the tests
-  cannot see otherwise.
+  cannot see otherwise. A folder with a socket directly in it is refused, because tests could
+  talk to the program behind it even though they cannot write. Sockets deeper inside are not
+  looked for: do not name a folder that holds one, such as a Docker socket, at any depth.
 
 The tests run in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap),
 without network access: tests that need the network, Git LFS files or submodules will fail.
@@ -914,9 +916,10 @@ The collecting branch moves only after the tests pass, and never while it is che
 that checkout to another branch, then start the queue again. For the moment it moves, the queue
 holds it in a worktree entry of its own, so git refuses to check it out ("already used by
 worktree"). If git is at work in a checkout, the queue waits for up to a minute, then stops and
-names the lock file it found; it deletes no lock itself. One gap remains: a checkout already under
-way that stalls for more than half a second just before or just after it holds `index.lock` can
-end up with the files of the commit before. The queue runs no hooks, and deletes no branch and no
+names the lock file it found; it deletes no lock itself. One gap remains: when you check out the
+collecting branch just before it moves, and that checkout stalls for more than half a second
+before it takes `index.lock` or after it lets go of it, the queue cannot see it. The checkout then
+ends up on the new commit with the files of the one before. The queue runs no hooks, and deletes no branch and no
 worktree of yours.
 
 ### Messages from sub-agents

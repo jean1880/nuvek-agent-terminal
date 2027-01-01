@@ -48,6 +48,28 @@ pub fn run_command_capped(
     run_capped(cmd, name, timeout_secs, false, cap, None)
 }
 
+/// Has a command told to end when the thread that starts it does, as when the app is killed.
+pub(crate) fn die_with_app(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+        let tie = move || {
+            let signal = libc::SIGTERM as libc::c_ulong;
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if unsafe { libc::getppid() } != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        };
+        unsafe { cmd.pre_exec(tie) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 fn run(
     cmd: std::process::Command,
     name: &str,

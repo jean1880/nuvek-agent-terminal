@@ -2,6 +2,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const NAME: &str = "agent-terminal-merge-queue-";
+const MARK: &str = "agent-terminal-claim";
+const MARKED: &str = "made by a merge queue\n";
 
 /// A linked worktree of the queue's own that has a branch out, so git refuses it to every other.
 #[derive(Debug)]
@@ -23,10 +25,24 @@ fn remove(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Returns whether the worktree settings folder `dir` is some queue's claim.
+/// Returns the place that a claim in `dir` names as its worktree: inside its own settings folder, where git makes none.
+fn own_place(dir: &Path) -> String {
+    format!("{}/.git\n", dir.display())
+}
+
+/// Returns whether a queue made the worktree settings folder `dir`, whatever its name.
 pub(super) fn is_claim(dir: &Path) -> bool {
-    dir.file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with(NAME))
+    let holds = |file: &str, body: &str| {
+        std::fs::read(dir.join(file)).is_ok_and(|held| held == body.as_bytes())
+    };
+    holds(MARK, MARKED) && holds("gitdir", &own_place(dir))
+}
+
+fn write_through(file: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(file)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()
 }
 
 /// Ends a queue's claim, also one that a crash left behind.
@@ -39,6 +55,13 @@ pub(super) fn release(git_dir: &Path, queue: &str) -> Result<(), String> {
         )
     };
     remove(&apart).map_err(failed)?;
+    if std::fs::symlink_metadata(&held).is_ok() && !is_claim(&held) {
+        return Err(format!(
+            "{} is in the way of the merge queue, which did not make it. Remove that worktree \
+             first.",
+            held.display()
+        ));
+    }
     match std::fs::rename(&held, &apart) {
         Ok(()) => remove(&apart).map_err(failed),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -57,9 +80,10 @@ impl Claim {
                 ("HEAD", format!("ref: refs/heads/{branch}\n")),
                 ("commondir", "../..\n".to_owned()),
                 ("locked", "held for a moment by a merge queue\n".to_owned()),
-                ("gitdir", format!("{}/.git\n", held.display())),
+                ("gitdir", own_place(&held)),
+                (MARK, MARKED.to_owned()),
             ] {
-                std::fs::write(apart.join(file), body)?;
+                write_through(&apart.join(file), &body)?;
             }
             std::fs::create_dir_all(git_dir.join("worktrees"))?;
             std::fs::rename(&apart, &held)

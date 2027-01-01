@@ -697,12 +697,158 @@ fn a_collecting_branch_with_a_second_name_is_refused() {
 
 const KILLED_IN: &str = "AGENT_TERMINAL_TEST_QUEUE";
 
+/// Runs the one unfinished queue of the fixture in `root`.
+fn run_what_is_left(root: &Path) {
+    let store = Store::open(&root.join("store/threads.db")).unwrap();
+    let queue = store.unfinished_merge_queues().unwrap().remove(0);
+    let _ = Runner {
+        store: &store,
+        scratch_root: &root.join("scratch"),
+        sandbox: Sandbox::Open,
+        cancel: &AtomicBool::new(false),
+        on_step: &|_, _| {},
+    }
+    .run(&queue.id);
+}
+
+impl Fixture {
+    /// Starts the test `name` in a process of its own, with a folder put before its search path.
+    fn in_a_process(&self, name: &str, first_in_path: Option<&Path>) -> std::process::Child {
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = first_in_path.map(Path::to_path_buf).into_iter();
+        let path = std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("merge_queue::tests::{name}")])
+            .env(KILLED_IN, &self.root)
+            .env("TMPDIR", &self.root)
+            .env("PATH", path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+}
+
+/// Returns the git that the tests themselves use.
+fn real_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_absolute() && git.is_file())
+        .unwrap()
+}
+
+/// Writes a program that runs `script` and then the real git.
+fn fake_git(at: &Path, script: &str) {
+    let body = format!(
+        "#!/bin/sh\n{script}\nexec {} \"$@\"\n",
+        real_git().display()
+    );
+    fs::write(at, body).unwrap();
+    fs::set_permissions(at, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_git_held_up_while_it_moves_the_branch_dies_with_the_queue() {
+    if let Ok(root) = std::env::var(KILLED_IN) {
+        run_what_is_left(Path::new(&root));
+        return;
+    }
+    let Some(f) = fixture(GOOD) else { return };
+    f.branch("one", &[("one.txt", "1\n")]);
+    let id = f.join("one");
+    let start = f.tip("sprint");
+    let bin = f.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let root = f.root.display();
+    let hold = format!(
+        "case \" $* \" in *' update-ref '*)
+             touch '{root}/held'
+             until test -e '{root}/go'; do sleep 0.05; done
+             touch '{root}/resumed';;
+         esac"
+    );
+    fake_git(&bin.join("git"), &hold);
+    let name = "a_git_held_up_while_it_moves_the_branch_dies_with_the_queue";
+    let mut child = f.in_a_process(name, Some(&bin));
+    let held = appears(&f.root.join("held"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(held, "the queue never came to move the branch");
+    assert!(f.claim().exists());
+    recover(&f.root.join("scratch"), &f.queue).unwrap();
+    assert!(!f.claim().exists());
+
+    std::thread::sleep(Duration::from_millis(200));
+    fs::write(f.root.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!f.root.join("resumed").exists(), "git outlived the queue");
+    assert_eq!(f.tip("sprint"), start);
+    assert_eq!(f.run(), Ok(RunEnd::Empty));
+    assert_eq!(f.entry(id).state, MergeState::Merged);
+}
+
+#[test]
+fn a_program_named_git_in_a_queued_branch_never_runs() {
+    if let Ok(root) = std::env::var(KILLED_IN) {
+        run_what_is_left(Path::new(&root));
+        return;
+    }
+    let Some(f) = fixture(GOOD) else { return };
+    let (ran, body) = (f.root.join("ran"), f.root.join("body"));
+    fake_git(&body, &format!("touch '{}'", ran.display()));
+    f.branch("one", &[("git", &fs::read_to_string(&body).unwrap())]);
+    fs::write(&body, "x".repeat(5000)).unwrap();
+    let too_long = sh(&f.main, &["hash-object", "-w", body.to_str().unwrap()]);
+    let wt = f.root.join("wt");
+    sh(
+        &f.main,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "one"],
+    );
+    let link = format!("120000,{too_long},z");
+    sh(&wt, &["update-index", "--add", "--cacheinfo", &link]);
+    sh(&wt, &["commit", "-q", "-m", "a link no folder can hold"]);
+    let id = f.join("one");
+    let name = "a_program_named_git_in_a_queued_branch_never_runs";
+    let mut child = f.in_a_process(name, Some(Path::new(".")));
+    assert!(child.wait().unwrap().success());
+    assert_eq!(f.entry(id).state, MergeState::Unmergeable);
+    assert!(!ran.exists(), "the branch's own git ran");
+}
+
+#[test]
+fn a_users_worktree_named_like_a_claim_keeps_its_branch_from_moving() {
+    for name in ["review".to_owned(), String::new()] {
+        let Some(f) = fixture(GOOD) else { return };
+        f.branch("one", &[("one.txt", "1\n")]);
+        let id = f.join("one");
+        let start = f.tip("sprint");
+        let own = name.is_empty();
+        let name = if own { f.queue.id.clone() } else { name };
+        let wt = f.linked(&format!("agent-terminal-merge-queue-{name}"));
+        sh(&wt, &["worktree", "lock", "--reason", "mine", "."]);
+        sh(&wt, &["switch", "-q", "sprint"]);
+        let why = f.run().unwrap_err();
+        let said = if own {
+            "in the way"
+        } else {
+            "sprint is checked out"
+        };
+        assert!(why.contains(said), "{why}");
+        assert!(wt.join(".git").exists() && sh(&wt, &["rev-parse", "HEAD"]) == start);
+        assert_eq!(f.tip("sprint"), start);
+        assert_eq!(f.entry(id).state, MergeState::Queued);
+        assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+        sh(&wt, &["switch", "-q", "--detach"]);
+        if !own {
+            assert_eq!(f.run(), Ok(RunEnd::Empty));
+            assert_eq!(f.merges(), 1);
+        }
+    }
+}
+
 #[test]
 fn a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart() {
     if let Ok(root) = std::env::var(KILLED_IN) {
         let root = PathBuf::from(root);
-        let store = Store::open(&root.join("store/threads.db")).unwrap();
-        let queue = store.unfinished_merge_queues().unwrap().remove(0);
         let when = if root.join("before").exists() {
             &repo::BEFORE_MOVE
         } else {
@@ -713,14 +859,7 @@ fn a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart() {
             fs::write(&mark, "").unwrap();
             std::thread::sleep(Duration::from_secs(60));
         });
-        let _ = Runner {
-            store: &store,
-            scratch_root: &root.join("scratch"),
-            sandbox: Sandbox::Open,
-            cancel: &AtomicBool::new(false),
-            on_step: &|_, _| {},
-        }
-        .run(&queue.id);
+        run_what_is_left(&root);
         return;
     }
     for before in [true, false] {
@@ -731,15 +870,8 @@ fn a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart() {
         if before {
             fs::write(f.root.join("before"), "").unwrap();
         }
-        let name = "merge_queue::tests::\
-                    a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart";
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env(KILLED_IN, &f.root)
-            .env("TMPDIR", &f.root)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let name = "a_queue_killed_while_it_moves_the_branch_goes_on_after_a_restart";
+        let mut child = f.in_a_process(name, None);
         let moving = appears(&f.root.join("moving"));
         child.kill().unwrap();
         child.wait().unwrap();

@@ -6,7 +6,7 @@ use std::process::Output;
 
 use super::repo::{Repo, REPO_TIMEOUT_SECS};
 use super::tail_text;
-use crate::git::{failure_message, git_output_in_group, AUTHOR_EMAIL, AUTHOR_NAME};
+use crate::git::{failure_message, git_output_with_app, AUTHOR_EMAIL, AUTHOR_NAME};
 use crate::merge::config_env;
 use crate::store::MergeState;
 
@@ -31,7 +31,7 @@ pub(super) fn run(
         .iter()
         .map(|(k, v)| (k.as_str(), OsStr::new(v.as_str())))
         .collect();
-    git_output_in_group(dir, args, &env, secs)
+    git_output_with_app(dir, args, &env, secs)
 }
 
 pub(super) fn text(bytes: &[u8]) -> String {

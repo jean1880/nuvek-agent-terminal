@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use agent_core::agent_lock::{Plan, SET_VARIABLES};
+use agent_core::agent_lock::{Plan, Step, SET_VARIABLES};
 use agent_kit::agent_lock::{check, prepare, Request};
 
 /// A home folder with a project, a key and a socket in it.
@@ -215,6 +215,196 @@ fn a_socket_made_after_the_start_is_closed_where_the_kernel_can_close_it() {
     } else {
         assert!(said(&out).contains("Permission denied"), "{}", said(&out));
     }
+}
+
+#[test]
+fn a_locked_command_types_nothing_into_a_terminal_it_was_given() {
+    let home = Home::new();
+    if !lockable(&home) {
+        return;
+    }
+    let push = "import fcntl\nfd = open('/dev/tty', 'rb', 0)\ntry:\n    \
+        fcntl.ioctl(fd, 0x5412, b'x')\n    print('pushed')\nexcept OSError as e:\n    \
+        print('errno', e.errno)\n";
+    std::fs::write(home.project.join("push.py"), push).unwrap();
+    let command = ["python3", "push.py"].map(str::to_owned);
+    let quoted = |argv: &[String]| {
+        let words = argv
+            .iter()
+            .map(|word| format!("'{}'", word.replace('\'', r"'\''")));
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let in_terminal = |argv: &[String]| {
+        Command::new("script")
+            .args(["-qec", &quoted(argv), "/dev/null"])
+            .current_dir(&home.project)
+            .env_clear()
+            .envs(home.environ())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+    };
+    let Some(free) = in_terminal(&command)
+        .filter(|out| said(out).contains("pushed\r\n") || said(out).contains("errno 5\r\n"))
+    else {
+        eprintln!("script or python3 is not installed; skipping the terminal");
+        return;
+    };
+    let out = in_terminal(&home.plan(&home.project).argv(&command, false)).unwrap();
+    assert!(
+        said(&out).contains("errno 1\r\n"),
+        "{} {}",
+        said(&out),
+        said(&free)
+    );
+}
+
+#[test]
+fn a_locked_command_makes_no_namespace_and_changes_no_mount() {
+    let home = Home::new();
+    if !lockable(&home) {
+        return;
+    }
+    let nested = "bwrap --ro-bind / / true";
+    assert!(home.free(&home.project, nested).status.success());
+    for script in [
+        nested,
+        "unshare --user --map-root-user true",
+        "unshare --mount true",
+        "mount -o remount,rw /",
+        "mount -t tmpfs none /home",
+        "umount ~/.ssh",
+    ] {
+        let out = home.locked(&home.project, script);
+        assert!(!out.status.success(), "{script}: {}", said(&out));
+    }
+    let limits = "cat /proc/sys/user/max_user_namespaces; grep CapEff /proc/self/status";
+    let text = said(&home.locked(&home.project, limits));
+    assert!(text.contains("CapEff:\t0000000000000000"), "{text}");
+}
+
+#[test]
+fn a_locked_command_inherits_no_open_file() {
+    let home = Home::new();
+    if !lockable(&home) {
+        return;
+    }
+    let script = "cat <&7 && echo x >&8";
+    let held = |argv: &[String]| {
+        Command::new("bash")
+            .args([
+                "-c",
+                "exec 7<\"$HOME/.ssh/id_test\" 8>>\"$HOME/notes\"; exec \"$@\"",
+                "-",
+            ])
+            .args(argv)
+            .current_dir(&home.project)
+            .env_clear()
+            .envs(home.environ())
+            .output()
+            .unwrap()
+    };
+    let command = ["bash", "-c", script].map(str::to_owned);
+    assert!(said(&held(&command)).contains("key"), "the control reads");
+    let out = held(&home.plan(&home.project).argv(&command, false));
+    assert!(said(&out).contains("Bad file descriptor"), "{}", said(&out));
+}
+
+/// Makes one system call fail for this thread and what it starts, as on a kernel without it.
+fn without_call(call: libc::c_long, first: Option<u32>) {
+    let step = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let compare = first.map_or_else(
+        || step(libc::BPF_JMP | libc::BPF_JA, 0, 0, 0),
+        |first| step(equal, first, 0, 1),
+    );
+    let mut filter = [
+        step(load, 0, 0, 0),
+        step(equal, call as u32, 0, 3),
+        step(load, 16, 0, 0),
+        compare,
+        step(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+            0,
+            0,
+        ),
+        step(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    let done = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+            && libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                std::ptr::from_ref(&program),
+            ) == 0
+    };
+    assert!(done, "{}", std::io::Error::last_os_error());
+}
+
+#[test]
+fn a_lock_with_a_part_missing_is_a_failed_start_that_runs_nothing() {
+    let home = Home::new();
+    if !lockable(&home) {
+        return;
+    }
+    let command = ["bash", "-c", "echo x > ran"].map(str::to_owned);
+    let refuses = |plan: &Plan, wanted: &str| {
+        let why = check(plan, &command, &home.environ()).unwrap_err();
+        assert!(why.contains(wanted), "{wanted:?} in {why:?}");
+        let argv = plan.argv(&command, false);
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .envs(home.environ())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{}", said(&out));
+        assert!(!home.project.join("ran").exists(), "{wanted}");
+    };
+    let plan = home.plan(&home.project);
+    let helper = env!("CARGO_BIN_EXE_agent-terminal");
+    for (other, wanted) in [
+        ("/nonexistent/helper", "nonexistent"),
+        ("/usr/bin/false", ""),
+    ] {
+        let mut broken = plan.clone();
+        for step in &mut broken.steps {
+            if let Step::Show { from, .. } = step {
+                if from == helper {
+                    *from = other.to_owned();
+                }
+            }
+        }
+        assert_ne!(broken, plan);
+        refuses(&broken, wanted);
+    }
+    for (call, first, wanted) in [
+        (libc::SYS_landlock_create_ruleset, None, "Landlock"),
+        (
+            libc::SYS_prctl,
+            Some(libc::PR_SET_SECCOMP as u32),
+            "the call filter",
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                without_call(call, first);
+                refuses(&plan, wanted);
+            });
+        });
+    }
+    check(&plan, &command, &home.environ()).unwrap();
 }
 
 #[test]

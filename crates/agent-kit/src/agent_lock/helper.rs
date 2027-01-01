@@ -102,6 +102,14 @@ fn call_filter(architecture: u32) -> Vec<libc::sock_filter> {
             allow(),
         ]);
     }
+    out.extend([
+        jump(EQUAL, libc::SYS_ioctl as u32, 0, 5),
+        load(argument(1)),
+        jump(EQUAL, libc::TIOCSTI as u32, 1, 0),
+        jump(EQUAL, libc::TIOCLINUX as u32, 0, 1),
+        refused(),
+        allow(),
+    ]);
     out.extend([jump(EQUAL, libc::SYS_socket as u32, 1, 0), allow()]);
     out.extend([
         load(argument(0)),
@@ -400,6 +408,15 @@ mod tests {
             assert_eq!(answer(own, call, arguments), libc::SECCOMP_RET_ALLOW);
             arguments[flags] = open | 0x4000;
             assert_ne!(answer(own, call, arguments), libc::SECCOMP_RET_ALLOW);
+        }
+        for (request, allowed) in [
+            (libc::TIOCSTI as u64, false),
+            (libc::TIOCSTI as u64 | 1 << 32, false),
+            (libc::TIOCLINUX as u64, false),
+            (libc::TCGETS as u64, true),
+        ] {
+            let got = answer(own, libc::SYS_ioctl, [0, request, 0, 0, 0, 0]);
+            assert_eq!(got == libc::SECCOMP_RET_ALLOW, allowed, "{request:#x}");
         }
         for call in REFUSED_CALLS {
             assert_ne!(answer(own, call, [0; 6]), libc::SECCOMP_RET_ALLOW);

@@ -1,440 +1,740 @@
-const ITEM_WORDS: [&str; 10] = [
-    "fn", "mod", "struct", "enum", "trait", "const", "impl", "use", "static", "type",
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::kept_tests::is_test_name;
+use super::rust_tokens::{Kind, Tokens};
+
+const DEEPEST: usize = 48;
+const SHOWN_BEFORE: usize = 24;
+const SHOWN: usize = 90;
+const TEST_ATTRIBUTES: [&str; 4] = ["test", "rstest", "proptest", "test_case"];
+const LISTS: [&str; 6] = ["derive", "allow", "expect", "warn", "deny", "forbid"];
+const NO_TEST: [&str; 41] = [
+    "allow",
+    "expect",
+    "warn",
+    "deny",
+    "forbid",
+    "cfg",
+    "cfg_attr",
+    "inline",
+    "cold",
+    "must_use",
+    "deprecated",
+    "doc",
+    "track_caller",
+    "target_feature",
+    "no_mangle",
+    "export_name",
+    "link_section",
+    "link_name",
+    "link",
+    "used",
+    "repr",
+    "non_exhaustive",
+    "derive",
+    "automatically_derived",
+    "macro_use",
+    "macro_export",
+    "path",
+    "no_implicit_prelude",
+    "unsafe",
+    "ignore",
+    "should_panic",
+    "proc_macro",
+    "proc_macro_derive",
+    "proc_macro_attribute",
+    "panic_handler",
+    "async_trait",
+    "async_trait::async_trait",
+    "instrument",
+    "tracing::instrument",
+    "tokio::main",
+    "rustfmt::skip",
 ];
-const NAMED: [&str; 5] = ["fn", "mod", "struct", "enum", "trait"];
-const RAW_STARTS: [&str; 3] = ["r", "br", "cr"];
+const BUILD_MACROS: [&str; 3] = ["cfg", "include", "macro_rules"];
 
-/// What a Rust file holds that decides which of its tests are built.
+/// How the parts under one name are merged when both sides changed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Merge {
+    Never,
+    OnlyAdded,
+    EachAlone,
+}
+
+/// A part of a Rust file that decides what its tests are, do or need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Part {
+    name: String,
+    text: String,
+    merge: Merge,
+    ordered: bool,
+    test: bool,
+}
+
+/// The parts of one Rust file an answer has to keep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Items {
-    pub attributes: Vec<String>,
-    pub tests: Vec<String>,
-    pub modules: Vec<String>,
+pub(super) struct Parts(Vec<Part>);
+
+/// How often each text may stand under one name.
+type Counts = BTreeMap<String, (usize, usize)>;
+
+/// What an answer's Rust file must hold, no more and no less.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Expected {
+    counts: BTreeMap<String, Counts>,
+    orders: Vec<Vec<(String, String)>>,
+    tests: bool,
 }
 
-/// The rest of a Rust text, taken apart token by token without its comments.
-struct Tokens<'a>(&'a str);
-
-/// Returns whether a character can be part of a Rust name.
-fn in_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// An item's head: what it is, its name, and where its body and the item end.
+struct Head {
+    word: String,
+    name: String,
+    body: Option<usize>,
+    end: usize,
 }
 
-/// Returns the length of the quoted text that starts at the first byte, its end included.
-fn quoted(text: &str, quote: char) -> usize {
-    let mut escaped = false;
-    for (at, c) in text.char_indices().skip(1) {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == quote {
-            return at + 1;
+/// Reads the parts of a Rust file from its tokens.
+struct Reader<'a> {
+    tokens: Tokens<'a>,
+    renamed: BTreeSet<String>,
+    parts: Vec<Part>,
+}
+
+fn odd(at: &str) -> String {
+    format!("{at} is no item the queue knows")
+}
+
+impl Reader<'_> {
+    /// Returns the ranges between the commas of a list.
+    fn listed(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let (mut out, mut start, mut at) = (Vec::new(), from, from);
+        while at < to {
+            if self.tokens.is(at, ",") {
+                out.push((start, at));
+                start = at + 1;
+            }
+            at = self.tokens.close(at) + 1;
+        }
+        out.push((start, to));
+        out.retain(|(from, to)| from < to);
+        out
+    }
+
+    /// Returns where an attribute's brackets open when one starts at `at`.
+    fn attribute(&self, at: usize) -> Option<usize> {
+        let open = at + 1 + usize::from(self.tokens.is(at + 1, "!"));
+        (self.tokens.is(at, "#") && self.tokens.is(open, "[")).then_some(open)
+    }
+
+    /// Returns an attribute's path, and the range inside its brackets if it has any.
+    fn path_of(&self, from: usize, to: usize) -> (String, Option<(usize, usize)>) {
+        let ends = |at: &usize| self.tokens.is(*at, "=") || self.tokens.all[*at].kind == Kind::Open;
+        let end = (from..to).find(ends).unwrap_or(to);
+        let inside =
+            (end < to && !self.tokens.is(end, "=")).then(|| (end + 1, self.tokens.close(end)));
+        (self.tokens.written(from, end), inside)
+    }
+
+    /// Returns whether a condition names `test` other than as `not(test)`.
+    fn names_test(&self, from: usize, to: usize) -> bool {
+        (from..to).any(|at| {
+            let not = at >= 2 && self.tokens.is(at - 2, "not") && self.tokens.is(at + 1, ")");
+            self.tokens.is(at, "test") && !not
+        })
+    }
+
+    /// Returns whether an attribute, given by the range in its brackets, makes what it stands on a test.
+    fn runs(&self, from: usize, to: usize) -> bool {
+        let (path, inside) = self.path_of(from, to);
+        if path == "cfg_attr" {
+            let listed = inside.map(|(from, to)| self.listed(from, to));
+            let mut given = listed.into_iter().flatten().skip(1);
+            return given.any(|(from, to)| self.runs(from, to));
+        }
+        let last = path.rsplit(':').next().unwrap_or_default();
+        TEST_ATTRIBUTES.contains(&last)
+    }
+
+    /// Returns whether an attribute puts what it stands on among the tests, for `any` other attribute too.
+    fn is_test(&self, from: usize, to: usize, any: bool) -> bool {
+        let (path, inside) = self.path_of(from, to);
+        let (start, end) = inside.unwrap_or((to, to));
+        if path == "cfg" {
+            return self.names_test(start, end);
+        }
+        if path == "cfg_attr" {
+            let mut given = self.listed(start, end).into_iter().skip(1);
+            return given.any(|(from, to)| self.is_test(from, to, any));
+        }
+        let known = NO_TEST.contains(&path.as_str()) && !self.renamed.contains(&path);
+        self.runs(from, to) || (any && !known)
+    }
+
+    fn part(&mut self, name: String, text: String, merge: Merge, ordered: bool, test: bool) {
+        self.parts.push(Part {
+            name,
+            text,
+            merge,
+            ordered,
+            test,
+        });
+    }
+
+    /// Records an attribute of `owner`; one that is a list counts as its members.
+    fn record_attribute(&mut self, at: usize, open: usize, owner: &str) {
+        let (from, to) = (open + 1, self.tokens.close(open));
+        let (path, inside) = self.path_of(from, to);
+        let mark = self.tokens.written(at, open);
+        let members = match inside.filter(|_| LISTS.contains(&path.as_str())) {
+            Some((from, to)) => self
+                .listed(from, to)
+                .into_iter()
+                .map(|(from, to)| format!("{mark}[{path}({})]", self.tokens.written(from, to)))
+                .collect(),
+            None => vec![format!("{mark}[{}]", self.tokens.written(from, to))],
+        };
+        for text in members {
+            let name = format!("the attributes of {owner}");
+            self.part(name, text, Merge::EachAlone, false, false);
         }
     }
-    text.len()
-}
 
-/// Returns the length of the raw string that starts at the first byte, if one does.
-fn raw_text(text: &str) -> Option<usize> {
-    let start = RAW_STARTS.iter().find_map(|start| {
-        let rest = text.strip_prefix(start)?;
-        rest.starts_with(['"', '#']).then_some(start.len())
-    })?;
-    let rest = &text[start..];
-    let hashes = rest.len() - rest.trim_start_matches('#').len();
-    let body = rest[hashes..].strip_prefix('"')?;
-    let from = start + hashes + 1;
-    let end = format!("\"{}", "#".repeat(hashes));
-    Some(
-        body.find(&end)
-            .map_or(text.len(), |at| from + at + end.len()),
-    )
-}
-
-/// Returns the length of the block comment that starts at the first byte, with those inside it.
-fn block_comment(text: &str) -> usize {
-    let mut depth = 0_usize;
-    let mut at = 0;
-    while let Some(next) = text[at..].find(['/', '*']) {
-        at += next;
-        if text[at..].starts_with("/*") {
-            depth += 1;
-            at += 2;
-        } else if text[at..].starts_with("*/") {
-            depth -= 1;
-            at += 2;
-            if depth == 0 {
+    /// Returns where the piece an attribute stands on ends: at its separator, its block or its surroundings.
+    fn piece(&self, from: usize, to: usize) -> usize {
+        let mut at = from;
+        while at < to {
+            if let Some(open) = self.attribute(at) {
+                at = self.tokens.close(open) + 1;
+                continue;
+            }
+            if self.tokens.all[at].kind == Kind::Close {
                 return at;
             }
-        } else {
+            let end = self.tokens.close(at) + 1;
+            if self.tokens.is(at, "{") || self.tokens.is(at, ";") || self.tokens.is(at, ",") {
+                return end;
+            }
+            at = end;
+        }
+        to
+    }
+
+    /// Records what stands inside ordinary code and still decides what is built.
+    fn inside_code(&mut self, from: usize, to: usize, owner: &str) {
+        for at in from..to {
+            if let Some(open) = self.attribute(at) {
+                let close = self.tokens.close(open);
+                self.record_attribute(at, open, owner);
+                if self.is_test(open + 1, close, false) {
+                    let text = self.tokens.written(at, self.piece(close + 1, to));
+                    let name = format!("the code for tests in {owner}");
+                    self.part(name, text, Merge::OnlyAdded, false, true);
+                }
+            }
+            let called = self.tokens.word(at).unwrap_or_default();
+            if BUILD_MACROS.contains(&called) && self.tokens.is(at + 1, "!") {
+                let open = at + 2 + usize::from(self.tokens.word(at + 2).is_some());
+                let text = self
+                    .tokens
+                    .written(at, self.tokens.close(open).min(to - 1) + 1);
+                let name = format!("the {called}! calls in {owner}");
+                self.part(name, text, Merge::OnlyAdded, false, false);
+            }
+        }
+    }
+
+    /// Records each name a `use` brings in, with what stands before it.
+    fn leaves(
+        &mut self,
+        (from, to): (usize, usize),
+        before: &str,
+        place: &str,
+        test: bool,
+        deep: usize,
+    ) -> Result<(), String> {
+        if deep > DEEPEST {
+            return Err("its `use` lines are nested too deep".to_owned());
+        }
+        let group = (from..to).find(|at| self.tokens.is(*at, "{"));
+        let path = format!("{before}{}", self.tokens.written(from, group.unwrap_or(to)));
+        let Some(open) = group else {
+            let text = path.strip_suffix("::self").unwrap_or(&path).to_owned();
+            let text = text.replace("::self as ", " as ");
+            self.part(
+                format!("the `use` lines of {place}"),
+                text,
+                Merge::EachAlone,
+                false,
+                test,
+            );
+            return Ok(());
+        };
+        if self.tokens.close(open) + 1 != to {
+            return Err("a `use` line cannot be read".to_owned());
+        }
+        for range in self.listed(open + 1, self.tokens.close(open)) {
+            self.leaves(range, &path, place, test, deep + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Returns where an item that starts at `at` ends, and where its body opens if it may have one.
+    fn ends(&self, at: usize, to: usize, bodied: bool) -> Result<(Option<usize>, usize), String> {
+        let mut at = at;
+        while at < to {
+            if self.tokens.is(at, ";") {
+                return Ok((None, at + 1));
+            }
+            let close = self.tokens.close(at);
+            if bodied && self.tokens.is(at, "{") {
+                return Ok((Some(at), close + 1));
+            }
+            at = close + 1;
+        }
+        Err("an item has no end".to_owned())
+    }
+
+    /// Reads the head of the item at `at`, past its attributes.
+    fn head(&self, start: usize, to: usize) -> Result<Head, String> {
+        let t = &self.tokens;
+        let mut at = start;
+        if t.is(at, "pub") {
+            at += 1;
+            if t.is(at, "(") {
+                at = t.close(at) + 1;
+            }
+        } else if t.is(at, ":") && t.is(at + 1, ":") {
+            at += 2;
+        }
+        loop {
+            let Some(word) = t.word(at).filter(|_| at < to) else {
+                return Err(odd(&t.written(start, (at + 1).min(to))));
+            };
+            let after = t.word(at + 1);
+            let head = |name: &str, (body, end): (Option<usize>, usize)| {
+                Ok(Head {
+                    word: word.to_owned(),
+                    name: name.to_owned(),
+                    body,
+                    end,
+                })
+            };
+            if word == "macro_rules" && t.is(at + 1, "!") {
+                let name = t.word(at + 2).ok_or_else(|| odd("macro_rules!"))?;
+                return head(name, self.call_end(at + 3, to)?);
+            }
+            match word {
+                "default" | "async" | "unsafe" | "safe" | "auto" | "gen" if after.is_some() => {}
+                "const" if matches!(after, Some("fn" | "unsafe" | "async" | "extern")) => {}
+                "extern" if after == Some("crate") => {
+                    let end = self.ends(at, to, false)?;
+                    return head(&t.written(at, end.1), end);
+                }
+                "extern" => {
+                    let abi = t.all.get(at + 1).is_some_and(|t| t.kind == Kind::Text);
+                    at += usize::from(abi);
+                    if t.is(at + 1, "{") {
+                        return head("block", self.ends(at + 1, to, true)?);
+                    }
+                }
+                "use" | "type" | "const" | "static" => {
+                    let name = after.filter(|name| *name != "mut").or(t.word(at + 2));
+                    let name = name.unwrap_or_default().to_owned();
+                    return head(&name, self.ends(at, to, false)?);
+                }
+                "mod" | "fn" | "struct" | "enum" | "trait" => {
+                    let name = after.ok_or_else(|| odd(word))?;
+                    return head(name, self.ends(at, to, true)?);
+                }
+                "union" | "macro" if after.is_some() => {
+                    return head(after.unwrap_or_default(), self.ends(at, to, true)?);
+                }
+                "impl" => {
+                    let end = self.ends(at, to, true)?;
+                    return head(&t.written(at + 1, end.0.unwrap_or(end.1)), end);
+                }
+                _ => {
+                    let mut end = at + 1;
+                    while t.is(end, ":") && t.is(end + 1, ":") && t.word(end + 2).is_some() {
+                        end += 3;
+                    }
+                    if !t.is(end, "!") {
+                        return Err(odd(&t.written(start, end)));
+                    }
+                    let named = end + 1 + usize::from(t.word(end + 1).is_some());
+                    let (body, end_of) = self.call_end(named, to)?;
+                    return Ok(Head {
+                        word: "!".to_owned(),
+                        name: t.written(at, end + 1),
+                        body,
+                        end: end_of,
+                    });
+                }
+            }
             at += 1;
         }
     }
-    text.len()
+
+    /// Returns where a macro call whose brackets open at `open` ends as an item.
+    fn call_end(&self, open: usize, to: usize) -> Result<(Option<usize>, usize), String> {
+        let t = &self.tokens;
+        let close = t.close(open);
+        let braces = t.is(open, "{");
+        if open >= to || close == open || !(braces || t.is(close + 1, ";")) {
+            return Err("a macro call has no end".to_owned());
+        }
+        Ok((Some(open), close + 1 + usize::from(!braces)))
+    }
+
+    /// Returns the attributes that start at `at`, each as where it starts and opens, and where they end.
+    fn attributes(&self, at: usize, to: usize) -> (Vec<(usize, usize)>, usize) {
+        let (mut found, mut at) = (Vec::new(), at);
+        while let Some(open) = self.attribute(at).filter(|open| *open < to) {
+            if open != at + 1 {
+                break;
+            }
+            found.push((at, open));
+            at = self.tokens.close(open) + 1;
+        }
+        (found, at)
+    }
+
+    /// Returns whether a module holds a function that runs as a test itself.
+    fn holds_a_test(&self, from: usize, to: usize) -> Result<bool, String> {
+        let mut at = from;
+        while at < to {
+            if let Some(open) = self.attribute(at).filter(|open| *open != at + 1) {
+                at = self.tokens.close(open) + 1;
+                continue;
+            }
+            if self.tokens.is(at, ";") {
+                at += 1;
+                continue;
+            }
+            let (attributes, start) = self.attributes(at, to);
+            let head = self.head(start, to)?;
+            let mut runs = attributes.iter();
+            if head.word == "fn" && runs.any(|(_, o)| self.runs(o + 1, self.tokens.close(*o))) {
+                return Ok(true);
+            }
+            at = head.end;
+        }
+        Ok(false)
+    }
+
+    /// Records the parts of the items between two tokens, all of them when they stand among `tests`.
+    fn items(
+        &mut self,
+        (from, to): (usize, usize),
+        place: &str,
+        tests: bool,
+        deep: usize,
+    ) -> Result<(), String> {
+        if deep > DEEPEST {
+            return Err("its modules are nested too deep".to_owned());
+        }
+        let mut at = from;
+        while at < to {
+            if let Some(open) = self.attribute(at).filter(|open| *open != at + 1) {
+                self.record_attribute(at, open, place);
+                at = self.tokens.close(open) + 1;
+                continue;
+            }
+            let (attributes, start) = self.attributes(at, to);
+            if attributes.is_empty() && self.tokens.is(at, ";") {
+                at += 1;
+                continue;
+            }
+            let head = self.head(start, to)?;
+            let (word, name) = (head.word.as_str(), head.name.as_str());
+            let unknown = matches!(word, "fn" | "mod" | "impl" | "trait" | "!");
+            let test = tests
+                || attributes
+                    .iter()
+                    .any(|(_, o)| self.is_test(o + 1, self.tokens.close(*o), unknown));
+            let whole = self.tokens.written(at, head.end);
+            let called = format!("{word} {name}");
+            let owner = format!("{called} in {place}");
+            match (word, head.body) {
+                ("use", _) => {
+                    let keyword = (start..head.end).find(|at| self.tokens.is(*at, "use"));
+                    let first = keyword.map_or(head.end, |at| at + 1);
+                    let before = self.tokens.written(at, first);
+                    self.leaves((first, head.end - 1), &format!("{before} "), place, test, 0)?;
+                }
+                ("mod", Some(open)) => {
+                    let end = self.tokens.close(open);
+                    let test = test || is_test_name(name) || self.holds_a_test(open + 1, end)?;
+                    let text = self.tokens.written(at, open + 1);
+                    self.part(owner, text, Merge::Never, true, test);
+                    let inner = match place {
+                        "the file" => format!("mod {name}"),
+                        outer => format!("{outer}::{name}"),
+                    };
+                    self.items((open + 1, end), &inner, test, deep + 1)?;
+                }
+                ("mod" | "macro_rules" | "macro", _) => {
+                    self.part(owner, whole, Merge::Never, true, test);
+                }
+                ("!", _) => {
+                    let name = format!("the {name} calls in {place}");
+                    self.part(name, whole, Merge::OnlyAdded, true, test);
+                }
+                ("extern", None) => {
+                    let name = format!("the `extern crate` lines of {place}");
+                    self.part(name, whole, Merge::EachAlone, false, test);
+                }
+                ("impl" | "extern", _) if test => {
+                    self.part(owner, whole, Merge::OnlyAdded, true, true);
+                }
+                _ if test => self.part(owner, whole, Merge::Never, true, true),
+                _ => self.inside_code(at, head.end, &owner),
+            }
+            at = head.end;
+        }
+        Ok(())
+    }
 }
 
-/// Writes tokens as one text that says nothing of how they were spaced.
-fn joined(tokens: &[&str]) -> String {
-    let mut out = String::new();
-    for token in tokens {
-        if out.ends_with(in_word) && token.starts_with(in_word) {
-            out.push(' ');
-        }
-        out.push_str(token);
+/// Counts the texts under each name, and how the name merges.
+fn grouped(parts: &[Part]) -> BTreeMap<&str, (Merge, BTreeMap<&str, usize>)> {
+    let mut out: BTreeMap<&str, (Merge, BTreeMap<&str, usize>)> = BTreeMap::new();
+    for part in parts {
+        let (_, texts) = out
+            .entry(&part.name)
+            .or_insert_with(|| (part.merge, BTreeMap::new()));
+        *texts.entry(&part.text).or_default() += 1;
     }
     out
 }
 
-impl<'a> Tokens<'a> {
-    fn skip_blank(&mut self) {
-        loop {
-            self.0 = self.0.trim_start();
-            let skip = if self.0.starts_with("//") {
-                self.0.find('\n').unwrap_or(self.0.len())
-            } else if self.0.starts_with("/*") {
-                block_comment(self.0)
-            } else {
-                return;
-            };
-            self.0 = &self.0[skip..];
-        }
+fn exactly(texts: &BTreeMap<&str, usize>) -> Counts {
+    texts
+        .iter()
+        .map(|(text, n)| ((*text).to_owned(), (*n, *n)))
+        .collect()
+}
+
+/// Merges how often each text stands under one name, or returns nothing when that takes a judgement.
+fn merged_counts(
+    merge: Merge,
+    [base, ours, theirs]: [&BTreeMap<&str, usize>; 3],
+) -> Option<Counts> {
+    if ours == theirs || theirs == base {
+        return Some(exactly(ours));
+    }
+    if ours == base {
+        return Some(exactly(theirs));
+    }
+    let count = |side: &BTreeMap<&str, usize>, text: &str| side.get(text).copied().unwrap_or(0);
+    let keeps = |side| base.iter().all(|(text, n)| count(side, text) >= *n);
+    if merge == Merge::Never || (merge == Merge::OnlyAdded && !(keeps(ours) && keeps(theirs))) {
+        return None;
+    }
+    let all: BTreeSet<&&str> = ours.keys().chain(theirs.keys()).collect();
+    let counts = all.into_iter().filter_map(|text| {
+        let [base, ours, theirs] = [base, ours, theirs].map(|side| count(side, text));
+        let (least, most) = match () {
+            () if ours == base => (theirs, theirs),
+            () if theirs == base => (ours, ours),
+            () => (
+                ours.min(theirs)
+                    .max((ours + theirs).saturating_sub(base).min(ours.max(theirs))),
+                ours.max(theirs).max((ours + theirs).saturating_sub(base)),
+            ),
+        };
+        (most > 0).then(|| ((*text).to_string(), (least, most)))
+    });
+    Some(counts.collect())
+}
+
+/// Returns where two texts part, with a little of what stands before.
+fn shown(text: &str, other: &str) -> String {
+    let same = text
+        .char_indices()
+        .zip(other.chars())
+        .find(|((_, one), other)| one != other)
+        .map_or(text.len().min(other.len()), |((at, _), _)| at);
+    let from = text.floor_char_boundary(same.saturating_sub(SHOWN_BEFORE));
+    let to = text.floor_char_boundary((from + SHOWN).min(text.len()));
+    let (before, after) = (
+        if from > 0 { "…" } else { "" },
+        if to < text.len() { "…" } else { "" },
+    );
+    format!("`{before}{}{after}`", &text[from..to])
+}
+
+impl Parts {
+    /// Reads a Rust file, whose every item counts when the whole file is for `tests`, or says why it cannot.
+    pub fn of(text: &str, tests: bool) -> Result<Self, String> {
+        let tokens = Tokens::of(text).map_err(str::to_owned)?;
+        let all = 0..tokens.all.len();
+        let renamed = all
+            .clone()
+            .filter(|at| tokens.is(*at, "as"))
+            .filter_map(|at| tokens.word(at + 1).map(str::to_owned))
+            .collect();
+        let mut reader = Reader {
+            tokens,
+            renamed,
+            parts: Vec::new(),
+        };
+        reader.items((all.start, all.end), "the file", tests, 0)?;
+        Ok(Self(reader.parts))
     }
 
-    /// Returns the next word, text or sign.
-    fn single(&mut self) -> Option<&'a str> {
-        self.skip_blank();
-        let text = self.0;
-        let first = text.chars().next()?;
-        let word = |from: usize| {
-            let rest = &text[from..];
-            from + rest.find(|c| !in_word(c)).unwrap_or(rest.len())
-        };
-        let len = if let Some(len) = raw_text(text) {
-            len
-        } else if first == '"' {
-            quoted(text, '"')
-        } else if first == '\'' {
-            match text[1..].chars().next() {
-                Some('\\') => quoted(text, '\''),
-                Some(c) if text[1 + c.len_utf8()..].starts_with('\'') => c.len_utf8() + 2,
-                _ => word(1),
-            }
-        } else if in_word(first) {
-            word(0)
+    /// Returns whether any of the parts belongs to a test.
+    pub fn hold_tests(&self) -> bool {
+        self.0.iter().any(|part| part.test)
+    }
+
+    /// Returns whether the file takes the module `name` from another file, and if so whether only for tests.
+    pub fn takes_module(&self, name: &str) -> Option<bool> {
+        let named = format!("mod {name} in ");
+        let mut found = self
+            .0
+            .iter()
+            .filter(|part| part.name.starts_with(&named) && part.text.ends_with(';'));
+        let first = found.next()?.test;
+        Some(first || found.any(|part| part.test))
+    }
+
+    fn order(&self) -> Vec<(String, String)> {
+        let mut seen = BTreeSet::new();
+        self.0
+            .iter()
+            .filter(|part| part.ordered)
+            .map(|part| (part.name.clone(), part.text.clone()))
+            .filter(|part| seen.insert(part.clone()))
+            .collect()
+    }
+
+    /// Returns what a file must hold that should keep just these parts.
+    pub fn expected(&self) -> Expected {
+        Expected {
+            counts: grouped(&self.0)
+                .into_iter()
+                .map(|(name, (_, texts))| (name.to_owned(), exactly(&texts)))
+                .collect(),
+            orders: vec![self.order()],
+            tests: self.hold_tests(),
+        }
+    }
+}
+
+/// Returns the members of one order that stand in another, in the order of the first.
+fn common<'a>(
+    one: &'a [(String, String)],
+    other: &[(String, String)],
+) -> Vec<&'a (String, String)> {
+    let other: BTreeSet<&(String, String)> = other.iter().collect();
+    one.iter().filter(|part| other.contains(part)).collect()
+}
+
+impl Expected {
+    /// Merges the parts of two sides, or names what both changed when `by_git` does not settle it either.
+    pub fn merged(
+        base: &Parts,
+        ours: &Parts,
+        theirs: &Parts,
+        by_git: Option<&[Parts; 2]>,
+    ) -> Result<Self, String> {
+        let sides = [base, ours, theirs].map(|side| grouped(&side.0));
+        let git = by_git.map(|sides| sides.each_ref().map(|side| grouped(&side.0)));
+        let names: BTreeSet<&str> = sides.iter().flat_map(|side| side.keys().copied()).collect();
+        let none = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        for name in names {
+            let found = sides.each_ref().map(|side| side.get(name));
+            let texts = found.map(|found| found.map_or(&none, |(_, texts)| texts));
+            let strictest = found.iter().flatten().map(|(merge, _)| *merge);
+            let merge = strictest.min_by_key(|merge| *merge as u8);
+            let settled = merged_counts(merge.unwrap_or(Merge::Never), texts).or_else(|| {
+                let [one, other] = git.as_ref()?.each_ref().map(|side| side.get(name));
+                let (one, other) = (one?, other?);
+                (one.1 == other.1).then(|| exactly(&one.1))
+            });
+            let settled = settled.ok_or_else(|| name.to_owned())?;
+            counts.insert(name.to_owned(), settled);
+        }
+        let [base, one, other] = [base, ours, theirs].map(Parts::order);
+        let orders = if common(&one, &other) == common(&other, &one) {
+            vec![one, other]
+        } else if common(&one, &base) == common(&base, &one) {
+            vec![other]
         } else {
-            first.len_utf8()
+            vec![one]
         };
-        let (token, rest) = text.split_at(len);
-        self.0 = rest;
-        Some(token)
-    }
-
-    /// Takes a whole attribute, if the next tokens are one.
-    fn attribute(&mut self) -> Option<String> {
-        let start = self.0;
-        self.skip_blank();
-        if !self.0.starts_with('#') {
-            return None;
-        }
-        let mut tokens = vec![self.single()?];
-        let mut next = self.single();
-        if next == Some("!") {
-            tokens.push("!");
-            next = self.single();
-        }
-        if next != Some("[") {
-            self.0 = start;
-            return None;
-        }
-        tokens.push("[");
-        let mut depth = 1;
-        while let Some(token) = self.single() {
-            tokens.push(token);
-            match token {
-                "[" | "(" | "{" => depth += 1,
-                "]" | ")" | "}" => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                break;
-            }
-        }
-        Some(joined(&tokens))
-    }
-}
-
-/// Returns whether an attribute, as [`joined`] writes it, makes what it stands on a test.
-pub(super) fn makes_a_test(attribute: &str) -> bool {
-    attribute.starts_with("#[")
-        && !attribute.contains("not(test")
-        && attribute
-            .split(|c| !in_word(c))
-            .any(|word| matches!(word, "test" | "rstest" | "proptest" | "test_case"))
-}
-
-/// What stands before a bracket or a semicolon: attributes, then the words of an item or a statement.
-#[derive(Debug, Default)]
-struct Head<'a> {
-    attributes: Vec<String>,
-    words: Vec<&'a str>,
-}
-
-impl Head<'_> {
-    /// Names the item by its attributes and name, or by all its words when it has no name.
-    fn label(&self) -> String {
-        let named = self
-            .words
-            .windows(2)
-            .find(|pair| NAMED.contains(&pair[0]) && pair[1].starts_with(in_word));
-        let mut parts: Vec<String> = self.attributes.clone();
-        parts.push(joined(named.unwrap_or(&self.words)));
-        parts.join(" ")
-    }
-
-    fn is(&self, words: &[&str]) -> bool {
-        self.words.iter().any(|word| words.contains(word))
-    }
-}
-
-/// Names an item by what it stands in, down to the first function, and by itself.
-fn placed(around: &[Head<'_>], item: &Head<'_>) -> String {
-    let mut path = Vec::new();
-    for head in around {
-        path.push(head.label());
-        if head.is(&["fn"]) {
-            break;
-        }
-    }
-    path.push(item.label());
-    path.join(" > ")
-}
-
-impl Items {
-    /// Reads a Rust file's attributes, tests and the modules it takes from other files.
-    pub fn of(text: &str) -> Self {
-        let mut items = Self::default();
-        let mut tokens = Tokens(text);
-        let mut around: Vec<Head> = Vec::new();
-        let mut head = Head::default();
-        loop {
-            if let Some(attribute) = tokens.attribute() {
-                items.attributes.push(attribute.clone());
-                if attribute.starts_with("#[") {
-                    head.attributes.push(attribute);
-                }
-                continue;
-            }
-            let Some(token) = tokens.single() else {
-                return items;
-            };
-            let tested = head.attributes.iter().any(|a| makes_a_test(a));
-            match token {
-                "{" | "(" | "[" => {
-                    if token == "{" && tested {
-                        items.tests.push(placed(&around, &head));
-                    }
-                    around.push(std::mem::take(&mut head));
-                }
-                "}" => {
-                    around.pop();
-                    head = Head::default();
-                }
-                ")" | "]" => {
-                    head = around.pop().unwrap_or_default();
-                    head.words.push("()");
-                }
-                ";" => {
-                    let module = matches!(head.words[..], [.., "mod", _]);
-                    if module {
-                        items.modules.push(placed(&around, &head));
-                    } else if tested {
-                        items.tests.push(placed(&around, &head));
-                    }
-                    head = Head::default();
-                }
-                "," if !head.is(&ITEM_WORDS) => head = Head::default(),
-                word => head.words.push(word),
-            }
-        }
-    }
-
-    /// Returns what the merge of two sides may hold of attributes, and must hold of the rest.
-    pub fn merged(base: &Self, ours: &Self, theirs: &Self) -> Self {
-        Self {
-            attributes: most_of(&base.attributes, &ours.attributes, &theirs.attributes),
-            tests: merged_list(&base.tests, &ours.tests, &theirs.tests),
-            modules: merged_list(&base.modules, &ours.modules, &theirs.modules),
-        }
-    }
-
-    /// Says how `now` could keep a test from being built that these items would build, if it could.
-    pub fn hidden_by(&self, now: &Self) -> Option<String> {
-        let mut free = self.attributes.clone();
-        for attribute in &now.attributes {
-            match free.iter().position(|a| a == attribute) {
-                Some(at) => {
-                    free.swap_remove(at);
-                }
-                None => {
-                    return Some(format!(
-                        "It added an attribute that neither side has there: {attribute}"
-                    ))
-                }
-            }
-        }
-        let gone = |kept: &[String], now: &[String]| {
-            let mut gone = kept.iter().filter(|item| !now.contains(item));
-            gone.next().cloned()
-        };
-        gone(&self.modules, &now.modules)
-            .or_else(|| gone(&self.tests, &now.tests))
-            .map(|item| {
-                format!("It took out a test or a module, or changed where it stands: {item}")
-            })
-    }
-}
-
-/// Merges what three versions of a file list, as git merges lines that do not conflict.
-fn merged_list(base: &[String], ours: &[String], theirs: &[String]) -> Vec<String> {
-    let all: std::collections::BTreeSet<&String> = ours.iter().chain(theirs).collect();
-    all.into_iter()
-        .filter(|name| !base.contains(name) || (ours.contains(name) && theirs.contains(name)))
-        .cloned()
-        .collect()
-}
-
-/// Lists each text as often as a side has it, or as both have it together beyond the base.
-fn most_of(base: &[String], ours: &[String], theirs: &[String]) -> Vec<String> {
-    let all: std::collections::BTreeSet<&String> = ours.iter().chain(theirs).collect();
-    all.into_iter()
-        .flat_map(|text| {
-            let [base, ours, theirs] =
-                [base, ours, theirs].map(|list| list.iter().filter(|t| *t == text).count());
-            let both = (ours + theirs).saturating_sub(base);
-            std::iter::repeat_n(text.clone(), both.max(ours).max(theirs))
+        Ok(Self {
+            counts,
+            orders,
+            tests: ours.hold_tests() || theirs.hold_tests(),
         })
-        .collect()
+    }
+
+    /// Returns whether any of what must be held belongs to a test.
+    pub fn hold_tests(&self) -> bool {
+        self.tests
+    }
+
+    /// Says how an answer's file differs from what it must hold, if it does.
+    pub fn refuses(&self, now: &Parts) -> Option<String> {
+        let found = grouped(&now.0);
+        let (none, nothing) = (BTreeMap::new(), Counts::new());
+        let names: BTreeSet<&str> = found
+            .keys()
+            .copied()
+            .chain(self.counts.keys().map(String::as_str))
+            .collect();
+        let mut reasons = Vec::new();
+        for name in names {
+            let kept = self.counts.get(name).unwrap_or(&nothing);
+            let (merge, texts) = match found.get(name) {
+                Some((merge, texts)) => (*merge, texts),
+                None => (Merge::Never, &none),
+            };
+            let times = |text: &str| texts.get(text).copied().unwrap_or(0);
+            let missing = kept.iter().find(|(text, (least, _))| times(text) < *least);
+            let extra = texts
+                .iter()
+                .find(|(text, n)| kept.get(**text).is_none_or(|(_, most)| *n > most));
+            let of = name.split(" in ").next().unwrap_or(name);
+            reasons.extend(match (missing, extra) {
+                (Some((was, _)), Some((is, _))) if merge != Merge::EachAlone => Some((
+                    0,
+                    format!(
+                        "It changed {name}: {} became {}",
+                        shown(was, is),
+                        shown(is, was)
+                    ),
+                )),
+                (_, Some((is, _))) => {
+                    let more = format!("It added to {name} what neither side has there: {is}");
+                    Some((1, more))
+                }
+                (Some((was, _)), None) => Some((
+                    2,
+                    format!(
+                        "It removed {of}, or changed where it stands: {}",
+                        shown(was, "")
+                    ),
+                )),
+                (None, None) => None,
+            });
+        }
+        if let Some((_, reason)) = reasons.into_iter().min_by_key(|(rank, _)| *rank) {
+            return Some(reason);
+        }
+        let order = now.order();
+        let moved = self.orders.iter().find_map(|kept| {
+            let (kept, now) = (common(kept, &order), common(&order, kept));
+            let apart = kept.into_iter().zip(now).find(|(kept, now)| kept != now);
+            apart.map(|(kept, _)| &kept.0)
+        });
+        moved.map(|name| format!("It changed the order of its parts: {name}"))
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const FILE: &str = "mod shared;\n\nfn work() {}\n\n#[test]\nfn lone() {}\n\n#[cfg(test)]\n\
-                        mod cases;\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it() {}\n}\n";
-
-    fn why(now: &str) -> Option<String> {
-        Items::of(FILE).hidden_by(&Items::of(now))
-    }
-
-    #[test]
-    fn tests_and_modules_are_named_by_where_they_stand() {
-        let items = Items::of(FILE);
-        assert_eq!(items.attributes.len(), 4);
-        assert_eq!(items.modules, ["mod shared", "#[cfg(test)] mod cases"]);
-        assert_eq!(
-            items.tests,
-            [
-                "#[test] fn lone",
-                "#[cfg(test)] mod tests",
-                "#[cfg(test)] mod tests > #[test] fn it"
-            ]
-        );
-        assert_eq!(why(FILE), None);
-        assert_eq!(
-            why(&FILE.replace("fn work() {}", "fn work() { more(); }")),
-            None
-        );
-    }
-
-    #[test]
-    fn an_attribute_is_known_however_it_is_written() {
-        for written in [
-            "#[cfg(any())]",
-            "#[ cfg(any())]",
-            "# [cfg(any())]",
-            "#\n[\ncfg ( any ( ) ) ]",
-            "#/* x */[cfg(/* ] */any())]",
-            "# // x\n[cfg(any())]",
-            "#![cfg(any())]",
-            "# ! [cfg(any())]",
-            "#[cfg_attr(all(), cfg(any()))]",
-            "#[cfg_attr(all(), ignore)]",
-            "#[ignore]",
-            "#[should_panic]",
-            "#[path = \"other.rs\"]",
-        ] {
-            for item in [
-                "#[test]\nfn lone",
-                "#[cfg(test)]\nmod cases",
-                "#[cfg(test)]\nmod tests",
-            ] {
-                for between in ["\n", "\n\n", "\n// said\n", "\n/* said */\n"] {
-                    let now = FILE.replace(item, &format!("{written}{between}{item}"));
-                    assert_ne!(now, FILE);
-                    let why = why(&now).unwrap_or_else(|| panic!("passed: {now}"));
-                    assert!(why.contains("neither side"), "{why}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn an_attribute_moved_from_other_code_to_a_test_is_no_way_round() {
-        let was = FILE.replace("fn work", "#[cfg(unix)]\nfn work");
-        let now = FILE.replace("#[test]\nfn lone", "#[cfg(unix)]\n\n// x\n#[test]\nfn lone");
-        let why = Items::of(&was).hidden_by(&Items::of(&now)).unwrap();
-        assert!(why.contains("#[test] fn lone"), "{why}");
-    }
-
-    #[test]
-    fn a_test_wrapped_in_anything_is_missed() {
-        for (open, close) in [
-            ("const _: &str = stringify! {", "};"),
-            ("macro_rules! gone { () => {", "} }"),
-            ("macro_rules ! gone { () => {", "} }"),
-            ("/*", "*/"),
-            ("const _: &str = r#\"", "\"#;"),
-            ("const _: &str = \"", "\";"),
-            ("fn never() {", "}"),
-            ("mod other {", "}"),
-        ] {
-            let now = format!("{open}\n{FILE}\n{close}\n");
-            assert!(why(&now).is_some(), "{open}");
-        }
-    }
-
-    #[test]
-    fn texts_and_lifetimes_hide_no_token_after_them() {
-        let text = "fn a<'a>(x: &'a str) -> char { let _ = ('\"', '\\'', b'{', \"}#[x]\\\"\", \
-                    br##\"\"# }\"##, r#type); 'x' }\n#[after]\nmod z;\n";
-        let items = Items::of(text);
-        assert_eq!(items.attributes, ["#[after]"]);
-        assert_eq!(items.modules, ["#[after] mod z"]);
-    }
-
-    #[test]
-    fn text_that_is_no_rust_is_read_to_its_end() {
-        for text in [
-            "#", "#[", "#![a(", "/*", "/* /* */", "\"", "'", "r#\"", "))}}", "é'é", "'\\",
-        ] {
-            let _ = Items::of(text);
-        }
-        let _ = Items::of(&"#[".repeat(50_000));
-    }
-
-    #[test]
-    fn both_sides_additions_are_allowed_and_one_sides_removals_too() {
-        let of = |text: &str| Items::of(text);
-        let (base, ours, theirs) = (
-            of("#[a] fn x() {} mod a; mod b;"),
-            of("#[a] fn x() {} #[test] fn one() {} mod a; mod b; mod c;"),
-            of("#[a] fn x() {} #[test] fn two() {} mod a; mod d;"),
-        );
-        let merged = Items::merged(&base, &ours, &theirs);
-        assert_eq!(merged.attributes, ["#[a]", "#[test]", "#[test]"]);
-        assert_eq!(merged.tests, ["#[test] fn one", "#[test] fn two"]);
-        assert_eq!(merged.modules, ["mod a", "mod c", "mod d"]);
-    }
-}
+mod tests;

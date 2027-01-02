@@ -3,9 +3,23 @@ use crate::store::Resolution;
 use std::cell::Cell;
 
 const BASE: &str = "mod shared;
+mod r#checks;
+include!(\"checks.in\");
 
 fn greet() -> u8 {
     1
+}
+
+# [test]
+fn odd() {
+    assert!(greet() != 0);
+}
+
+#[
+    test
+]
+fn spread() {
+    assert!(greet() != 7);
 }
 
 #[cfg(test)]
@@ -194,7 +208,12 @@ fn an_answer_that_weakens_a_test_or_strays_is_refused_and_tries_end() {
     let hidden = both().replace("#[cfg(test)]", "#[cfg(any())]\n#[cfg(test)]");
     for (answer, why) in [
         (both().replace("        check_two();\n", ""), "check_two();"),
-        (both().replace("> 0", "> 9"), "assert!(greet() > 0);"),
+        (both().replace("> 0", "> 9"), "assert!(greet()>0);"),
+        (both().replace("greet() != 0", "true"), "changed fn odd"),
+        (
+            both().replace("include!(\"checks.in\");\n", ""),
+            "checks.in",
+        ),
         (
             both().replace(
                 "    #[test]\n    fn two",
@@ -202,20 +221,16 @@ fn an_answer_that_weakens_a_test_or_strays_is_refused_and_tries_end() {
             ),
             "#[ignore]",
         ),
-        (side("one", 30), "removed or changed"),
-        (both().replace("mod two;\n", ""), "stands: mod two"),
+        (side("one", 30), "It removed"),
+        (both().replace("mod two;\n", ""), "stands: `mod two;`"),
         (
             both().replace("mod two;", "#[path = \"gone.rs\"]\n\nmod two;"),
             "#[path=\"gone.rs\"]",
         ),
-        (hidden, "neither side has there: #[cfg(any())]"),
-        (
-            both().replace("#[cfg(test)]", "#[ cfg(any())]\n#[cfg(test)]"),
-            "neither side",
-        ),
+        (hidden, "changed mod tests in the file: `#[cfg(test)]"),
         (
             both().replace("#[cfg(test)]", "# [cfg(any())]\n// x\n#[cfg(test)]"),
-            "neither side",
+            "changed mod tests",
         ),
         (
             both().replace("mod shared;", "# ! [cfg(any())]\nmod shared;"),
@@ -239,6 +254,39 @@ fn an_answer_that_weakens_a_test_or_strays_is_refused_and_tries_end() {
         assert!(agent.asked.borrow()[1].task.contains(why));
         assert!(!agent.asked.borrow()[0].task.contains("earlier try"));
         assert_eq!(f.merges(), 1);
+    }
+}
+
+#[test]
+fn a_file_taken_in_only_for_tests_keeps_its_helpers_too() {
+    const HELP: &str = "pub fn holds(n: u8) -> bool {\n    n == 1\n}\n";
+    for (weakens, state) in [(true, MergeState::Conflict), (false, MergeState::Merged)] {
+        let gated = |text: String| text.replace("mod shared;", "#[cfg(test)]\nmod shared;");
+        let Some(f) = conflicted_with("true", gated, gated) else {
+            return;
+        };
+        let more = format!("{HELP}pub fn more() {{}}\n");
+        f.branch(
+            "three",
+            &[("lib.rs", &gated(side("two", 20))), ("shared.rs", &more)],
+        );
+        f.join("three");
+        let work = |dir: &Path| {
+            if !dir.join("shared.rs").exists() {
+                return Reply::GaveUp("Not this one.".into());
+            }
+            if weakens {
+                let help = more.replace("n == 1", "true");
+                fs::write(dir.join("shared.rs"), help).unwrap();
+            }
+            writes(gated(both()))(dir)
+        };
+        let agent = Scripted::new(&f, &work);
+        assert_eq!(agent.run(), Ok(RunEnd::Empty));
+        let entry = f.entry(3);
+        assert_eq!(entry.state, state, "{entry:?}");
+        let named = entry.resolution.note.contains("changed fn holds");
+        assert_eq!(named, weakens, "{entry:?}");
     }
 }
 
@@ -267,7 +315,7 @@ fn an_answer_may_not_touch_what_neither_side_did_or_do_nothing() {
                 fs::remove_file(dir.join("lib.rs")).unwrap();
                 Reply::Worked(dir.to_path_buf())
             },
-            "removed or changed",
+            "It removed",
         ),
         (
             |_| Reply::GaveUp("It asked for a card.".into()),
@@ -368,7 +416,7 @@ fn a_test_both_sides_changed_is_left_to_the_user() {
     assert_eq!(agent.run(), Ok(RunEnd::Empty));
     let entry = f.entry(2);
     assert_eq!(entry.state, MergeState::Conflict);
-    assert!(entry.resolution.note.contains("same tests in lib.rs"));
+    assert!(entry.resolution.note.contains("Both sides changed fn base"));
     assert_eq!((agent.times(), entry.resolution.tries), (0, 0));
 }
 

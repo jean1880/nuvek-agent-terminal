@@ -6,6 +6,7 @@ mod own_worktree;
 mod repo;
 mod resolve;
 mod rust_items;
+mod rust_tokens;
 mod scratch;
 #[cfg(test)]
 mod tests;

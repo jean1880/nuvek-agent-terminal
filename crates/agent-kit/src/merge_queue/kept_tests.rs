@@ -1,7 +1,5 @@
 use std::path::Path;
 
-use super::rust_items::{makes_a_test, Items};
-
 const TEST_FOLDERS: [&str; 10] = [
     "test",
     "tests",
@@ -18,14 +16,30 @@ const TEST_STEMS: [&str; 3] = ["test", "tests", "conftest"];
 const TEST_ENDINGS: [&str; 10] = [
     "_test", "_tests", "-test", "-tests", ".test", ".tests", "_spec", "-spec", ".spec", ".cy",
 ];
-const HIDES_RUST_TESTS: [&str; 4] = ["cfg!", "/*", "*/", "macro_rules!"];
-const RAW_TEXT_STARTS: [&str; 2] = ["r\"", "r#"];
 
-/// A line of a file, and whether it stands where both sides changed the same lines.
+/// One of the two sides of a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Ours,
+    Theirs,
+}
+
+/// A line of a file, and whose it is where both sides changed the same lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Line<'a> {
     pub text: &'a str,
-    pub clash: bool,
+    pub clash: Option<Side>,
+}
+
+/// Returns whether a file's or a module's name says that it holds tests.
+pub(super) fn is_test_name(name: &str) -> bool {
+    name.starts_with("test_")
+        || TEST_STEMS.contains(&name)
+        || TEST_ENDINGS.iter().any(|end| name.ends_with(end))
+        || ["Test", "Tests"].iter().any(|end| {
+            name.strip_suffix(end)
+                .is_some_and(|rest| rest.ends_with(|c: char| c.is_ascii_lowercase()))
+        })
 }
 
 /// Returns whether a file holds nothing but tests, or what they need, by its place or its name.
@@ -35,117 +49,41 @@ pub(super) fn is_test_file(path: &str) -> bool {
         dir.iter()
             .any(|part| TEST_FOLDERS.iter().any(|name| part == *name))
     });
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    in_folder
-        || stem.starts_with("test_")
-        || TEST_STEMS.contains(&stem.as_str())
-        || TEST_ENDINGS.iter().any(|end| stem.ends_with(end))
-        || ["Test", "Tests"].iter().any(|end| {
-            stem.strip_suffix(end)
-                .is_some_and(|rest| rest.ends_with(|c: char| c.is_ascii_lowercase()))
-        })
+    let stem = path.file_stem().map(|s| s.to_string_lossy());
+    in_folder || stem.is_some_and(|stem| is_test_name(&stem))
 }
 
-fn is_rust(path: &str) -> bool {
+/// Returns whether a file is Rust by its name.
+pub(super) fn is_rust(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|e| e == "rs")
 }
 
-fn indent(line: &str) -> usize {
-    line.len() - line.trim_start().len()
-}
-
-/// Returns for each line whether it belongs to a test.
-fn marked(path: &str, lines: &[Line<'_>]) -> Vec<bool> {
-    if is_test_file(path) {
-        return vec![true; lines.len()];
-    }
-    let mut marks = vec![false; lines.len()];
-    if !is_rust(path) {
-        return marks;
-    }
-    let mut at = 0;
-    while at < lines.len() {
-        if !makes_a_test(lines[at].text.trim_start()) {
-            at += 1;
-            continue;
-        }
-        let depth = indent(lines[at].text);
-        let mut in_item = false;
-        while at < lines.len() {
-            marks[at] = true;
-            let text = lines[at].text.trim();
-            let outer = !text.is_empty() && indent(lines[at].text) <= depth;
-            at += 1;
-            if in_item {
-                if outer && text.starts_with(['}', ')', ']']) && !text.ends_with('{') {
-                    break;
-                }
-            } else if !(text.is_empty() || text.starts_with("#[") || text.starts_with("//")) {
-                if outer && (text.ends_with(';') || text.ends_with('}')) {
-                    break;
-                }
-                in_item = true;
-            }
-        }
-    }
-    marks
-}
-
-/// Returns the lines of a file's tests without the blank ones, or nothing when both sides changed one of them.
+/// Returns the lines of a file of tests that is not Rust without the blank ones, or nothing when both sides changed one.
 pub(super) fn tests_in<'a>(path: &str, lines: &[Line<'a>]) -> Option<Vec<&'a str>> {
-    let marks = marked(path, lines);
-    let tests = || lines.iter().zip(&marks).filter(|(_, is_test)| **is_test);
-    if tests().any(|(line, _)| line.clash) {
+    if !is_test_file(path) {
+        return Some(Vec::new());
+    }
+    if lines.iter().any(|line| line.clash.is_some()) {
         return None;
     }
-    Some(
-        tests()
-            .map(|(line, _)| line.text.trim_end())
-            .filter(|text| !text.is_empty())
-            .collect(),
-    )
+    let texts = lines.iter().map(|line| line.text.trim_end());
+    Some(texts.filter(|text| !text.is_empty()).collect())
 }
 
 /// Returns a whole file's lines, none of which is a clash.
 pub(super) fn plain(text: &str) -> Vec<Line<'_>> {
     text.lines()
-        .map(|text| Line { text, clash: false })
+        .map(|text| Line { text, clash: None })
         .collect()
 }
 
-/// Returns what a Rust file holds that decides which tests are built, and nothing of any other file.
-pub(super) fn items(path: &str, text: &str) -> Items {
-    if is_rust(path) {
-        Items::of(text)
-    } else {
-        Items::default()
-    }
-}
-
-/// Returns whether a line starts a raw string, which can swallow the lines after it.
-fn starts_raw_text(line: &str) -> bool {
-    RAW_TEXT_STARTS.iter().any(|start| {
-        line.match_indices(start).any(|(at, _)| {
-            !line[..at]
-                .trim_end_matches(['b', 'c'])
-                .ends_with(|c: char| c.is_alphanumeric() || c == '_')
-        })
-    })
-}
-
-/// Returns the first line `now` holds more often than `before` that could keep a Rust test from being built.
-pub(super) fn hiding_line<'a>(path: &str, before: &str, now: &'a str) -> Option<&'a str> {
-    if !is_rust(path) {
-        return None;
-    }
-    let times = |text: &str, line: &str| text.lines().filter(|l| l.trim() == line).count();
-    now.lines().map(str::trim).find(|line| {
-        (HIDES_RUST_TESTS.iter().any(|token| line.contains(token)) || starts_raw_text(line))
-            && times(now, line) > times(before, line)
-    })
+/// Returns a file as one side has it where both changed the same lines.
+pub(super) fn as_one_side(lines: &[Line<'_>], side: Side) -> String {
+    lines
+        .iter()
+        .filter(|line| line.clash.is_none_or(|of| of == side))
+        .flat_map(|line| [line.text, "\n"])
+        .collect()
 }
 
 /// Says how the tests of an answer differ from those it had to keep, if they do.
@@ -176,52 +114,6 @@ pub(super) fn difference(path: &str, kept: &[&str], now: &[&str]) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const FILE: &str = "use a::b;
-
-#[cfg(test)]
-thread_local! {
-    static HOOK: u8 = 1;
-}
-
-#[cfg(not(test))]
-fn real() {}
-
-fn shipped() {
-    work();
-}
-
-#[cfg(test)]
-mod helpers;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn it_works() {
-        assert!(shipped());
-    }
-}
-
-fn after() {}
-";
-
-    #[test]
-    fn the_tests_inside_a_rust_file_are_told_from_its_code() {
-        let tests = tests_in("src/a.rs", &plain(FILE)).unwrap();
-        for line in [
-            "    static HOOK: u8 = 1;",
-            "mod helpers;",
-            "        assert!(shipped());",
-        ] {
-            assert!(tests.contains(&line), "{line}: {tests:?}");
-        }
-        for line in ["fn real() {}", "    work();", "fn after() {}", "use a::b;"] {
-            assert!(!tests.contains(&line), "{line}: {tests:?}");
-        }
-        assert_eq!(tests_in("src/a.py", &plain(FILE)), Some(Vec::new()));
-        let lone = "#[tokio::test]\nasync fn a(\n    x: u8,\n) {\n    b();\n}\nfn c() {}\n";
-        assert_eq!(tests_in("a.rs", &plain(lone)).unwrap().len(), 6);
-    }
 
     #[test]
     fn test_files_are_known_by_their_place_or_name() {
@@ -254,23 +146,12 @@ fn after() {}
             let why = difference("t", &kept, now).unwrap();
             assert!(why.contains(says), "{why}");
         }
-        let mut lines = plain(FILE);
-        lines[10].clash = true;
-        assert!(tests_in("src/a.rs", &lines).is_some());
-        let at = lines.iter().position(|l| l.text.contains("assert!"));
-        lines[at.unwrap()].clash = true;
-        assert_eq!(tests_in("src/a.rs", &lines), None);
-    }
-
-    #[test]
-    fn a_new_line_that_could_hide_a_test_is_found_and_a_known_one_is_not() {
-        let hidden = FILE.replace("use a::b;", "use a::b;\n/* x");
-        assert_eq!(hiding_line("a.rs", FILE, &hidden), Some("/* x"));
-        assert_eq!(hiding_line("a.rs", &hidden, &hidden), None);
-        assert_eq!(hiding_line("a.py", FILE, &hidden), None);
-        let raw = "const X: &str = r#\"\nlet why = \"an error\";\n";
-        assert_eq!(hiding_line("a.rs", "", raw), raw.lines().next());
-        assert_eq!(hiding_line("a.rs", raw.lines().next().unwrap(), raw), None);
-        assert_eq!(items("a.py", FILE), Items::default());
+        let mut lines = plain("a\n\nb\n");
+        assert_eq!(tests_in("a_test.go", &lines), Some(vec!["a", "b"]));
+        assert_eq!(tests_in("a.go", &lines), Some(Vec::new()));
+        lines[0].clash = Some(Side::Ours);
+        assert_eq!(tests_in("a_test.go", &lines), None);
+        assert_eq!(as_one_side(&lines, Side::Ours), "a\n\nb\n");
+        assert_eq!(as_one_side(&lines, Side::Theirs), "\nb\n");
     }
 }

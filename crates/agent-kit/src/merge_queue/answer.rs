@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::kept_tests::{difference, hiding_line, is_test_file, items, plain, tests_in, Line};
-use super::rust_items::Items;
+use super::kept_tests::{
+    as_one_side, difference, is_rust, is_test_file, plain, tests_in, Line, Side,
+};
+use super::rust_items::{Expected, Parts};
 use super::scratch::{pair, said, text, Scratch};
 use crate::git::failure_message;
 
 pub(super) const MAX_DIFF_BYTES: usize = 64 * 1024;
 const REGULAR: [&str; 2] = ["100644", "100755"];
 const GONE: &str = "000000";
+const PARENTS: usize = 16;
 
 /// The merge an agent starts from, with its conflicts marked, and what its answer must keep.
 #[derive(Debug)]
@@ -22,12 +25,24 @@ pub(super) struct Start {
 }
 
 /// What a file in conflict must still hold once it is resolved.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Kept {
-    tests: Vec<String>,
-    items: Items,
+    must: Must,
     marked: bool,
 }
+
+/// What an answer must keep of a file.
+#[derive(Debug)]
+enum Must {
+    Lines(Vec<String>),
+    Rust {
+        only_tests: bool,
+        any_of: Vec<Expected>,
+    },
+}
+
+/// The versions of a file in conflict: before the two sides, and on each.
+type Versions = [Option<String>; 3];
 
 /// An agent's work as the queue took it: a tree, or why there is none to test.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +82,7 @@ fn with_both_sides<'a>(marked: &'a str, before: &str, tip: &str) -> Option<Vec<L
         if !line.starts_with(&open) {
             out.push(Line {
                 text: line,
-                clash: false,
+                clash: None,
             });
             continue;
         }
@@ -82,10 +97,103 @@ fn with_both_sides<'a>(marked: &'a str, before: &str, tip: &str) -> Option<Vec<L
         let base = only(&|l| l.starts_with("||||||| "))?;
         let middle = only(&|l| l == "=======").filter(|at| *at > base)?;
         let clash = middle > base + 1;
-        let sides = block[..base].iter().chain(&block[middle + 1..]);
-        out.extend(sides.map(|text| Line { text, clash }));
+        for (lines, side) in [
+            (&block[..base], Side::Ours),
+            (&block[middle + 1..], Side::Theirs),
+        ] {
+            let clash = clash.then_some(side);
+            out.extend(lines.iter().map(|text| Line { text, clash }));
+        }
     }
     Some(out)
+}
+
+/// Returns the name a Rust file has as a module, and the files that could take it in by that name.
+fn taken_in_by(path: &str) -> Option<(String, Vec<String>)> {
+    let path = Path::new(path);
+    let (stem, dir) = (path.file_stem()?.to_str()?, path.parent()?);
+    let (name, dir) = match stem {
+        "mod" => (dir.file_name()?.to_str()?, dir.parent()?),
+        _ => (stem, dir),
+    };
+    let inside = ["mod.rs", "lib.rs", "main.rs"].map(|file| dir.join(file));
+    let beside = (!dir.as_os_str().is_empty()).then(|| dir.with_extension("rs"));
+    let all = inside.into_iter().chain(beside);
+    let others = all.filter(|parent| parent != path);
+    let others = others.filter_map(|parent| parent.to_str().map(str::to_owned));
+    Some((name.to_owned(), others.collect()))
+}
+
+/// Says that a file cannot be judged, as it is or as an answer left it.
+fn unread(path: &str, why: &str) -> String {
+    format!("{path} cannot be read as Rust with certainty: {why}.")
+}
+
+/// Returns what an answer must keep of a Rust file in conflict, or why nobody but the user can say.
+fn rust_must(
+    path: &str,
+    only_tests: bool,
+    versions: &Versions,
+    lines: &[Line<'_>],
+) -> Result<Must, String> {
+    let both = |name: &str| {
+        format!("Both sides changed {name} in {path}, and only you can say which are right.")
+    };
+    let read = |text: &Option<String>| {
+        let text = text.as_deref().unwrap_or_default();
+        Parts::of(text, only_tests).map_err(|why| unread(path, &why))
+    };
+    let (base, ours, theirs) = (
+        read(&versions[0])?,
+        read(&versions[1])?,
+        read(&versions[2])?,
+    );
+    let any_of = if versions[0].is_some() && versions[1..].contains(&None) {
+        if [&base, &ours, &theirs].iter().any(|side| side.hold_tests()) {
+            return Err(both("the same tests"));
+        }
+        let left = if versions[1].is_some() { ours } else { theirs };
+        vec![Expected::default(), left.expected()]
+    } else {
+        let by_git = [Side::Ours, Side::Theirs]
+            .map(|side| Parts::of(&as_one_side(lines, side), only_tests).ok());
+        let by_git = match by_git {
+            [Some(one), Some(other)] => Some([one, other]),
+            _ => None,
+        };
+        vec![Expected::merged(&base, &ours, &theirs, by_git.as_ref()).map_err(|name| both(&name))?]
+    };
+    Ok(Must::Rust { only_tests, any_of })
+}
+
+impl Must {
+    /// Returns whether an answer's file has tests or should have, and why it is refused if it is.
+    fn judge(&self, path: &str, now: &str) -> (bool, Option<String>) {
+        match self {
+            Self::Lines(kept) => {
+                let (lines, kept) = (plain(now), kept.iter().map(String::as_str));
+                let now = tests_in(path, &lines).unwrap_or_default();
+                let kept: Vec<&str> = kept.collect();
+                let holds = !(now.is_empty() && kept.is_empty());
+                (holds, difference(path, &kept, &now))
+            }
+            Self::Rust { only_tests, any_of } => {
+                let now = match Parts::of(now, *only_tests) {
+                    Ok(now) => now,
+                    Err(why) => return (true, Some(unread(path, &why))),
+                };
+                let holds = now.hold_tests() || any_of.iter().any(Expected::hold_tests);
+                let mut why = None;
+                for expected in any_of {
+                    why = expected.refuses(&now);
+                    if why.is_none() {
+                        break;
+                    }
+                }
+                (holds, why.map(|why| format!("In {path}: {why}")))
+            }
+        }
+    }
 }
 
 /// Cuts a text at a line near `most` bytes, and says so.
@@ -220,16 +328,14 @@ impl Scratch<'_> {
         if versions.values().any(|(mode, _)| !REGULAR.contains(mode)) {
             return Ok(Err(format!("{path} is not a plain file on both sides.")));
         }
-        let mut lists = Vec::new();
-        for stage in ["1", "2", "3"] {
-            let text = match versions.get(stage) {
-                Some((_, blob)) => match self.blob(blob)? {
-                    Some(text) => text,
-                    None => return Ok(Err(format!("{path} is not a text file."))),
-                },
-                None => String::new(),
-            };
-            lists.push(items(path, &text));
+        let mut texts: Versions = [None, None, None];
+        for (text, stage) in texts.iter_mut().zip(["1", "2", "3"]) {
+            if let Some((_, blob)) = versions.get(stage) {
+                *text = self.blob(blob)?;
+                if text.is_none() {
+                    return Ok(Err(format!("{path} is not a text file.")));
+                }
+            }
         }
         let marked = self.file(tree, path)?.unwrap_or_default();
         let Some(lines) = with_both_sides(&marked, before, tip) else {
@@ -239,16 +345,57 @@ impl Scratch<'_> {
         if whole && lines.len() == marked.lines().count() {
             return Ok(Err(format!("{path} cannot be merged as text.")));
         }
+        let is_marked = lines.len() != marked.lines().count();
+        if is_rust(path) {
+            let only_tests = self.is_for_tests(path, before, tip)?;
+            let must = rust_must(path, only_tests, &texts, &lines);
+            return Ok(must.map(|must| Kept {
+                must,
+                marked: is_marked,
+            }));
+        }
         Ok(match tests_in(path, &lines) {
             Some(tests) if whole || tests.is_empty() => Ok(Kept {
-                tests: tests.into_iter().map(str::to_owned).collect(),
-                items: Items::merged(&lists[0], &lists[1], &lists[2]),
-                marked: lines.len() != marked.lines().count(),
+                must: Must::Lines(owned(tests)),
+                marked: is_marked,
             }),
             _ => Err(format!(
                 "Both sides changed the same tests in {path}, and only you can say which are right."
             )),
         })
+    }
+
+    /// Returns whether a Rust file is for tests alone, by its name or by how either side takes it in.
+    fn is_for_tests(&self, path: &str, before: &str, tip: &str) -> Result<bool, String> {
+        Ok(is_test_file(path)
+            || self.is_taken_in_for_tests(before, path)?
+            || self.is_taken_in_for_tests(tip, path)?)
+    }
+
+    /// Returns whether a commit takes a Rust file in through a module that is for tests alone.
+    fn is_taken_in_for_tests(&self, commit: &str, path: &str) -> Result<bool, String> {
+        let mut path = path.to_owned();
+        for _ in 0..PARENTS {
+            let Some((name, parents)) = taken_in_by(&path) else {
+                return Ok(false);
+            };
+            let mut above = None;
+            for parent in parents {
+                let Some(text) = self.file(commit, &parent)? else {
+                    continue;
+                };
+                match Parts::of(&text, is_test_file(&parent)).map(|p| p.takes_module(&name)) {
+                    Err(_) | Ok(Some(true)) => return Ok(true),
+                    Ok(Some(false)) => above = Some(parent),
+                    Ok(None) => {}
+                }
+            }
+            match above {
+                Some(parent) => path = parent,
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Reads the files an agent left in its worktree as a tree, running nothing of theirs.
@@ -349,21 +496,31 @@ impl Scratch<'_> {
                 now => now.unwrap_or_default(),
             };
             let was = was.unwrap_or_default();
-            let clean = || Kept {
-                tests: owned(tests_in(path, &plain(&was))),
-                items: items(path, &was),
-                marked: false,
-            };
             let made;
-            let kept = match start.kept.get(path) {
-                Some(kept) => kept,
+            let must = match start.kept.get(path) {
+                Some(kept) => &kept.must,
+                None if is_rust(path) => {
+                    let only_tests = self.is_for_tests(path, &start.before, &start.tip)?;
+                    made = match Parts::of(&was, only_tests) {
+                        Ok(parts) => Must::Rust {
+                            only_tests,
+                            any_of: vec![parts.expected()],
+                        },
+                        Err(why) => {
+                            refuse(unread(path, &why));
+                            with_tests.push(path.clone());
+                            continue;
+                        }
+                    };
+                    &made
+                }
                 None => {
-                    made = clean();
+                    made = Must::Lines(owned(tests_in(path, &plain(&was)).unwrap_or_default()));
                     &made
                 }
             };
-            let tests = owned(tests_in(path, &plain(&now)));
-            if !(tests.is_empty() && kept.tests.is_empty()) {
+            let (holds_tests, weakened) = must.judge(path, &now);
+            if holds_tests {
                 with_tests.push(path.clone());
             }
             let left = [&start.before, &start.tip];
@@ -378,20 +535,8 @@ impl Scratch<'_> {
                 refuse(format!("It left a conflict in {path}."));
                 continue;
             }
-            let (old, new): (Vec<&str>, Vec<&str>) = (
-                kept.tests.iter().map(String::as_str).collect(),
-                tests.iter().map(String::as_str).collect(),
-            );
-            if let Some(reason) = difference(path, &old, &new) {
+            if let Some(reason) = weakened {
                 refuse(reason);
-            }
-            if let Some(reason) = kept.items.hidden_by(&items(path, &now)) {
-                refuse(format!("In {path}: {reason}"));
-            }
-            if let Some(line) = hiding_line(path, &was, &now) {
-                refuse(format!(
-                    "It added a line to {path} that could hide tests from the build: {line}"
-                ));
             }
         }
         let touched = |path: &String| changed.iter().any(|file| file.path == *path);
@@ -447,13 +592,9 @@ impl Scratch<'_> {
     }
 }
 
-/// Returns lines as texts of their own, none when there are none to speak of.
-fn owned(lines: Option<Vec<&str>>) -> Vec<String> {
-    lines
-        .unwrap_or_default()
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+/// Returns lines as texts of their own.
+fn owned(lines: Vec<&str>) -> Vec<String> {
+    lines.into_iter().map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -465,21 +606,39 @@ mod tests {
         let text = "a\n<<<<<<< aaa\nours\n||||||| 123\n=======\ntheirs\n>>>>>>> bbb\nz\n\
                     <<<<<<< aaa\n1\n||||||| 123\n0\n=======\n2\n>>>>>>> bbb\n";
         let lines = with_both_sides(text, "aaa", "bbb").unwrap();
-        let read: Vec<(&str, bool)> = lines.iter().map(|l| (l.text, l.clash)).collect();
+        let read: Vec<(&str, Option<Side>)> = lines.iter().map(|l| (l.text, l.clash)).collect();
         assert_eq!(
             read,
             [
-                ("a", false),
-                ("ours", false),
-                ("theirs", false),
-                ("z", false),
-                ("1", true),
-                ("2", true)
+                ("a", None),
+                ("ours", None),
+                ("theirs", None),
+                ("z", None),
+                ("1", Some(Side::Ours)),
+                ("2", Some(Side::Theirs))
             ]
         );
         let unclear = text.replacen("ours", "ours\n=======", 1);
         assert_eq!(with_both_sides(&unclear, "aaa", "bbb"), None);
         assert_eq!(with_both_sides(text, "ccc", "bbb").unwrap().len(), 15);
+    }
+
+    #[test]
+    fn a_file_is_looked_for_in_every_file_that_could_take_it_in() {
+        let of = |path: &str| {
+            let (name, parents) = taken_in_by(path).unwrap();
+            format!("{name}: {}", parents.join(" "))
+        };
+        assert_eq!(
+            of("src/a/b.rs"),
+            "b: src/a/mod.rs src/a/lib.rs src/a/main.rs src/a.rs"
+        );
+        assert_eq!(
+            of("src/a/mod.rs"),
+            "a: src/mod.rs src/lib.rs src/main.rs src.rs"
+        );
+        assert_eq!(of("b.rs"), "b: mod.rs lib.rs main.rs");
+        assert!(!of("lib.rs").contains(" lib.rs"));
     }
 
     #[test]

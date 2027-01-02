@@ -382,8 +382,9 @@ impl<S: QueueStore> Runner<'_, S> {
              - Change only files that one of the two sides changed.\n\
              - Keep every test of both sides word for word. Where both added tests at one place, \
              keep those of {into} first, then those of {branch}. Add no test and no setting that \
-             leaves one out. In Rust files, write no attribute that neither side has, and leave \
-             each test and each `mod` line in the module it is in.\n\
+             leaves one out. In Rust files, keep the attributes, `mod` and `use` lines, macros and \
+             macro calls of both sides, each where it is, and add none that neither side has; \
+             write a path out in full if you need another name.\n\
              - Leave no conflict mark behind.\n\
              The app checks this itself and then runs all tests. If the two cannot both be kept, \
              change nothing and say why.\n\n\

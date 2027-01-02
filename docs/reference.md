@@ -939,7 +939,7 @@ The agent works as a sub-agent in a thread of its own, called "Merge queue: … 
 that agent's quota. It starts in a new worktree that holds the merge with its conflicts marked, and
 is told both sides, the tasks they were given as far as the app knows them, and the files that
 conflict. It has tools to read and edit files there and no others, also when it goes on after the
-app restarts: it runs no command, uses no MCP server of yours and starts no other agent. If it asks
+app restarts: it runs no command, has no MCP server and starts no other agent. If it asks
 for something only you can answer or allow, or is not done after 30 minutes, it is stopped. The
 queue waits for it. The worktree and its branch `agent-terminal/…` stay when the agent changed
 something; remove them as you would any sub-agent's. Git that the app runs in this worktree, for
@@ -949,12 +949,23 @@ files kept by a filter such as Git LFS show up as they are stored.
 The queue makes the merge commit from the files itself, and refuses an answer that:
 
 - leaves a conflict mark, changes nothing, or changes a file neither side changed;
-- removes, changes or adds a line in a test of either side, deletes a file of tests, or hides a
-  test. Tests are files that are tests by their name or folder, and the `#[test]` and
-  `#[cfg(test)]` items in Rust files;
-- adds an attribute to a Rust file that neither side has there, such as `#[ignore]` or `#[cfg]`,
-  however it is written, or moves a test or a `mod` line to another module;
+- removes, changes or adds a line in a file of tests, which is one by its name or folder, or deletes
+  such a file;
+- changes a test in a Rust file, or what it needs to run (below);
 - fails the tests twice in the sandbox.
+
+Rust files are compared as the compiler reads them, so blanks, line breaks and comments make no
+difference. The answer must hold exactly what the two sides give, each in the module it is in:
+
+- every test, and everything else in a module or a file that is there for tests, word for word. A
+  function with an attribute the queue does not know counts as a test;
+- `mod` and `use` lines, `macro_rules!` definitions, and macro calls outside functions, such as
+  `include!`;
+- attributes, and inside functions the code under `#[cfg(test)]` and the calls of `cfg!` and
+  `include!`.
+
+The agent is free to change only ordinary code: the bodies and signatures of functions, types,
+constants and `impl` blocks. A Rust file that cannot be read with certainty is refused.
 
 After a refusal a second agent is told the reason and tries once more. Failed tests are run again
 before that try too, so one unlucky run never costs an agent's work. Two tries are the limit: a
@@ -962,17 +973,24 @@ first refusal is often a slip that the reason mends, and a third would mostly co
 branch is set aside. Open its row to read the reason and what the agent changed in files with
 tests, which is also shown for an answer that was merged. If the tests also fail on one side alone,
 the answer is not blamed and not tried again, but it is not merged either: mend that side first. If
-both sides changed the same lines of a test, no agent is asked, because only you can say which are
-right. A try cut short by **Stop** or by closing the app counts as one. An agent that could not be
+both sides changed the same lines of a test, the same macro or the same macro call, no agent is
+asked, because only you can say which are right. A try cut short by **Stop** or by closing the app counts as one. An agent that could not be
 started does not: the branch is set aside, and its row says why no agent worked on it.
 
 The check cannot see everything. Read what an agent resolved before you release it, above all:
 
-- code that behaves differently when it is tested;
-- settings of the test runner, or a manifest such as `Cargo.toml`, in a file one side changed;
-- tests written inside source files of languages other than Rust, and Rust doctests.
+- code that behaves differently when it is tested, a helper that tests call but that stands among
+  ordinary code, and a new name in the code that hides one a test uses;
+- settings of the test runner, a manifest such as `Cargo.toml`, a build script, or data that tests
+  read from outside a folder for tests, in a file one side changed;
+- tests written inside source files of languages other than Rust, and Rust doctests;
+- Rust tests that a procedural macro makes from ordinary code;
+- Rust code in a file whose name does not end in `.rs`, and helpers in a file that tests take in
+  through `#[path]`, `include!` or a module written inside another. Functions marked as tests there
+  are still kept.
 
-It is also strict: an answer that rightly adapts a test to the other side is refused.
+It is also strict: an answer that rightly adapts a test to the other side is refused, and so is one
+that drops a `use` line no longer needed.
 
 #### The work report
 

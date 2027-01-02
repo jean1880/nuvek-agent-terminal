@@ -831,18 +831,21 @@ Architectural mandates, standards, and workflows for this codebase.
   with `accept_edits` and the `edit` capability under a root thread without a process; an open
   request, a time limit, Stop or the app's end stops it, and nothing waits for a user.
   `ChildSpec::for_merge` limits it to file tools at launch, at its startup check and in
-  `ChildAuthority`, and it starts no agent. The launch record keeps the limit; a record with one that
+  `ChildAuthority`, without the bridge or any other MCP server, and it starts no agent. The launch record keeps the limit; a record with one that
   cannot be read is limited. `queue_agent::keeps_to_files` admits only Claude: offer another driver
   only once its every call, reads included, passes the app's gate. The worktree is made, checked and
   removed by `merge_queue::OwnWorktree` through the queue's own git directory, never with
   `git worktree`. Its settings folder holds the mark `git/own.rs` looks for, and git that the app
   runs in a marked worktree gets settings that start no hook, file monitor or filter.
   `merge_queue/answer.rs` reads the worktree into a tree with the queue's own git directory, and the
-  queue makes the merge commit. `kept_tests.rs` is the rule for tests, which trusts nothing the
-  agent says: the lines of test files and of Rust's test items must be those git itself merges, with
-  both additions at a conflict, and nothing may be added that hides them. `rust_items.rs` reads Rust
-  token by token for that, so spacing and comments change nothing. When
-  both sides changed the same test lines no agent is asked. A kept answer is tested in the same
+  queue makes the merge commit. The rule for tests trusts nothing the agent says. `kept_tests.rs`
+  holds the lines of test files that are not Rust to those git itself merges. Rust is never judged
+  by lines: `rust_tokens.rs` takes a file apart, and `rust_items.rs` merges what decides its tests
+  from the three versions (tests, test modules whole, `mod`, `use`, macros, attributes). The answer
+  must hold exactly that; only ordinary code is free, by a list of what is free, and a file, an item
+  or an attribute it does not know is refused or kept as a test. When both sides changed the same
+  part and git does not settle it, no agent is asked. Add a trick to the table in
+  `rust_items/tests.rs`, or to the list in `docs/reference.md` of what the rule cannot see. A kept answer is tested in the same
   sandbox as any merge and lands by the same `land`; a red tree never lands, also when a side alone
   is as red. `resolve_tests` and `queue_agent_tests` prove these.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota

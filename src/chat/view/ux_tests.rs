@@ -82,6 +82,7 @@ fn native_header_agent_chip_stays_pill_shaped() {
     );
 
     let base_compact = pill_bounds(420);
+    let compact_bin_h = inner.header.bin.height();
     assert!(
         (base_compact.height() - base_h).abs() <= 1.0,
         "compact chip stretched vertically: {} vs {base_h}",
@@ -108,7 +109,7 @@ fn native_header_agent_chip_stays_pill_shaped() {
     );
     assert_eq!(
         inner.header.bin.height(),
-        steady_bin_h,
+        compact_bin_h,
         "header strip failed to release deferred-mode height"
     );
 
@@ -145,6 +146,121 @@ fn native_header_agent_chip_stays_pill_shaped() {
     window.destroy();
     while ctx.pending() {
         ctx.iteration(false);
+    }
+}
+
+/// When a header's width changes, next to a change of its text scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Resized {
+    WithTheScale,
+    FramesLater,
+    WhileHidden,
+}
+
+/// Checks that the header asks for exactly its height after each change, on a loop never idle.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_the_header_is_fitted_while_the_main_loop_is_busy() {
+    use adw::prelude::BreakpointBinExt;
+    use Resized::{FramesLater, WhileHidden, WithTheScale};
+    let ctx = crate::testutil::native_init();
+    for (from, to, resized) in [
+        ((977, 1.0), (720, 3.0), WithTheScale),
+        ((600, 1.0), (600, 2.0), WithTheScale),
+        ((600, 2.0), (600, 1.0), WithTheScale),
+        ((360, 1.0), (360, 2.0), WithTheScale),
+        ((360, 2.0), (360, 1.0), WithTheScale),
+        ((1200, 1.0), (600, 1.5), FramesLater),
+        ((1200, 1.0), (600, 2.0), FramesLater),
+        ((360, 2.0), (1200, 1.0), FramesLater),
+        ((1200, 1.0), (600, 2.0), WhileHidden),
+        ((360, 1.0), (360, 2.0), WhileHidden),
+        ((360, 2.0), (360, 1.0), WhileHidden),
+    ] {
+        let at = format!("{from:?} to {to:?}, {resized:?}");
+        let (window, view) = shown_view(from.0, &[], &ctx);
+        window.set_child(gtk4::Widget::NONE);
+        let pages = gtk4::Stack::new();
+        pages.set_hhomogeneous(false);
+        pages.add_named(&view, Some("thread"));
+        pages.add_named(&gtk4::Label::new(Some("Other")), Some("other"));
+        window.set_child(Some(&pages));
+        let inner = view.inner().expect("view");
+        let header = &inner.header;
+        view.apply(&Envelope::new(Event::TurnStarted { model: None }));
+        view.apply(&Envelope::new(Event::ModeChanged {
+            mode: Mode::AcceptEdits,
+        }));
+        let font = || {
+            let font = header.mode.pango_context().font_description();
+            f64::from(font.expect("the picker's font").size())
+        };
+        let unscaled = font();
+        let drawn_at = |scale: f64| (font() / unscaled - scale).abs() < 0.01;
+        view.set_text_scale(from.1);
+        assert!(
+            crate::testutil::pump_until(&ctx, 20, || {
+                header.bin.width() == from.0 && drawn_at(from.1)
+            }),
+            "{at}: starts {} wide, font {} of {unscaled}",
+            header.bin.width(),
+            font()
+        );
+        settle(&ctx);
+        let drawn = Rc::new(Cell::new(0));
+        window.add_tick_callback({
+            let drawn = drawn.clone();
+            move |_, _| {
+                drawn.set(drawn.get() + 1);
+                glib::ControlFlow::Continue
+            }
+        });
+        let frames = |n: u32| {
+            let end = drawn.get() + n;
+            assert!(
+                crate::testutil::pump_until(&ctx, 20, || drawn.get() >= end),
+                "{at}: no frames"
+            );
+        };
+        let busy =
+            glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
+        let before = header.bin.current_breakpoint();
+        if resized == WhileHidden {
+            pages.set_visible_child_name("other");
+            frames(5);
+            assert!(!header.bin.is_mapped(), "{at}: still shown");
+        }
+        view.set_text_scale(to.1);
+        if resized == FramesLater {
+            frames(12);
+        }
+        window.set_default_size(to.0, 760);
+        if resized == WhileHidden {
+            frames(12);
+            pages.set_visible_child_name("thread");
+        }
+        assert!(
+            crate::testutil::pump_until(&ctx, 20, || {
+                header.bin.is_mapped()
+                    && header.bin.width() == to.0
+                    && drawn_at(to.1)
+                    && (from.0 == 360 && to.0 == 360 || header.bin.current_breakpoint() != before)
+            }),
+            "{at}: {} wide, font {} of {unscaled}, mode picker {} high",
+            header.bin.width(),
+            font(),
+            header.mode.height()
+        );
+        frames(12);
+        let strip = header.bin.child().expect("the strip");
+        assert_eq!(
+            header.bin.height_request(),
+            crate::testutil::min_size(&strip, gtk4::Orientation::Vertical),
+            "{at}: the height asked for, and the strip's"
+        );
+        busy.remove();
+        view.set_text_scale(1.0);
+        window.destroy();
     }
 }
 

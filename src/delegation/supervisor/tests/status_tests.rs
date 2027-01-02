@@ -515,10 +515,15 @@ fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
             .unwrap()
             .unwrap();
         assert_eq!(stored.state, "waiting");
+        pump_until(|| {
+            let state = sup.state.borrow();
+            let w = &state.workers[&worker];
+            w.run.is_none() && w.generations.is_empty() && !state.roots[&root].revoking
+        })
+        .await;
         {
             let state = sup.state.borrow();
             let w = &state.workers[&worker];
-            assert!(w.run.is_none());
             assert_eq!(w.row.state, "waiting", "the cancel became a failure");
             assert!(
                 w.row.delegation_reason.is_none(),

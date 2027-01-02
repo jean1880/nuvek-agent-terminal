@@ -248,6 +248,7 @@ impl Supervisor {
                     ));
                 }
             }
+            self.recheck_lease(worker).await?;
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)
                 .await?;
@@ -288,13 +289,18 @@ impl Supervisor {
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)
                 .await?;
-            let (ready, failed) = {
+            let (ready, failed, why) = {
                 let state = self.state.borrow();
                 let w = &state.workers[worker];
-                (w.readback.ready, w.row.state == "failed")
+                let failed = w.row.state == "failed";
+                let why = w.row.delegation_reason.clone().filter(|_| failed);
+                (w.readback.ready, failed, why)
             };
             if ready {
                 return Ok(());
+            }
+            if let Some(why) = why {
+                return Err(error(ErrorCode::ProviderUnavailable, &why));
             }
             if failed || start.elapsed() > give_up {
                 return Err(error(
@@ -617,9 +623,13 @@ impl Supervisor {
             None
         };
         let wid = worker.clone();
+        let admin = lease.as_ref().and_then(|lease| lease.admin.clone());
         let prepared = self
             .services
             .durable("prepare child backing thread", move |s| {
+                if let Some(admin) = &admin {
+                    s.set_delegation_worktree_admin(wid.as_str(), admin)?;
+                }
                 let row = s
                     .delegation_worker(wid.as_str())?
                     .ok_or(agent_kit::store::StoreError::WriterGone)?;
@@ -867,15 +877,13 @@ impl Supervisor {
                 gtk4::glib::timeout_future(std::time::Duration::from_millis(5)).await;
             }
         }
-        if let Some(lease) = spec.lease.clone() {
-            gtk4::gio::spawn_blocking(move || super::workspace::verify_lease(&lease))
-                .await
-                .map_err(|_| {
-                    error(
-                        ErrorCode::UnsupportedWorkspace,
-                        "lease verification worker failed",
-                    )
-                })??;
+        self.recheck_lease(&spec.worker).await?;
+        #[cfg(test)]
+        {
+            let hold = self.state.borrow().hold_checked_launch.clone();
+            while hold.as_ref().is_some_and(|h| h.get()) {
+                gtk4::glib::timeout_future(std::time::Duration::from_millis(5)).await;
+            }
         }
         self.resolve_codex_folder(spec).await?;
         if spec.driver == Driver::Agy {
@@ -884,6 +892,47 @@ impl Supervisor {
         self.stage_with_child_mcp(&spec.worker, generation, &spec.profile, child_mcp)
             .await?;
         self.load_project_instructions(spec).await;
+        self.recheck_lease(&spec.worker).await
+    }
+    /// Verifies the worktree a worker is about to start in, and records which one it is.
+    pub(super) async fn recheck_lease(&self, worker: &WorkerId) -> Result<(), ToolError> {
+        let held = {
+            let state = self.state.borrow();
+            let spec = state.child_specs.get(worker);
+            spec.and_then(|spec| Some((spec.lease.clone()?, spec.for_merge)))
+        };
+        let Some((mut lease, for_merge)) = held else {
+            return Ok(());
+        };
+        let unrecorded = lease.admin.is_none();
+        let admin = gtk4::gio::spawn_blocking(move || {
+            let admin = super::workspace::admin_of(&lease)?;
+            lease.admin = Some(admin.clone());
+            super::workspace::verify_launch(&lease, for_merge).map(|()| admin)
+        })
+        .await
+        .map_err(|_| {
+            error(
+                ErrorCode::UnsupportedWorkspace,
+                "lease verification worker failed",
+            )
+        })??;
+        if unrecorded {
+            if let Some(lease) = self
+                .state
+                .borrow_mut()
+                .child_specs
+                .get_mut(worker)
+                .and_then(|spec| spec.lease.as_mut())
+            {
+                lease.admin = Some(admin.clone());
+            }
+            let worker = worker.clone();
+            self.services
+                .write("record a worker's worktree", None, true, move |s| {
+                    s.set_delegation_worktree_admin(worker.as_str(), &admin)
+                });
+        }
         Ok(())
     }
     pub(super) fn build_child(
@@ -1169,24 +1218,6 @@ impl Supervisor {
             Some(run) => self.claim_run_end(worker, run),
             None => fresh,
         }
-    }
-    /// Tells `worker`'s parent, once, what went wrong with it.
-    pub(super) fn report_trouble(self: &Rc<Self>, worker: &WorkerId, text: String) {
-        let sup = self.clone();
-        let worker = worker.clone();
-        gtk4::glib::spawn_future_local(async move {
-            let told = sup
-                .services
-                .durable("report delegated worker trouble", move |s| {
-                    s.report_worker_trouble(&worker, &text)
-                })
-                .await;
-            match told {
-                Ok(Some(parent)) => sup.notify_reports(&parent),
-                Ok(None) => {}
-                Err(e) => tracing::warn!(reason = %e.message, "a worker's trouble was not told"),
-            }
-        });
     }
     /// Stores a worker's failure, with a report of it when `tell` is set.
     pub(super) async fn persist_worker_failure(

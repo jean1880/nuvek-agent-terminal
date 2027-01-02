@@ -375,6 +375,9 @@ fn sends_queued_during_dispatch_fail_when_the_worker_is_lost() {
                 },
                 "{loss:?}: the sender can read the stored failure"
             );
+            pump_until(|| !lost_notices(&sup, &root, &worker).is_empty()).await;
+            glib::timeout_future(Duration::from_millis(100)).await;
+            assert_eq!(lost_notices(&sup, &root, &worker).len(), 1, "{loss:?}");
             stop(&sup).await;
         });
     }
@@ -1675,6 +1678,240 @@ fn a_secret_at_the_results_bound_is_redacted_before_it_is_cut() {
                 "a piece of the secret survived the cut"
             );
         }
+        stop(&sup).await;
+    });
+}
+
+/// An idle worker in its own worktree whose process has ended.
+async fn ended_isolated(
+    sup: &Rc<Supervisor>,
+    root: &WorkerId,
+    dir: &std::path::Path,
+    key: &str,
+) -> (WorkerId, crate::delegation::WorktreeLease) {
+    if !dir.join(".git").exists() {
+        agent_kit::test_support::init_repo_at(dir, &[("README.md", b"x\n")]);
+    }
+    sup.state.borrow_mut().workers.get_mut(root).unwrap().mode = Mode::AcceptEdits;
+    let mut request = spawn_request(key);
+    request.task_mode = TaskMode::AcceptEdits;
+    request.workspace = WorkspaceRequest::IsolatedWorktree { base: None };
+    let worker = spawned(&sup.spawn_worker(root, request).await.unwrap());
+    pump_until(|| {
+        let state = sup.state.borrow();
+        let w = &state.workers[&worker];
+        assert_ne!(w.row.state, "failed", "{:?}", w.row.delegation_reason);
+        w.row.state == "completed" && w.run.is_none()
+    })
+    .await;
+    sup.child_session(&worker).unwrap().shutdown(true);
+    pump_until(|| sup.state.borrow().workers[&worker].generations.is_empty()).await;
+    settled(sup, root).await;
+    let lease = sup.state.borrow().child_specs[&worker].lease.clone();
+    (worker, lease.expect("its own worktree"))
+}
+
+/// The lost-message notices `worker` left for `to`.
+fn lost_notices(sup: &Rc<Supervisor>, to: &WorkerId, worker: &WorkerId) -> Vec<String> {
+    super::report_tests::left_for(sup, to, worker)
+        .into_iter()
+        .filter(|(kind, text)| kind == "failure" && text.contains("could not be delivered"))
+        .map(|(_, text)| text)
+        .collect()
+}
+
+/// A worker that changed branch and lost its process starts again where it was left.
+#[test]
+fn a_worker_off_its_branch_starts_again_for_a_message() {
+    use agent_kit::test_support::git;
+    for away in [&["-b", "other"][..], &["--detach"][..]] {
+        in_context(async {
+            let (dir, sup, root) = harness();
+            let (worker, lease) = ended_isolated(&sup, &root, dir.path(), "moved").await;
+            let own = git(&lease.worktree, &["rev-parse", &lease.branch]);
+            git(&lease.worktree, &[&["checkout", "-q"][..], away].concat());
+            git(
+                &lease.worktree,
+                &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+            );
+            let head = git(&lease.worktree, &["rev-parse", "HEAD"]);
+            let receipt = sup
+                .send_worker(&root, instruction(&worker, "go on", "moved-send"))
+                .await
+                .unwrap();
+            let op = receipt["operation_id"].as_str().unwrap().to_owned();
+            pump_until(|| {
+                let state = dispatch(&sup, &op);
+                assert_ne!(state, "failed", "{away:?}");
+                state == "confirmed"
+            })
+            .await;
+            assert_eq!(git(&lease.worktree, &["rev-parse", "HEAD"]), head);
+            assert_eq!(git(&lease.worktree, &["rev-parse", &lease.branch]), own);
+            assert!(lost_notices(&sup, &root, &worker).is_empty());
+            stop(&sup).await;
+        });
+    }
+}
+
+/// A restart that is refused tells whoever sent the message why, once, and nobody else.
+#[test]
+fn a_refused_restart_is_reported_once_to_the_sender() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let (peer, _) = ended_isolated(&sup, &root, dir.path(), "refused-peer").await;
+        let (worker, lease) = ended_isolated(&sup, &root, dir.path(), "refused").await;
+        std::fs::remove_file(lease.worktree.join(".git")).unwrap();
+        for (from, other, key) in [(&root, &peer, "from-root"), (&peer, &root, "from-peer")] {
+            let before = lost_notices(&sup, other, &worker).len();
+            let request = instruction(&worker, "go on", key);
+            let receipt = sup.send_worker(from, request).await.unwrap();
+            assert_eq!(receipt["delivery"], "queued_next_turn");
+            let op = receipt["operation_id"].as_str().unwrap().to_owned();
+            pump_until(|| dispatch(&sup, &op) == "failed").await;
+            pump_until(|| !lost_notices(&sup, from, &worker).is_empty()).await;
+            glib::timeout_future(Duration::from_millis(200)).await;
+            let told = lost_notices(&sup, from, &worker);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].contains("worktree"), "{told:?}");
+            assert_eq!(lost_notices(&sup, other, &worker).len(), before);
+        }
+        stop(&sup).await;
+    });
+}
+
+/// A message whose target exits while it is being accepted is reported, not dropped.
+#[test]
+fn a_send_accepted_while_its_targets_exit_is_saved_is_reported() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let worker = spawn_idle(&sup, &root, "raced").await;
+        sup.child_session(&worker).unwrap().shutdown(true);
+        pump_until(|| sup.state.borrow().workers[&worker].generations.is_empty()).await;
+        settled(&sup, &root).await;
+        let hold = Rc::new(std::cell::Cell::new(true));
+        sup.state.borrow_mut().hold_send_accept = Some(hold.clone());
+        let receipt: Rc<RefCell<Option<Result<Value, ToolError>>>> = Rc::default();
+        {
+            let (sup, worker, root, slot) =
+                (sup.clone(), worker.clone(), root.clone(), receipt.clone());
+            glib::spawn_future_local(async move {
+                let request = instruction(&worker, "go on", "raced-send");
+                *slot.borrow_mut() = Some(sup.send_worker(&root, request).await);
+            });
+        }
+        pump_until(|| sup.state.borrow().delivery_holds.contains_key(&worker)).await;
+        glib::timeout_future(Duration::from_millis(50)).await;
+        sup.begin_revoke(&root, RevocationEvent::GenerationExited(worker.clone()));
+        hold.set(false);
+        pump_until(|| receipt.borrow().is_some()).await;
+        receipt.borrow_mut().take().unwrap().expect("accepted");
+        pump_until(|| !lost_notices(&sup, &root, &worker).is_empty()).await;
+        glib::timeout_future(Duration::from_millis(200)).await;
+        let told = lost_notices(&sup, &root, &worker);
+        assert_eq!(told.len(), 1, "{told:?}");
+        stop(&sup).await;
+    });
+}
+
+/// A worktree swapped for another worker's while its launch is prepared starts no agent.
+#[test]
+fn a_worktree_swapped_during_preparation_is_not_launched_in() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let (_, peer) = ended_isolated(&sup, &root, dir.path(), "swap-peer").await;
+        let (worker, lease) = ended_isolated(&sup, &root, dir.path(), "swap").await;
+        let checks = startup_checks(dir.path());
+        let hold = Rc::new(std::cell::Cell::new(true));
+        sup.state.borrow_mut().hold_checked_launch = Some(hold.clone());
+        let receipt = sup
+            .send_worker(&root, instruction(&worker, "go on", "swap-send"))
+            .await
+            .unwrap();
+        glib::timeout_future(Duration::from_millis(300)).await;
+        std::fs::copy(peer.worktree.join(".git"), lease.worktree.join(".git")).unwrap();
+        hold.set(false);
+        let op = receipt["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "failed").await;
+        pump_until(|| !lost_notices(&sup, &root, &worker).is_empty()).await;
+        assert!(lost_notices(&sup, &root, &worker)[0].contains("its own git folder"));
+        assert_eq!(startup_checks(dir.path()), checks, "no process was started");
+        stop(&sup).await;
+    });
+}
+
+/// A worktree's git folder is recorded when it is made, and for an older record at its next start.
+#[test]
+fn a_worktrees_git_folder_is_recorded() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let (worker, lease) = ended_isolated(&sup, &root, dir.path(), "recorded").await;
+        let admin = lease.admin.clone().expect("known");
+        let stored = |sup: &Rc<Supervisor>| {
+            let row = sup
+                .services
+                .handle
+                .reader()
+                .delegation_worker(worker.as_str());
+            let launch = row.unwrap().unwrap().launch_json;
+            serde_json::from_str::<Value>(&launch).unwrap()["worktree_admin"].clone()
+        };
+        assert_eq!(stored(&sup), admin.to_str().unwrap());
+        sup.services
+            .handle
+            .reader()
+            .set_delegation_worktree_admin(worker.as_str(), std::path::Path::new("old"))
+            .unwrap();
+        let forget = |sup: &Rc<Supervisor>| {
+            let mut state = sup.state.borrow_mut();
+            let spec = state.child_specs.get_mut(&worker).unwrap();
+            spec.lease.as_mut().unwrap().admin = None;
+        };
+        forget(&sup);
+        sup.recheck_lease(&worker).await.unwrap();
+        pump_until(|| stored(&sup) == admin.to_str().unwrap()).await;
+        let held = sup.state.borrow().child_specs[&worker].lease.clone();
+        assert_eq!(held.unwrap().admin, Some(admin));
+        stop(&sup).await;
+    });
+}
+
+/// After a restart of the app, a worktree is held to the git folder on record, not to what it says now.
+#[test]
+fn a_swapped_worktree_is_refused_after_the_app_restarts() {
+    in_context(async {
+        TEST_WRITER.with(|w| w.set(Some(Default::default())));
+        let (dir, old, root) = harness();
+        let (_, peer) = ended_isolated(&old, &root, dir.path(), "reopen-peer").await;
+        let (worker, lease) = ended_isolated(&old, &root, dir.path(), "reopen").await;
+        let admin = lease.admin.clone().expect("recorded");
+        let thread = old.state.borrow().roots[&root].row.root_thread_id.clone();
+        let mut services = old.services.clone();
+        let profile = (services.profiles)().remove(0);
+        stop(&old).await;
+        drop(old);
+        let path = services.store_path.clone().expect("a file");
+        services.handle = agent_kit::store_writer::StoreHandle::Queued {
+            reader: Rc::new(Store::open(&path).unwrap()),
+            writer: agent_kit::store_writer::StoreWriter::spawn(&path).unwrap(),
+        };
+        let sup = Supervisor::start(services, Limits::default(), Rc::new(Verified))
+            .await
+            .unwrap();
+        let root = sup.prepare_root(&thread, &profile, Driver::Claude).await;
+        assert!(root.is_some());
+        let held = sup.state.borrow().child_specs[&worker].lease.clone();
+        assert_eq!(held.unwrap().admin.as_ref(), Some(&admin));
+        sup.recheck_lease(&worker).await.expect("as it was made");
+        let link = lease.worktree.join(".git");
+        let theirs = peer.admin.clone().expect("recorded");
+        std::fs::copy(peer.worktree.join(".git"), &link).unwrap();
+        std::fs::write(theirs.join("gitdir"), format!("{}\n", link.display())).unwrap();
+        std::fs::write(admin.join("gitdir"), "/nowhere/.git\n").unwrap();
+        let listed = agent_kit::worktree::listed_admin(&lease.source_repo, &lease.worktree);
+        assert_eq!(listed, Ok(theirs), "the list alone would take the other");
+        let refused = sup.recheck_lease(&worker).await.expect_err("swapped");
+        assert!(refused.message.contains("its own git folder"));
         stop(&sup).await;
     });
 }

@@ -853,6 +853,7 @@ mod tests {
             spec.lease = Some(super::super::workspace::WorktreeLease {
                 source_repo: dir.path().to_owned(),
                 worktree: worktree.path().to_owned(),
+                admin: None,
                 branch: "w".to_owned(),
                 base_commit: "0".to_owned(),
             });
@@ -3070,6 +3071,8 @@ pub(super) struct Runtime {
     #[cfg(test)]
     pub hold_launch: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
+    pub hold_checked_launch: Option<Rc<std::cell::Cell<bool>>>,
+    #[cfg(test)]
     pub hold_wake: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_wake_delivery: Option<Rc<std::cell::Cell<bool>>>,
@@ -4306,7 +4309,7 @@ impl Supervisor {
         if event.is_root_wide() {
             self.rollback_root_switch(root, None);
         }
-        let (sessions, conns, overlays) = {
+        let (sessions, conns, overlays, dropped) = {
             let mut state = self.state.borrow_mut();
             let tree = state
                 .workers
@@ -4402,23 +4405,47 @@ impl Supervisor {
                 }
             }
             state.waits.retain(|_, w| !effect.kill_tokens.contains(w));
-            state.deferred.retain(|worker, _| {
-                !effect.kill_tokens.contains(worker) && !(effect.bump && covered.contains(worker))
+            let void = |id: &WorkerId| {
+                effect.kill_tokens.contains(id) || (effect.bump && covered.contains(id))
+            };
+            let mut dropped = Vec::new();
+            state.deferred.retain(|worker, q| {
+                let (lost, kept) = std::mem::take(q)
+                    .into_iter()
+                    .partition::<std::collections::VecDeque<_>, _>(|entry| {
+                        void(worker) || void(&entry.input.from)
+                    });
+                dropped.extend(lost);
+                *q = kept;
+                !void(worker)
             });
-            for q in state.deferred.values_mut() {
-                q.retain(|entry| {
-                    !effect.kill_tokens.contains(&entry.input.from)
-                        && !(effect.bump && covered.contains(&entry.input.from))
-                });
-            }
             state
                 .controls
                 .retain(|_, entry| !effect.kill_tokens.contains(&entry.worker));
             state
                 .late_steers
                 .retain(|(_, entry)| !effect.kill_tokens.contains(&entry.worker));
-            (sessions, conns, overlays)
+            (sessions, conns, overlays, dropped)
         };
+        if let Some(sup) = self.weak.upgrade() {
+            let e = match event {
+                RevocationEvent::Close(_) => error(
+                    ErrorCode::WorkerClosed,
+                    "it or its sender was closed before the message's turn",
+                ),
+                RevocationEvent::GenerationExited(_) => error(
+                    ErrorCode::StaleEpoch,
+                    "it or its sender stopped before the message's turn",
+                ),
+                _ => error(
+                    ErrorCode::StaleEpoch,
+                    "the thread was stopped or its permissions changed",
+                ),
+            };
+            for entry in &dropped {
+                sup.give_up_undispatched(entry, &e, false);
+            }
+        }
         for path in overlays {
             gio::spawn_blocking(move || super::launch::unlink_overlay(&path));
         }

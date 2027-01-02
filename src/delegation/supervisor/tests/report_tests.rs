@@ -7,16 +7,21 @@ async fn start(sup: &Rc<Supervisor>, root: &WorkerId, key: &str, task: &str) -> 
     spawned(&sup.spawn_worker(root, request).await.unwrap())
 }
 
-/// The messages `worker` left for `root`, as kind and text.
-fn left_for(sup: &Rc<Supervisor>, root: &WorkerId, worker: &WorkerId) -> Vec<(String, String)> {
+/// The messages `worker` left for `to`, as kind and text.
+pub(super) fn left_for(
+    sup: &Rc<Supervisor>,
+    to: &WorkerId,
+    worker: &WorkerId,
+) -> Vec<(String, String)> {
+    let root = sup.state.borrow().workers[to].root.clone();
     let page = sup
         .services
         .handle
         .reader()
         .read_delegation_page(&agent_kit::store::delegation_typed::PageQuery {
-            root_worker: root.clone(),
+            root_worker: root,
             filter: agent_core::delegation::page::PageFilter {
-                caller: root.clone(),
+                caller: to.clone(),
                 target: None,
                 workers: Vec::new(),
                 mailbox: true,
@@ -38,7 +43,7 @@ fn left_for(sup: &Rc<Supervisor>, root: &WorkerId, worker: &WorkerId) -> Vec<(St
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["to"] == root.as_str() && m["from"] == worker.as_str())
+        .filter(|m| m["to"] == to.as_str() && m["from"] == worker.as_str())
         .map(|m| {
             (
                 m["kind"].as_str().unwrap().to_owned(),

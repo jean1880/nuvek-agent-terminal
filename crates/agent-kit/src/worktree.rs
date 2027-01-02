@@ -1,4 +1,7 @@
 use crate::git::{git_output, git_raw, QUERY_TIMEOUT_SECS};
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// A worktree opened by a tab.
@@ -75,6 +78,157 @@ pub fn main_toplevel(dir: &Path) -> Result<PathBuf, String> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| format!("Unexpected git directory {}", common.display()))
+}
+
+const LINK_FILE_CAP: u64 = 4096;
+const REF_LIST_CAP: u64 = 1 << 20;
+
+/// Reads a small regular file of git's own, never through a link.
+pub(crate) fn read_small(path: &Path) -> Option<OsString> {
+    read_capped(path, LINK_FILE_CAP)
+}
+
+/// Reads a regular file of at most `cap` bytes, never through a link.
+fn read_capped(path: &Path, cap: u64) -> Option<OsString> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > cap {
+        return None;
+    }
+    let mut held = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(cap).read_to_end(&mut held).ok()?;
+    while held.last().is_some_and(|b| b"\r\n".contains(b)) {
+        held.pop();
+    }
+    Some(OsString::from_vec(held))
+}
+
+/// Returns the folder a linked worktree's `.git` file names.
+pub(crate) fn named_by(file: &Path) -> Option<PathBuf> {
+    let held = read_small(file)?;
+    let named = held.as_bytes().strip_prefix(b"gitdir: ")?;
+    let at = file.parent()?.join(OsStr::from_bytes(named));
+    at.canonicalize().ok()
+}
+
+/// Returns whether git's folder for a linked worktree says it is the one at `worktree`.
+pub(crate) fn leads_back(admin: &Path, worktree: &Path) -> bool {
+    let back = read_small(&admin.join("gitdir")).map(|at| admin.join(at));
+    let top = back.as_deref().and_then(Path::parent);
+    top.and_then(|top| top.canonicalize().ok())
+        .is_some_and(|top| worktree.canonicalize().is_ok_and(|real| real == top))
+}
+
+/// Returns where the repository keeps git's folders for its linked worktrees.
+fn admin_dirs(main_toplevel: &Path) -> Result<PathBuf, String> {
+    main_toplevel
+        .join(".git/worktrees")
+        .canonicalize()
+        .map_err(|e| format!("The repository lists no worktrees: {e}"))
+}
+
+/// Finds git's folder for the worktree at `worktree` in the repository's own list of them.
+pub fn listed_admin(main_toplevel: &Path, worktree: &Path) -> Result<PathBuf, String> {
+    let entries = std::fs::read_dir(admin_dirs(main_toplevel)?)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("Could not read the repository's worktrees: {e}"))?;
+    let mut found = entries
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|admin| leads_back(admin, worktree));
+    match (found.next(), found.next()) {
+        (Some(admin), None) => Ok(admin),
+        (None, _) => Err("the repository does not list this worktree".to_owned()),
+        _ => Err("the repository lists this worktree more than once".to_owned()),
+    }
+}
+
+/// Returns whether the worktree at `worktree` and `admin`, git's folder for it, name each other.
+pub fn is_linked_by(main_toplevel: &Path, worktree: &Path, admin: &Path) -> bool {
+    admin_dirs(main_toplevel).is_ok_and(|dirs| admin.parent() == Some(dirs.as_path()))
+        && named_by(&worktree.join(".git")).as_deref() == Some(admin)
+        && leads_back(admin, worktree)
+}
+
+/// Returns whether `branch` has a name only a delegated worker's own branch is given.
+pub fn is_worker_branch(branch: &str) -> bool {
+    branch
+        .strip_prefix(&worker_branch(""))
+        .is_some_and(|id| agent_core::delegation::WorkerId::parse(id).is_ok())
+}
+
+/// Returns the full name of the ref `dir` has checked out, or none when HEAD is detached.
+pub fn head_ref(dir: &Path) -> Result<Option<String>, String> {
+    let out = git_output(dir, ["symbolic-ref", "-q", "HEAD"], &[], QUERY_TIMEOUT_SECS)?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    match out.status.code() {
+        Some(0) if !name.is_empty() => Ok(Some(name)),
+        Some(1) => Ok(None),
+        _ => Err("git could not say what the worktree has checked out".to_owned()),
+    }
+}
+
+/// Returns the branches, by full name, that an unfinished rebase or bisect in a git folder will go back to or move.
+pub fn reserved_by(git_dir: &Path) -> Result<Vec<String>, String> {
+    let mut reserved = Vec::new();
+    for (name, prefix) in [
+        ("rebase-merge/head-name", ""),
+        ("rebase-apply/head-name", ""),
+        ("rebase-merge/update-refs", ""),
+        ("BISECT_START", "refs/heads/"),
+    ] {
+        let file = git_dir.join(name);
+        match std::fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Could not read {}: {e}", file.display())),
+            Ok(_) => {}
+        }
+        let held = read_capped(&file, REF_LIST_CAP)
+            .and_then(|held| held.into_string().ok())
+            .ok_or_else(|| format!("Could not read {}", file.display()))?;
+        let full = |line: &str| match line.strip_prefix("refs/heads/") {
+            Some(_) => line.to_owned(),
+            None => format!("{prefix}{line}"),
+        };
+        let branches = held.lines().map(full);
+        reserved.extend(branches.filter(|name| name.starts_with("refs/heads/")));
+    }
+    Ok(reserved)
+}
+
+/// Returns whether a worktree other than the one of `admin` is rebasing or bisecting the branch `full`.
+pub fn is_reserved_elsewhere(
+    main_toplevel: &Path,
+    admin: &Path,
+    full: &str,
+) -> Result<bool, String> {
+    let unread = |e: std::io::Error| format!("Could not read the repository's worktrees: {e}");
+    let mut git_dirs = vec![main_toplevel.join(".git")];
+    for entry in std::fs::read_dir(admin_dirs(main_toplevel)?).map_err(unread)? {
+        let entry = entry.map_err(unread)?;
+        if !entry.file_type().map_err(unread)?.is_file() && entry.path() != admin {
+            git_dirs.push(entry.path());
+        }
+    }
+    for git_dir in git_dirs {
+        if reserved_by(&git_dir)?.iter().any(|name| name == full) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns how many of the repository's worktrees have the ref `full` checked out.
+pub fn checkouts_of(main_toplevel: &Path, full: &str) -> Result<usize, String> {
+    let out = git_raw(
+        main_toplevel,
+        ["worktree", "list", "--porcelain"],
+        &[],
+        QUERY_TIMEOUT_SECS,
+    )?;
+    let listed = String::from_utf8_lossy(&out);
+    let on = |line: &&str| line.strip_prefix("branch ") == Some(full);
+    Ok(listed.lines().filter(on).count())
 }
 
 /// The branch `dir` has checked out, if any.

@@ -36,6 +36,7 @@ pub struct TaskBranch {
     pub worktree: PathBuf,
     pub base: Option<String>,
     pub work: BranchWork,
+    pub elsewhere: bool,
 }
 
 /// The tokens an agent's finished turns reported.
@@ -125,7 +126,8 @@ ORDER BY e.id";
 const WORKERS_SQL: &str = "
 SELECT w.id, w.parent_id, w.name, w.state, w.workspace_json, w.backing_thread_id, w.last_activity,
        w.created_at, t.id, t.title, t.archived, t.cwd, r.state, r.terminal_reason, r.created_at,
-       r.updated_at
+       r.updated_at,
+       CASE WHEN json_valid(w.launch_json) THEN json_extract(w.launch_json, '$.branch') END
 FROM delegation_workers w
 JOIN delegation_roots d ON d.id = w.root_id
 JOIN threads t ON t.id = d.root_thread_id
@@ -169,6 +171,7 @@ struct WorkerFacts {
     name: String,
     state: String,
     workspace: String,
+    lease_branch: Option<String>,
     backing: Option<String>,
     said: Option<String>,
     created_at: i64,
@@ -203,6 +206,7 @@ fn worker_facts(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerFacts> {
         name: r.get(2)?,
         state: r.get(3)?,
         workspace: r.get(4)?,
+        lease_branch: r.get(16)?,
         backing: r.get(5)?,
         said: r.get(6)?,
         created_at: r.get(7)?,
@@ -315,11 +319,14 @@ impl Store {
             let last_at = heard.unwrap_or(0).max(began_at);
             let changed_at = worker.run.as_ref().map_or(0, |run| run.changed_at);
             let branch = lease_of(&worker.workspace).map(|(worktree, base)| TaskBranch {
-                name: worker_branch(&worker.id),
+                name: worker
+                    .lease_branch
+                    .unwrap_or_else(|| worker_branch(&worker.id)),
                 repo: PathBuf::from(&worker.cwd),
                 worktree,
                 base,
                 work: BranchWork::Unread,
+                elsewhere: false,
             });
             let said = worker.said.filter(|_| worker.state == "failed");
             tasks.push(WorkTask {
@@ -389,6 +396,7 @@ impl Store {
                     worktree: info.path,
                     base: info.base,
                     work: BranchWork::Unread,
+                    elsewhere: false,
                 }),
                 recent: last_at >= since_ms,
             });
@@ -632,6 +640,24 @@ mod tests {
             .expect("join");
         let found = s.work_since(100).expect("read");
         assert_eq!(found.tasks.len(), 1);
+        assert!(found.tasks[0].queued_as(&found.queues[0], &found.queues[0].entries[0]));
+    }
+
+    #[test]
+    fn a_worker_is_read_with_the_branch_its_worktree_was_given() {
+        let s = Store::open_in_memory().expect("store");
+        let root = s.create_thread("/r/main", None).expect("thread");
+        worker(&s, &root, "w_named", "completed", 10);
+        s.conn
+            .execute(
+                "UPDATE delegation_workers SET launch_json = ?1 WHERE id = 'w_named'",
+                params![r#"{"branch":"agent-terminal/w_another1"}"#],
+            )
+            .expect("launch");
+        let q = queue(&s);
+        s.enqueue_merge(&q, "agent-terminal/w_another1", "aaa")
+            .expect("join");
+        let found = s.work_since(0).expect("read");
         assert!(found.tasks[0].queued_as(&found.queues[0], &found.queues[0].entries[0]));
     }
 

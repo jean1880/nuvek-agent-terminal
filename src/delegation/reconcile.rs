@@ -21,6 +21,13 @@ fn stored_for_merge(launch: &serde_json::Value) -> bool {
         .is_some_and(|v| v.as_bool().unwrap_or(true))
 }
 
+/// Returns git's folder for a child's worktree from its launch record; one that cannot be read matches none.
+fn stored_admin(launch: &serde_json::Value) -> Option<PathBuf> {
+    launch
+        .get("worktree_admin")
+        .map(|admin| PathBuf::from(admin.as_str().unwrap_or_default()))
+}
+
 pub(super) async fn startup(services: &AppServices) -> Result<(), ToolError> {
     services
         .durable("reconcile delegation startup", |s| {
@@ -89,6 +96,7 @@ impl Supervisor {
                 .map(|((repo, branch), base)| super::workspace::WorktreeLease {
                     source_repo: PathBuf::from(repo),
                     worktree: cwd.clone(),
+                    admin: stored_admin(&launch),
                     branch: branch.into(),
                     base_commit: base.into(),
                 });

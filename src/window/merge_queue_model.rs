@@ -13,6 +13,9 @@ pub const COMMAND_NOTE: &str = "The command is only ever the one typed here, nev
 pub const SANDBOX_NOTE: &str = "The tests run in a sandbox without network access. Tests that \
     need the network, Git LFS files or submodules will fail.";
 
+pub const RESOLVER_GONE: &str = "The agent chosen before can no longer be used for this, so no \
+    agent is asked. Choose another, or save to keep it off.";
+
 const INSTALL_NOTE: &str = "Debian or Ubuntu: sudo apt install bubblewrap\n\
     Fedora: sudo dnf install bubblewrap\n\
     Arch: sudo pacman -S bubblewrap";
@@ -128,24 +131,20 @@ pub fn resolver_note() -> String {
     )
 }
 
-/// Returns the choices of agent, each with its profile, and which one is `chosen`.
+/// Returns the choices of agent, each with its profile, and which one is `chosen`: Off when it is not offered.
 pub fn resolver_choices(
     profiles: Vec<(String, String)>,
     chosen: Option<&str>,
 ) -> (Vec<(Option<String>, String)>, usize) {
     let mut choices = vec![(None, "Off".to_owned())];
     choices.extend(profiles.into_iter().map(|(id, name)| (Some(id), name)));
-    let Some(chosen) = chosen else {
-        return (choices, 0);
-    };
-    let at = choices
-        .iter()
-        .position(|(id, _)| id.as_deref() == Some(chosen));
-    let at = at.unwrap_or_else(|| {
-        choices.push((Some(chosen.to_owned()), format!("{chosen} (not available)")));
-        choices.len() - 1
-    });
-    (choices, at)
+    let at = choices.iter().position(|(id, _)| id.as_deref() == chosen);
+    (choices, at.unwrap_or(0))
+}
+
+/// Returns whether an agent was asked to resolve an entry.
+pub fn agent_was_asked(entry: &MergeEntry) -> bool {
+    entry.resolution.tries > 0 || entry.resolution.answer.is_some()
 }
 
 /// Returns whether an agent made the merge commit that was merged.
@@ -190,7 +189,12 @@ pub fn entry_details(entry: &MergeEntry) -> String {
     let resolution = &entry.resolution;
     let mut parts = Vec::new();
     if !resolution.note.trim().is_empty() {
-        parts.push(format!("Agent:\n{}", resolution.note.trim_end()));
+        let about = if agent_was_asked(entry) {
+            "Agent"
+        } else {
+            "No agent worked on it"
+        };
+        parts.push(format!("{about}:\n{}", resolution.note.trim_end()));
     }
     if !resolution.test_changes.trim().is_empty() {
         let changes = resolution.test_changes.trim_end();
@@ -333,7 +337,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_agent_is_chosen_until_the_user_does_and_a_missing_one_stays_named() {
+    fn an_entry_no_agent_worked_on_does_not_say_one_did() {
+        let mut e = entry(1, MergeState::Conflict);
+        assert!(!agent_was_asked(&e));
+        e.resolution.note = "Sub-agents cannot run now.".into();
+        assert!(!agent_was_asked(&e));
+        assert_eq!(
+            entry_details(&e),
+            "No agent worked on it:\nSub-agents cannot run now."
+        );
+        assert!(!entry_words(&e, &Activity::Idle).contains("an agent"));
+        e.resolution.tries = 1;
+        assert!(agent_was_asked(&e));
+    }
+
+    #[test]
+    fn no_agent_is_chosen_until_the_user_does_and_one_not_offered_reads_as_off() {
         let offered = || vec![("claude".to_owned(), "Claude".to_owned())];
         let (choices, at) = resolver_choices(offered(), None);
         assert_eq!(
@@ -343,8 +362,7 @@ pub(crate) mod tests {
         let (_, at) = resolver_choices(offered(), Some("claude"));
         assert_eq!(at, 1);
         let (choices, at) = resolver_choices(offered(), Some("gone"));
-        assert_eq!(choices[at].0.as_deref(), Some("gone"));
-        assert!(choices[at].1.contains("not available"));
+        assert_eq!((at, choices.len()), (0, 2));
     }
 
     #[test]

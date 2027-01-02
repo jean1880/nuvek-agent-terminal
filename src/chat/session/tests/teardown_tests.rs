@@ -20,6 +20,54 @@ fn queued_session(driver: Driver, log: &Log) -> (Rc<Store>, ThreadId, Rc<ChatSes
     (store, thread, session, seen)
 }
 
+/// Checks that ending a stuck agent ends its children and no other thread's agent.
+#[cfg(target_os = "linux")]
+#[test]
+fn ending_an_unanswered_agent_ends_its_children_and_no_other_thread() {
+    use crate::agent_proc::leader_state;
+    in_loop(|ctx| {
+        let store = Rc::new(Store::open_in_memory().expect("store"));
+        let stuck = || {
+            let dir = tempfile::tempdir().expect("tmp");
+            let open = scripted(
+                dir.path(),
+                "sleep 600 >/dev/null 2>&1 &\n\
+                 IFS= read -r handshake\n\
+                 IFS= read -r prompt\n\
+                 echo \"$$ $!\" > \"$D/pids.new\"\n\
+                 mv \"$D/pids.new\" \"$D/pids\"\n\
+                 kill -STOP $$",
+            );
+            let thread = fresh(&store, &dir.path().to_string_lossy());
+            let adapter = Box::new(agent_core::claude::ClaudeAdapter::new());
+            let (session, _) = harness(adapter, open, &store, &thread);
+            session.send_prompt("go");
+            let pids = dir.path().join("pids");
+            assert!(pump_until(ctx, 10, || pids.exists()), "it never started");
+            let pids: Vec<i32> = std::fs::read_to_string(pids)
+                .expect("pids")
+                .split_whitespace()
+                .map(|pid| pid.parse().expect("a pid"))
+                .collect();
+            assert!(pump_until(ctx, 10, || leader_state(pids[0]) == Some('T')));
+            (dir, session, pids)
+        };
+        let runs = |pid: &i32| leader_state(*pid).is_some_and(|state| state != 'Z');
+        let (_dir, session, pids) = stuck();
+        let (_other_dir, other, others) = stuck();
+        session.interrupt();
+        assert!(!pump_until(ctx, 1, || !pids.iter().all(runs)));
+        session.end_unanswered();
+        assert!(
+            pump_until(ctx, 10, || !pids.iter().any(runs)),
+            "the agent or its child outlived it"
+        );
+        assert!(others.iter().all(runs), "another thread lost its agent");
+        other.shutdown(true);
+        assert!(pump_until(ctx, 10, || !others.iter().any(runs)));
+    });
+}
+
 #[test]
 fn a_busy_model_switch_keeps_the_queue_for_the_next_process() {
     in_loop(|ctx| {

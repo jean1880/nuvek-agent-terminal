@@ -28,6 +28,7 @@ pub(crate) mod permission;
 mod quick_replies;
 mod selection;
 mod shelf;
+mod stop_note;
 mod subagents;
 mod thinking;
 mod thread_images;
@@ -209,7 +210,7 @@ impl Replayed {
 }
 
 /// Runs `work` soon, at the priority GTK redraws at, where neither waits for the other.
-fn once_beside_redraws(work: impl FnOnce() + 'static) {
+pub(crate) fn once_beside_redraws(work: impl FnOnce() + 'static) {
     let mut work = Some(work);
     glib::idle_add_local_full(glib::Priority::from(120), move || {
         if let Some(work) = work.take() {
@@ -256,6 +257,7 @@ pub(crate) struct Inner {
         RefCell<std::collections::HashSet<(agent_core::delegation::scope::Scope, String)>>,
     thinking: thinking::ThinkingStrip,
     context_offer: context_offer::ContextOffer,
+    stop_note: stop_note::StopNote,
     context_warning: Cell<ContextWarning>,
     warn_latch: Cell<WarnLatch>,
     shown_source: RefCell<Option<Option<String>>>,
@@ -473,6 +475,7 @@ impl ChatView {
                 worker_auto_allowed: RefCell::default(),
                 thinking: thinking::ThinkingStrip::new(),
                 context_offer: context_offer::ContextOffer::new(),
+                stop_note: stop_note::StopNote::new(),
                 context_warning: Cell::new(ContextWarning::default()),
                 warn_latch: Cell::new(WarnLatch::default()),
                 shown_source: RefCell::new(None),
@@ -571,6 +574,7 @@ impl ChatView {
             .update_property(&[gtk4::accessible::Property::Label("Agent comparison")]);
         column.append(&inner.compare_strip);
         column.append(&inner.thinking.revealer);
+        column.append(&inner.stop_note.revealer);
         column.append(inner.composer.widget());
         clamp.set_child(Some(&column));
         bottom.append(&clamp);
@@ -1562,6 +1566,10 @@ impl Inner {
         };
         let lifecycle = self.backend.lifecycle();
         self.shown_lifecycle.set(lifecycle);
+        let agent = status.driver.info().label;
+        if self.stop_note.set(agent, lifecycle.stop_asked) {
+            self.composer.grab_focus();
+        }
         self.header
             .set_activity(&activity.clone().with_lifecycle(lifecycle));
         let stop_note = status.capabilities.unsupported_note(
@@ -1677,6 +1685,15 @@ impl Inner {
                         inner.context_offer.hide();
                         inner.run_meter_action(action);
                     }
+                }
+            }
+        });
+        self.stop_note.connect_end({
+            let weak = weak.clone();
+            move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.backend.end_unanswered();
+                    inner.refresh_status();
                 }
             }
         });
@@ -2206,6 +2223,7 @@ impl ComposerHost for Inner {
 
     fn interrupt(&self) {
         self.backend.interrupt();
+        self.refresh_status();
     }
 
     fn running(&self) -> bool {
@@ -3695,6 +3713,8 @@ pub(crate) mod tests {
         pub(super) switch_updates_status: Cell<bool>,
         pub(super) panic_on_answer: Cell<bool>,
         pub(super) source: RefCell<Option<String>>,
+        pub(super) lifecycle: Cell<crate::chat::Lifecycle>,
+        pub(super) ended: Cell<usize>,
     }
 
     impl StubBackend {
@@ -3717,6 +3737,8 @@ pub(crate) mod tests {
                 switch_updates_status: Cell::new(true),
                 panic_on_answer: Cell::new(false),
                 source: RefCell::new(None),
+                lifecycle: Cell::default(),
+                ended: Cell::new(0),
             })
         }
 
@@ -3753,7 +3775,21 @@ pub(crate) mod tests {
             self.sent.borrow_mut().push(text.to_owned());
             self.routes.borrow_mut().push(("steer", text.to_owned()));
         }
-        fn interrupt(&self) {}
+        fn interrupt(&self) {
+            if self.status.borrow().running_turn {
+                let mut lifecycle = self.lifecycle.get();
+                lifecycle.stop_asked = Some(std::time::Instant::now());
+                self.lifecycle.set(lifecycle);
+            }
+        }
+        fn end_unanswered(&self) {
+            self.ended.set(self.ended.get() + 1);
+            self.status.borrow_mut().running_turn = false;
+            self.lifecycle.set(crate::chat::Lifecycle::default());
+        }
+        fn lifecycle(&self) -> crate::chat::Lifecycle {
+            self.lifecycle.get()
+        }
         fn respond_approval(&self, request: &str, decision: Decision) {
             self.approvals
                 .borrow_mut()

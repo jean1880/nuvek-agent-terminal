@@ -48,6 +48,7 @@ pub struct ClaudeAdapter {
     model: Option<String>,
     turn_open: bool,
     interrupt_pending: bool,
+    interrupt_id: Option<String>,
     commands: Vec<AgentCommand>,
     commands_seen: bool,
     init_seen: bool,
@@ -108,6 +109,7 @@ impl ClaudeAdapter {
             model: None,
             turn_open: false,
             interrupt_pending: false,
+            interrupt_id: None,
             commands: Vec::new(),
             commands_seen: false,
             init_seen: false,
@@ -1370,7 +1372,12 @@ impl Adapter for ClaudeAdapter {
         self.child = true;
     }
 
+    fn interrupt_request(&self) -> Option<String> {
+        self.interrupt_id.clone()
+    }
+
     fn handshake(&mut self) -> Vec<String> {
+        self.interrupt_id = None;
         self.session_started = false;
         self.init_seen = false;
         self.commands_seen = false;
@@ -1416,6 +1423,7 @@ impl Adapter for ClaudeAdapter {
             Command::Interrupt => {
                 self.interrupt_pending = self.turn_open;
                 let id = self.next_id("int");
+                self.interrupt_id = Some(id.clone());
                 self.control_line(&id, json!({"subtype": "interrupt"}))
             }
             Command::Approve {
@@ -4478,6 +4486,9 @@ mod tests {
             written(&mut a, Command::Interrupt),
             json!({"type": "control_request", "request_id": "int-1", "request": {"subtype": "interrupt"}})
         );
+        assert_eq!(a.interrupt_request().as_deref(), Some("int-1"));
+        a.handshake();
+        assert_eq!(a.interrupt_request(), None);
     }
 
     fn pending_edit(a: &mut ClaudeAdapter) {

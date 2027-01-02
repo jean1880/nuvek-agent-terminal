@@ -136,6 +136,8 @@ pub trait ChatBackend {
         }
     }
     fn interrupt(&self);
+    /// Ends the agent process that did not answer a Stop.
+    fn end_unanswered(&self) {}
     fn respond_approval(&self, request: &str, decision: Decision);
     fn respond_approval_with_rule(
         &self,
@@ -213,6 +215,7 @@ pub type LifecycleListener = std::rc::Rc<dyn Fn(Lifecycle)>;
 pub struct Lifecycle {
     pub alive: bool,
     pub starting: bool,
+    pub stop_asked: Option<std::time::Instant>,
 }
 
 /// Actions originating in a supervised worker inspector.

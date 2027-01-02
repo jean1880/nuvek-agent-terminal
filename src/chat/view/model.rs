@@ -2190,8 +2190,12 @@ impl Transcript {
                 match state {
                     TurnState::Completed => {}
                     TurnState::Interrupted => {
-                        if !self.newest_notice_is("Interrupted") {
-                            out.extend(self.push_notice("Interrupted", Tone::Info));
+                        let notice = error
+                            .as_deref()
+                            .filter(|why| !why.trim().is_empty())
+                            .unwrap_or("Interrupted");
+                        if !self.newest_notice_is(notice) {
+                            out.extend(self.push_notice(notice, Tone::Info));
                         }
                     }
                     TurnState::Failed => {
@@ -6159,6 +6163,13 @@ mod tests {
         t.apply(&interrupted(), Driver::Claude);
         t.apply(&interrupted(), Driver::Claude);
         assert_eq!(notices(&t), 2, "Cleared and one Interrupted");
+        let why = "You ended Claude because it had not answered Stop.";
+        let ended = Envelope::turn_completed(TurnState::Interrupted, Some(why));
+        t.apply(&ended, Driver::Claude);
+        t.apply(&ended, Driver::Claude);
+        assert_eq!(notices(&t), 3, "the reason, once");
+        assert!(t.newest_notice_is(why));
+        assert_eq!(t.last_outcome, Some(TurnState::Interrupted));
     }
 
     #[test]
@@ -6244,10 +6255,12 @@ mod tests {
         let starting = Lifecycle {
             alive: true,
             starting: true,
+            stop_asked: None,
         };
         let up = Lifecycle {
             alive: true,
             starting: false,
+            stop_asked: None,
         };
         let working = Activity::Working { background: 0 };
         assert_eq!(Activity::Idle.with_lifecycle(starting), Activity::Starting);

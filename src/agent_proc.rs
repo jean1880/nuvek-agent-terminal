@@ -474,7 +474,7 @@ pub(crate) fn live_agents() -> usize {
 }
 
 /// Returns the process's state letter.
-fn leader_state(pid: i32) -> Option<char> {
+pub(crate) fn leader_state(pid: i32) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit(')').next()?.trim_start().chars().next()
 }

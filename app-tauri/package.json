@@ -1,0 +1,40 @@
+{
+  "name": "agent-terminal-app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@nuvek/ui": "github:jean1880/nuvek-ui#v1.4.0",
+    "@tauri-apps/api": "^2.12.4",
+    "dompurify": "^3.4.17",
+    "markdown-it": "^15.0.3",
+    "pinia": "^4.1.0",
+    "reka-ui": "^2.11.0",
+    "vue": "^3.5.45"
+  },
+  "allowScripts": {
+    "github:jean1880/nuvek-ui#c7539e640d8a069485a698627800ff60ca06c69d": true
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.12.4",
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/test-utils": "^2.5.1",
+    "axe-core": "^4.14.0",
+    "jsdom": "^29.1.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9",
+    "vite": "^8.3.7",
+    "vitest": "^5.1.0",
+    "vue-tsc": "^3.3.14"
+  }
+}

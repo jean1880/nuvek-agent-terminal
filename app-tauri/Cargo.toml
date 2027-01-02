@@ -1,0 +1,46 @@
+[package]
+name = "agent-terminal-app"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+authors = ["Jean-Luc Desroches <jean1880@users.noreply.github.com>"]
+description = "The Tauri and Vue window of Agent Terminal"
+license = "MIT"
+repository = "https://github.com/jean1880/nuvek-agent-terminal"
+publish = false
+
+# A workspace and lock file of its own: the GTK app's build never sees Tauri's dependencies.
+[workspace]
+
+[lib]
+name = "agent_terminal_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-terminal-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2.7"
+
+[dependencies]
+agent-core = { path = "../crates/agent-core" }
+agent-kit = { path = "../crates/agent-kit" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "2.12"
+tokio = { version = "1", features = ["rt", "time", "io-util", "process", "sync", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = "12"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[features]
+# Embeds the built window (dist/) in the binary; `tauri dev` leaves it off.
+custom-protocol = ["tauri/custom-protocol"]

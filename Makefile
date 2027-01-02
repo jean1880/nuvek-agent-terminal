@@ -54,6 +54,9 @@ help:
 	@echo "  make check                - Everything a release runs: lint, all tests, display tests"
 	@echo "  make agent-release AGENT=<claude or codex> - Check its latest release against the adapters"
 	@echo "  make coverage             - Instrumented run, HTML report, fails under COVERAGE_FLOOR ($(COVERAGE_FLOOR)%)"
+	@echo "  make app-deps             - Install the Tauri app's packages (npm ci)"
+	@echo "  make app-check            - Build, lint and test the Tauri app in app-tauri/"
+	@echo "  make app-build            - Build the Tauri app's release binary"
 	@echo "  make hooks                - Opt in to the pre-commit hook (fmt and clippy)"
 	@echo "  make test-deps            - Install cargo-nextest and cargo-llvm-cov"
 	@echo "  make bump-version <option>- Bump SemVer version (option: patch | minor | major | X.Y.Z, default: patch)"
@@ -263,6 +266,20 @@ lint: lint-docs lint-comments
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo check --locked --no-default-features
+
+# The Tauri app in app-tauri/: its window first, because the Rust build embeds it.
+.PHONY: app-deps app-check app-build
+app-deps:
+	cd app-tauri && npm ci
+
+app-check:
+	cd app-tauri && npm run build && npm test
+	cd app-tauri && cargo fmt -- --check
+	cd app-tauri && cargo clippy --locked --all-targets -- -D warnings
+	cd app-tauri && cargo test --locked
+
+app-build:
+	cd app-tauri && npm run build && cargo build --locked --release --features custom-protocol
 
 # The whole suite, as a release runs it.
 check: lint test test-display test-qa

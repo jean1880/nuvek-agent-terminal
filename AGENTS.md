@@ -88,6 +88,17 @@ Architectural mandates, standards, and workflows for this codebase.
 - **Module layout**: a Cargo workspace. The root package is the GTK app, so
   `cargo build --release` and `cargo deb` at the root still produce the one
   shipped binary; `crates/*` are path libraries with no GTK.
+  - `app-tauri/` (the Tauri 2 and Vue app that will replace the GTK window; not shipped yet): a
+    Cargo workspace and lock file of its own, so the GTK build never sees Tauri. `make app-deps`,
+    then `make app-check`. The window in `ui/` gets only `contract::ThreadEvent`, made by
+    `translate` from `agent_core` events after redaction (`StreamSanitiser` for streamed text,
+    `store::scrub_envelope` for the rest): never send it anything else, and never decide a policy
+    there. `ui/src/contract.ts` is written from `src/contract.rs` by
+    `UPDATE_CONTRACT=1 cargo test`; a test fails when they differ. The window has no Tauri
+    permissions, only the commands in `src/lib.rs`, and links in a reply are text. `thread` runs
+    one agent on a thread of its own, which the agent's process must not outlive. `--replay FILE`
+    plays a recording from `crates/agent-core/tests/fixtures` without starting an agent. It does
+    not have the agent lock yet, so Claude is made to ask before every command.
   - `crates/agent-core` (pure: no GTK, no process or file I/O): `redact`
     (secret masking applied to every hand-off brief, every injected handoff
     and every persisted event), `event` (the canonical provider-neutral event

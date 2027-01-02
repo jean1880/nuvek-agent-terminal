@@ -1,0 +1,53 @@
+name: Tauri app
+
+on:
+  push:
+    branches: [master]
+    paths: ["app-tauri/**", "crates/**", "Makefile", ".github/workflows/app.yml"]
+  pull_request:
+    paths: ["app-tauri/**", "crates/**", "Makefile", ".github/workflows/app.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            librsvg2-dev pkg-config
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Install Rust checks
+        run: rustup component add rustfmt clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-app-crates-${{ hashFiles('app-tauri/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-app-crates-
+      - name: make app-deps
+        run: make app-deps
+      - name: make app-check
+        run: make app-check
+      - name: The checks left the tree unchanged
+        run: |
+          git diff --exit-code
+          test -z "$(git status --porcelain --untracked-files=normal)"

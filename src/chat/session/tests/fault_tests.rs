@@ -8,21 +8,10 @@ use crate::testutil::seeds::{fewest, number, Failure};
 const RECORDING: &str =
     include_str!("../../../../crates/agent-core/tests/fixtures/claude-turn-approval.ndjson");
 const LAST_WORDS: &str = "Done. Added `subtract(a, b)` function to calc.py directly below `add`.";
-const LOST_BEFORE_THE_CODEX_THREAD_STARTS: [u64; 24] = [
+const STOPPED_BEFORE_THE_CODEX_THREAD_STARTS: [u64; 24] = [
     235, 278, 735, 880, 991, 1370, 1409, 1548, 1579, 1597, 1779, 1923, 1982, 2052, 2085, 2461,
     2587, 3135, 3260, 3366, 4301, 4380, 4674, 4876,
 ];
-
-/// The exact failure known for a Codex session under the faults of `seed`.
-fn known_of_codex(seed: u64) -> &'static [&'static str] {
-    match seed {
-        1548 => &[r#"no agent was sent a message: "list the files""#],
-        _ if LOST_BEFORE_THE_CODEX_THREAD_STARTS.contains(&seed) => {
-            &[r#"no agent was sent a message: "list the files (message 2)""#]
-        }
-        _ => &[],
-    }
-}
 
 /// The place of the first recorded line that holds every one of `words`.
 fn step_of(words: &[&str]) -> usize {
@@ -51,7 +40,7 @@ fn played(recording: &str, step: usize, kind: FaultKind) -> Run {
 }
 
 /// The recorded Codex turn, asking for a command the app checks before it shows the card.
-fn codex_recording() -> String {
+pub(super) fn codex_recording() -> String {
     include_str!("../../../../crates/agent-core/tests/fixtures/codex-synthetic-turn.ndjson")
         .replace("ls -la", "git status")
 }
@@ -132,18 +121,16 @@ fn a_claude_session_keeps_every_rule_under_the_faults_of_each_seed() {
 
 #[test]
 fn a_codex_session_keeps_every_rule_under_the_faults_of_each_seed() {
-    keeps_every_rule(&codex_recording(), known_of_codex);
+    keeps_every_rule(&codex_recording(), |_| &[]);
 }
 
 #[test]
-fn known_failure_a_message_sent_before_the_codex_thread_starts_is_lost_on_a_restart() {
+fn a_message_sent_before_the_codex_thread_starts_outlives_a_restart() {
     let codex = codex_recording();
     let steps = steps(&codex);
-    for seed in LOST_BEFORE_THE_CODEX_THREAD_STARTS {
+    for seed in STOPPED_BEFORE_THE_CODEX_THREAD_STARTS {
         let run = Replay::run(&codex, &chosen(seed, &steps)).expect("a run that settles");
-        let mut broken: Vec<String> = run.broken.iter().map(Failure::to_string).collect();
-        broken.retain(|failure| failure != STOP_DOES_NOTHING);
-        assert_eq!(broken, known_of_codex(seed), "seed {seed}");
+        assert_eq!(run.unknown(&[]), None, "seed {seed}");
     }
 }
 

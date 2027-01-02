@@ -27,6 +27,7 @@ pub(super) use threads::agent_test_support;
 mod threads;
 pub(super) use threads::all_agent_roots;
 mod uninstall_prefs;
+mod work_report;
 
 #[cfg(test)]
 #[path = "test_support.rs"]
@@ -2365,6 +2366,10 @@ impl AgentTerminalWindow {
             debug!("Action: Merge Queue");
             imp.show_merge_queue();
         });
+        self.add_win_action("work-report", |imp| {
+            debug!("Action: Work Report");
+            imp.show_work_report();
+        });
         self.add_win_action("schedule", |imp| {
             debug!("Action: Schedule Prompt");
             imp.open_active_schedule_dialog();
@@ -3253,6 +3258,7 @@ impl AgentTerminalWindow {
         app.append(Some("Spending…"), Some("win.spending"));
         app.append(Some("Scheduled Prompts…"), Some("win.schedules"));
         app.append(Some("Merge Queue…"), Some("win.merge-queue"));
+        app.append(Some("Work Report…"), Some("win.work-report"));
         app.append(Some("Settings"), Some("win.preferences"));
         app.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
         app.append(Some("About Agent Terminal"), Some("win.about"));
@@ -9351,6 +9357,7 @@ mod tests {
                 "win.spending",
                 "win.schedules",
                 "win.merge-queue",
+                "win.work-report",
                 "win.preferences",
                 "win.shortcuts",
                 "win.about"

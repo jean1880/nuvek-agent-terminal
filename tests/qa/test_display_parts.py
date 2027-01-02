@@ -43,14 +43,14 @@ class DisplayParts(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
 
-    def start(self, script, parts=3, selected=3, extra=()):
+    def start(self, script, parts=3, selected=3, extra=(), options=()):
         """Starts the runner over a stand-in whose run mode gets the part as its last argument."""
         stub = self.root / "stub.sh"
         stub.write_text(f'if [ "$2" = list ]; then echo "$@" > {self.root}/listed; '
                         f"echo {shlex.quote(listing(selected))}; exit; fi\n"
                         f"for part; do :; done\n{script}\n")
         command = [sys.executable, str(RUNNER), "--parts", str(parts), "--home", str(self.root / "home"),
-                   "--logs", str(self.root / "logs"), "--config", str(self.root / "none"), "--wrapper", "",
+                   "--logs", str(self.root / "logs"), "--config", str(self.root / "none"), "--wrapper", "", *options,
                    "--", "sh", str(stub), "nextest", "run", *extra]
         return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -95,6 +95,14 @@ class DisplayParts(unittest.TestCase):
         run = self.start(ran(0), selected=0)
         run.communicate(timeout=30)
         self.assertEqual(run.returncode, 1)
+
+    def test_a_selection_of_another_size_than_expected_fails_before_running(self):
+        """The caller's count and nextest's must agree."""
+        run = self.start(f"touch {self.root}/started\n" + ran(1), options=("--expect", "4"))
+        _, errors = run.communicate(timeout=30)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("expected 4 tests, but nextest selects 3", errors)
+        self.assertFalse((self.root / "started").exists())
 
     def test_the_listing_gets_the_filters_and_not_the_run_flags(self):
         """The tests are listed with the same selection the parts run."""

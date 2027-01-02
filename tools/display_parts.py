@@ -90,7 +90,7 @@ def part_config(number, options):
         return []
     text = options.config.read_text(encoding="utf-8")
     path = options.logs / f"part-{number}.toml"
-    path.write_text(text.replace('path = "junit.xml"', f'path = "junit-display-{number}.xml"'), encoding="utf-8")
+    path.write_text(text.replace('path = "junit.xml"', f'path = "junit-{options.name}-{number}.xml"'), encoding="utf-8")
     return ["--config-file", str(path)]
 
 
@@ -126,6 +126,8 @@ def parse(arguments):
     """Returns the options and the command each part runs."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--parts", type=int, default=0)
+    parser.add_argument("--expect", type=int)
+    parser.add_argument("--name", default="display")
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--logs", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=Path(".config/nextest.toml"))
@@ -151,6 +153,9 @@ def main(arguments=None):
         return 128 + received[0]
     if selected is None:
         print("nextest could not list the selected tests", file=sys.stderr)
+        return 1
+    if options.expect not in (None, selected):
+        print(f"expected {options.expect} tests, but nextest selects {selected}", file=sys.stderr)
         return 1
     print(f"running {selected} tests in {count} parts, each with its own display, D-Bus session and XDG folders", flush=True)
     try:

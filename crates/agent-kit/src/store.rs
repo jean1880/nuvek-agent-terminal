@@ -40,6 +40,7 @@ mod schema_v16;
 mod schema_v8;
 mod search;
 mod spend;
+mod work_since;
 
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
@@ -57,6 +58,9 @@ pub use search::{
     IndexProgress, SearchHit, SearchResults, INDEX_BUDGET, ITEM_CAP, SNIPPET_CLOSE, SNIPPET_OPEN,
 };
 pub use spend::{local_day, SpendData, SPEND_COST_FROM_KEY};
+pub use work_since::{
+    BranchWork, TaskBranch, TaskRun, TaskTokens, WorkEntry, WorkQueue, WorkSince, WorkTask,
+};
 
 pub const SLOW_WRITE: Duration = Duration::from_millis(16);
 

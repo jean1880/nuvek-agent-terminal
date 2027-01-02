@@ -170,7 +170,7 @@ impl Replay<'_> {
     }
 
     /// How many times `text` was written to an agent.
-    fn deliveries(&self, text: &str) -> usize {
+    pub(in super::super) fn deliveries(&self, text: &str) -> usize {
         let agents = self.launcher.agents.borrow();
         let messages = |agent: &Rc<AgentState>| {
             let messages = agent.messages.borrow();

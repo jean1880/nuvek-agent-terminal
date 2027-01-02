@@ -616,12 +616,13 @@ fn held_messages_block_a_silent_close_and_a_steer_releases_them() {
         assert!(s.session.has_unsent_held(), "held after the cancel");
         ChatBackend::steer_prompt(&*s.session, "carry on");
         assert!(steered(&s.log, "carry on"));
-        assert!(!s.session.has_unsent_held());
+        assert!(s.session.has_unsent_held(), "released, but still unsent");
         end_turn(&s.session);
         assert!(
             pump_until(ctx, 5, || s.sent_anywhere("written for agy")),
             "the released message never went"
         );
+        assert!(!s.session.has_unsent_held());
         s.session.shutdown(false);
     });
 }

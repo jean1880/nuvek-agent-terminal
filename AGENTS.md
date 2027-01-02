@@ -480,7 +480,12 @@ Architectural mandates, standards, and workflows for this codebase.
     base-checkout and worktree blockers, Ask Agent / Commit First follow-ups, method choice and
     result dialogs), `window/merge_queue_model.rs` / `window/imp/merge_queue.rs` (the merge
     queue's settings dialog, its list, which polls while open and keeps the focus over a redraw,
-    and the runs), `window/imp/ask_several.rs` (Ask Several parallel group creation,
+    and the runs), `window/work_report_model.rs` / `window/imp/work_report.rs` (the work report:
+    `Store::work_since` reads tasks and queue entries since a time, a merge state this build does
+    not know as it is, `agent-kit`'s `branch_work` asks git about the branches within a time limit,
+    through a git folder of its own (`branch_work/reader.rs`) so no program a repository names runs,
+    the model words it all; a worker was last heard at its newest event, never at its row's
+    `updated_at`, which a restart moves), `window/imp/ask_several.rs` (Ask Several parallel group creation,
     Compare Group view, participant status/actions and persisted budgeted answer adoption;
     Keep reserves the source through its committed write, and unsent answer withdrawal only
     clears the same fence. Sidebar comparison parents are loaded with summaries, while
@@ -1887,6 +1892,12 @@ Architectural mandates, standards, and workflows for this codebase.
   `fail_worker` revokes its tree and leaves it running unbound, said in the thread. A root
   launched on another agent than its supervisor record names is judged as the agent it runs
   (`Hooks::binding` corrects the record and starts it unbound).
+- **A message no process was sent is kept**: one that waits in a start (`PendingStart`) or in the
+  adapter (`Adapter::queued_prompts`, held beside it in `Inner::unwritten`) when the process ends
+  goes back to the front of the thread's queue (`keep_unsent_prompts`), which the thread says; one
+  already written is never sent again. The queue lives only in the session: `has_unsent_held` makes
+  a close ask first, and `shutdown` says in the saved thread that its messages were not kept
+  (`tell_unsent_at_close`).
 - **Reference integrity**: GTK signal handlers use weak references
   (`glib::clone!` with `#[weak]`) to avoid reference cycles.
 - **Config writes are atomic**: write to a temp file, `sync_all`, then rename.
@@ -1967,10 +1978,16 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    instance to work around this; it is someone's live session.
 4. **Linting**: `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`.
    CI enforces fmt, clippy, and tests under Xvfb.
-5. **Testing**: `make test` while working; `make check` is what CI and a release run (lint,
-   the suite, the `#[ignore]`d display tests one at a time); `make coverage` holds
-   `COVERAGE_FLOOR`. Never run a test script by hand. GTK tests refuse to run outside the make
-   targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`
+5. **Testing**: `make test` while working; a pull request runs `make check-changed`
+   (lint, the scripts' tests, and `make test-changed`: the tests of the code changed since the
+   merge base, by the rules in `tests/qa/README.md`; `tools/changed_tests.py`). It fails when no
+   test matches the change, documentation and tooling apart. The whole suite runs on every push
+   to master, under coverage (`make coverage` holds `COVERAGE_FLOOR`). Nothing reports a red run
+   there, so whoever merges looks at master's run afterwards, and master must be green before a
+   release. The release runs the whole suite (`make check`) and coverage again on its own commit.
+   A test that reads the source tree is a guard test: it goes in `tests/` or in `SOURCE_GUARDS`,
+   so that every pull request runs it. Never run a test script by hand. GTK tests refuse to run
+   outside the make targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`
    marker). Mutation testing (`cargo mutants`) runs
    in CI only (`mutants.yml`), never on a developer machine. Mutation tests run only in
    resource-limited CI because mutants may allocate without bound. Fuzzing (`cargo fuzz`, the

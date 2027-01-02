@@ -930,32 +930,41 @@ worktree of yours.
 
 With an agent chosen under **Resolve conflicts with**, a branch that conflicts is not set aside at
 once. The same goes for a branch that merges cleanly but fails the tests, if they fail again on a
-second run and pass on each side alone. The choices are the agents you made available for
-delegation, except Codex, which reads files only by running commands.
+second run and pass on each side alone. The choices are the Claude agents you made available for
+delegation: no other agent can be started with file tools alone and have the app decide each of its
+calls. If the agent you chose is no longer offered, the queue's settings say so and the choice
+counts as off.
 
 The agent works as a sub-agent in a thread of its own, called "Merge queue: … into …", and uses
 that agent's quota. It starts in a new worktree that holds the merge with its conflicts marked, and
 is told both sides, the tasks they were given as far as the app knows them, and the files that
-conflict. It may edit files there and nothing else. If it asks for something only you can answer
-or allow, or is not done after 30 minutes, it is stopped. The queue waits for it. The worktree and
-its branch `agent-terminal/…` stay when the agent changed something; remove them as you would any
-sub-agent's.
+conflict. It has tools to read and edit files there and no others, also when it goes on after the
+app restarts: it runs no command, uses no MCP server of yours and starts no other agent. If it asks
+for something only you can answer or allow, or is not done after 30 minutes, it is stopped. The
+queue waits for it. The worktree and its branch `agent-terminal/…` stay when the agent changed
+something; remove them as you would any sub-agent's. Git that the app runs in this worktree, for
+the **Changes** panel or a commit there, runs no hook, file monitor or filter of the repository, so
+files kept by a filter such as Git LFS show up as they are stored.
 
 The queue makes the merge commit from the files itself, and refuses an answer that:
 
 - leaves a conflict mark, changes nothing, or changes a file neither side changed;
-- removes, changes or adds a line in a test of either side, or hides one (an `#[ignore]`, a
-  `#[cfg]`, a comment around it). Tests are files that are tests by their name or folder, and the
-  `#[test]` and `#[cfg(test)]` items in Rust files;
+- removes, changes or adds a line in a test of either side, deletes a file of tests, or hides a
+  test. Tests are files that are tests by their name or folder, and the `#[test]` and
+  `#[cfg(test)]` items in Rust files;
+- adds an attribute to a Rust file that neither side has there, such as `#[ignore]` or `#[cfg]`,
+  however it is written, or moves a test or a `mod` line to another module;
 - fails the tests twice in the sandbox.
 
-After a refusal a second agent is told the reason and tries once more. Two tries are the limit: a
+After a refusal a second agent is told the reason and tries once more. Failed tests are run again
+before that try too, so one unlucky run never costs an agent's work. Two tries are the limit: a
 first refusal is often a slip that the reason mends, and a third would mostly cost quota. Then the
 branch is set aside. Open its row to read the reason and what the agent changed in files with
 tests, which is also shown for an answer that was merged. If the tests also fail on one side alone,
 the answer is not blamed and not tried again, but it is not merged either: mend that side first. If
 both sides changed the same lines of a test, no agent is asked, because only you can say which are
-right. A try cut short by **Stop** or by closing the app counts as one.
+right. A try cut short by **Stop** or by closing the app counts as one. An agent that could not be
+started does not: the branch is set aside, and its row says why no agent worked on it.
 
 The check cannot see everything. Read what an agent resolved before you release it, above all:
 

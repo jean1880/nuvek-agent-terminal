@@ -821,15 +821,22 @@ Architectural mandates, standards, and workflows for this codebase.
   an agent for the queue (`MergeQueueSettings::resolver`). `merge_queue/resolve.rs` asks a
   `Resolver` for a conflict, or for failures that both sides do not have alone, at most
   `RESOLVE_TRIES` times, each counted in the store before the agent starts, so a crash spends the
-  try and never starts a second agent for it. The app's resolver (`delegation/queue_agent.rs`) starts
-  an ordinary sub-agent with `accept_edits` and the `edit` capability only, under a root thread
-  without a process, in a lease laid out without hooks or filters
-  (`workspace::create_lease_without_hooks`, `merge_queue::lay_out`); an open request, a time limit,
-  Stop or the app's end stops it, and nothing waits for a user. Codex is not offered: it reads only
-  through commands. `merge_queue/answer.rs` reads the worktree into a tree with the queue's own git
-  directory, and the queue makes the merge commit. `kept_tests.rs` is the rule for tests, which
-  trusts nothing the agent says: the lines of test files and of Rust's test items must be those git
-  itself merges, with both additions at a conflict, and nothing may be added that hides them. When
+  try and never starts a second agent for it; only `Reply::NotStarted`, for an agent that never got
+  its task, gives the try back. The app's resolver (`delegation/queue_agent.rs`) starts a sub-agent
+  with `accept_edits` and the `edit` capability under a root thread without a process; an open
+  request, a time limit, Stop or the app's end stops it, and nothing waits for a user.
+  `ChildSpec::for_merge` limits it to file tools at launch, at its startup check and in
+  `ChildAuthority`, and it starts no agent. The launch record keeps the limit; a record with one that
+  cannot be read is limited. `queue_agent::keeps_to_files` admits only Claude: offer another driver
+  only once its every call, reads included, passes the app's gate. The worktree is made, checked and
+  removed by `merge_queue::OwnWorktree` through the queue's own git directory, never with
+  `git worktree`. Its settings folder holds the mark `git/own.rs` looks for, and git that the app
+  runs in a marked worktree gets settings that start no hook, file monitor or filter.
+  `merge_queue/answer.rs` reads the worktree into a tree with the queue's own git directory, and the
+  queue makes the merge commit. `kept_tests.rs` is the rule for tests, which trusts nothing the
+  agent says: the lines of test files and of Rust's test items must be those git itself merges, with
+  both additions at a conflict, and nothing may be added that hides them. `rust_items.rs` reads Rust
+  token by token for that, so spacing and comments change nothing. When
   both sides changed the same test lines no agent is asked. A kept answer is tested in the same
   sandbox as any merge and lands by the same `land`; a red tree never lands, also when a side alone
   is as red. `resolve_tests` and `queue_agent_tests` prove these.

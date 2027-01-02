@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 const TEST_FOLDERS: [&str; 10] = [
@@ -86,26 +87,34 @@ pub(super) fn as_one_side(lines: &[Line<'_>], side: Side) -> String {
         .collect()
 }
 
+/// Returns the first line that stands more often in one list than in another.
+fn first_beyond<'a>(lines: &[&'a str], other: &[&str]) -> Option<&'a str> {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for line in other {
+        *left.entry(line).or_default() += 1;
+    }
+    let mut lines = lines.iter().copied();
+    lines.find(|line| match left.get_mut(line) {
+        Some(times) if *times > 0 => {
+            *times -= 1;
+            false
+        }
+        _ => true,
+    })
+}
+
 /// Says how the tests of an answer differ from those it had to keep, if they do.
 pub(super) fn difference(path: &str, kept: &[&str], now: &[&str]) -> Option<String> {
     if kept == now {
         return None;
     }
-    let mut left = now.to_vec();
-    for line in kept {
-        match left.iter().position(|l| l == line) {
-            Some(at) => {
-                left.remove(at);
-            }
-            None => {
-                return Some(format!(
-                    "It removed or changed a line of the tests in {path}: {}",
-                    line.trim()
-                ))
-            }
-        }
+    if let Some(line) = first_beyond(kept, now) {
+        return Some(format!(
+            "It removed or changed a line of the tests in {path}: {}",
+            line.trim()
+        ));
     }
-    Some(match left.first() {
+    Some(match first_beyond(now, kept) {
         Some(line) => format!("It added a line to the tests in {path}: {}", line.trim()),
         None => format!("It changed the order of the tests in {path}"),
     })
@@ -146,6 +155,15 @@ mod tests {
             let why = difference("t", &kept, now).unwrap();
             assert!(why.contains(says), "{why}");
         }
+        let why = difference("t", &["a", "b"], &["b", "a", "b", "a"]).unwrap();
+        assert!(why.ends_with("t: b"), "{why}");
+        let numbers: Vec<String> = (0..200_000).map(|n| n.to_string()).collect();
+        let many: Vec<&str> = numbers.iter().map(String::as_str).collect();
+        let turned: Vec<&str> = many.iter().rev().copied().collect();
+        let begun = std::time::Instant::now();
+        let why = difference("t", &many, &turned).unwrap();
+        assert!(why.contains("changed the order"), "{why}");
+        assert!(begun.elapsed().as_secs() < 5);
         let mut lines = plain("a\n\nb\n");
         assert_eq!(tests_in("a_test.go", &lines), Some(vec!["a", "b"]));
         assert_eq!(tests_in("a.go", &lines), Some(Vec::new()));

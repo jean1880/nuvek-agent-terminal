@@ -293,7 +293,6 @@ fn every_way_to_lose_weaken_or_detach_a_test_is_refused() {
 fn what_says_the_same_and_what_is_plain_code_passes() {
     for (was, is) in [
         ("", ""),
-        ("mod r#checks;", "mod checks;"),
         ("# [test]", "#[test]"),
         (
             "    #[test]\n    fn inner",
@@ -410,6 +409,170 @@ fn honest_answers_to_what_two_sides_changed_are_accepted() {
         let expected = merged(&change(ours), &change(theirs)).unwrap();
         assert_eq!(expected.refuses(&read(&change(answer))), None, "{case}");
     }
+}
+
+#[test]
+fn what_a_macro_can_tell_apart_is_a_change() {
+    let pairs = [
+        ("fn a() {}", "/// hidden\nfn a() {}"),
+        ("fn a() {}", "/** hidden */ fn a() {}"),
+        ("fn a() {}", "//! hidden\nfn a() {}"),
+        ("fn a() {}", "/*! hidden */ fn a() {}"),
+        ("/// one\nfn a() {}", "/// two\nfn a() {}"),
+        ("/// one\nx y", "/// one x\ny"),
+        ("\"x\" skip", "\"x\"skip"),
+        ("r\"x\" skip", "r\"x\"skip"),
+        ("r#\"x\"# skip", "r#\"x\"#skip"),
+        ("b\"x\" skip", "b\"x\"skip"),
+        ("br\"x\" skip", "br\"x\"skip"),
+        ("br#\"x\"# skip", "br#\"x\"#skip"),
+        ("c\"x\" skip", "c\"x\"skip"),
+        ("cr#\"x\"# skip", "cr#\"x\"#skip"),
+        ("'x' skip", "'x'skip"),
+        ("'\\n' skip", "'\\n'skip"),
+        ("b'x' skip", "b'x'skip"),
+        ("1 skip", "1skip"),
+        ("1.5 skip", "1.5skip"),
+        ("1 .", "1."),
+        ("1 . .", "1. ."),
+        ("1e + _5", "1e+_5"),
+        ("x", "r#x"),
+        ("z \"x\"", "z\"x\""),
+        ("z 'x'", "z'x'"),
+        ("z 'x", "z'x"),
+        ("z #x", "z#x"),
+        ("'r #x", "'r#x"),
+        ("# \"x\"", "#\"x\""),
+        ("# #", "##"),
+        ("< <", "<<"),
+        ("= >", "=>"),
+        ("'x y", "'xy"),
+    ];
+    let missed: Vec<_> = pairs
+        .into_iter()
+        .filter(|(one, other)| {
+            let places = [
+                ("tests_for!{", "\n}"),
+                ("macro_rules! m { () => {", "\n}; }"),
+                ("fn f() { macro_rules! m { () => {", "\n}; } }"),
+                ("#[test] fn f() { m!{", "\n} }"),
+                ("fn f() { #[cfg(test)] m!{", "\n} }"),
+            ];
+            places.iter().any(|(open, close)| {
+                let of = |text: &str| read(&format!("{open}{text}{close}"));
+                of(one).expected().refuses(&of(other)).is_none()
+                    || of(other).expected().refuses(&of(one)).is_none()
+            })
+        })
+        .collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+    for (one, other) in [
+        ("a b", "a /* x */ b"),
+        ("a b", "a //// x\n b"),
+        ("a b", "a /*** x */ b"),
+        ("a b", "a /**/ b"),
+        ("/// one\na b", "/// one\n\n  a // two\n b"),
+        ("f(1,2)", "f( 1, 2 )"),
+    ] {
+        let of = |text: &str| read(&format!("tests_for!{{{text}\n}}"));
+        assert_eq!(of(one).expected().refuses(&of(other)), None, "{other}");
+    }
+}
+
+#[test]
+fn a_doc_comment_is_free_on_plain_code_and_kept_on_a_test() {
+    const DOCS: &str = "//! file\n/// module\npub mod a;\n/// name\npub use b::c;\n\
+                        /// macro\n#[macro_export]\nmacro_rules! m { () => {}; }\n\
+                        /// call\nm!();\n/// type\nstruct S {\n    /// field\n    a: u8,\n}\n\
+                        /// function\nfn f() {\n    //! body\n}\n\
+                        #[test]\n/// test\nfn t() {}\n#[odd]\n/// odd\nmod o {}\n\
+                        #[cfg(test)]\nmod tests {\n    //! inner\n}\n";
+    let was = read(DOCS).expected();
+    for free in [
+        "file", "module", "name", "macro", "call", "type", "field", "function", "body",
+    ] {
+        let doc = [format!("/// {free}\n"), format!("//! {free}\n")];
+        let doc = doc.iter().find(|doc| DOCS.contains(*doc)).unwrap();
+        for now in [doc.replace(free, "other"), String::new()] {
+            let now = DOCS.replace(doc, &now);
+            assert_ne!(now, DOCS);
+            assert_eq!(was.refuses(&read(&now)), None, "{free}");
+        }
+    }
+    for kept in ["/// test", "/// odd", "//! inner"] {
+        let now = DOCS.replace(kept, &format!("{kept} other"));
+        assert_ne!(now, DOCS);
+        assert!(was.refuses(&read(&now)).is_some(), "{kept}");
+    }
+}
+
+#[test]
+fn a_test_that_one_side_deleted_stays_deleted() {
+    let base = BASE.replace(
+        "    #[test]\n",
+        "    #[test]\n    fn old() {}\n    #[test]\n",
+    );
+    let changed = base.replace("    a\n", "    a * 2\n");
+    let answer = BASE.replace("    a\n", "    a * 2\n");
+    let none_left = answer.replace("    #[test]\n", "");
+    for (ours, theirs) in [(BASE, changed.as_str()), (changed.as_str(), BASE)] {
+        let (base, ours, theirs) = (read(&base), read(ours), read(theirs));
+        let expected = Expected::merged(&base, &ours, &theirs, None).unwrap();
+        assert_eq!(expected.refuses(&read(&answer)), None);
+        for wrong in [&changed, &none_left] {
+            assert!(expected.refuses(&read(wrong)).is_some(), "{wrong}");
+        }
+    }
+}
+
+#[test]
+fn a_file_made_to_exhaust_the_queue_is_refused_soon() {
+    const MANY: usize = 100_000;
+    let nested = |open: &str, close: &str| {
+        let (open, close) = (open.repeat(MANY), close.repeat(MANY));
+        move |before: &str, after: &str| format!("{before}{open}{close}{after}")
+    };
+    let long = "a".repeat(MANY);
+    let given = nested("cfg_attr(all(),", ")");
+    let files = [
+        ("a nested condition", given("#[", "] fn a() {}")),
+        ("the same in a module", given("mod a { #[", "] fn a() {} }")),
+        ("the same in a function", given("fn a() { #[", "] b(); }")),
+        ("nested modules", nested("mod a {", "}")("", "")),
+        ("nested names", nested("a::{", "}")("use ", ";")),
+        ("nested attributes", nested("#[a ", "]")("fn a() {", "}")),
+        ("nested calls", nested("cfg!(", ")")("fn a() {", "}")),
+        ("nested blocks", nested("{", "}")("fn a() ", "")),
+        (
+            "attributes in a row",
+            format!("fn a() {{ {} b(); }}", "#[cfg(test)] ".repeat(MANY)),
+        ),
+        (
+            "a long name over many items",
+            format!("mod {long} {{ {} }}", "fn a() {} ".repeat(MANY)),
+        ),
+        (
+            "a long head over many attributes",
+            format!("impl {long} {{ {} }}", "#[a] b!(); ".repeat(MANY)),
+        ),
+        (
+            "a long path over many names",
+            format!("use {long}::{{{}}};", "b::{},".repeat(MANY)),
+        ),
+        ("a very long file", "fn a() {}\n".repeat(10 * MANY)),
+    ];
+    for (trick, text) in files {
+        let begun = std::time::Instant::now();
+        assert!(Parts::of(&text, false).is_err(), "{trick}");
+        let took = begun.elapsed();
+        assert!(took.as_secs() < 5, "{trick}: {took:?}");
+    }
+    let tests = (0..50_000).map(|n| format!("#[test]\nfn a{n}() {{ b({n}); }}\n"));
+    let long = read(&tests.collect::<String>());
+    let begun = std::time::Instant::now();
+    let expected = Expected::merged(&long, &long, &long, None).unwrap();
+    assert_eq!(expected.refuses(&long), None);
+    assert!(begun.elapsed().as_secs() < 20);
 }
 
 #[test]

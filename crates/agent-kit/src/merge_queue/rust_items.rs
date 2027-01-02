@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::kept_tests::is_test_name;
 use super::rust_tokens::{Kind, Tokens};
 
-const DEEPEST: usize = 48;
+const MOST_WRITTEN: usize = 32 * 1024 * 1024;
 const SHOWN_BEFORE: usize = 24;
 const SHOWN: usize = 90;
 const TEST_ATTRIBUTES: [&str; 4] = ["test", "rstest", "proptest", "test_case"];
@@ -99,6 +99,7 @@ struct Reader<'a> {
     tokens: Tokens<'a>,
     renamed: BTreeSet<String>,
     parts: Vec<Part>,
+    written: usize,
 }
 
 fn odd(at: &str) -> String {
@@ -133,7 +134,7 @@ impl Reader<'_> {
         let end = (from..to).find(ends).unwrap_or(to);
         let inside =
             (end < to && !self.tokens.is(end, "=")).then(|| (end + 1, self.tokens.close(end)));
-        (self.tokens.written(from, end), inside)
+        (self.tokens.path(from, end), inside)
     }
 
     /// Returns whether a condition names `test` other than as `not(test)`.
@@ -171,7 +172,24 @@ impl Reader<'_> {
         self.runs(from, to) || (any && !known)
     }
 
-    fn part(&mut self, name: String, text: String, merge: Merge, ordered: bool, test: bool) {
+    /// Counts what was written down, and refuses a file that takes far more of it than it is long.
+    fn spend(&mut self, bytes: usize) -> Result<(), String> {
+        self.written += bytes;
+        if self.written > MOST_WRITTEN {
+            return Err("it takes too much work to compare".to_owned());
+        }
+        Ok(())
+    }
+
+    fn part(
+        &mut self,
+        name: String,
+        text: String,
+        merge: Merge,
+        ordered: bool,
+        test: bool,
+    ) -> Result<(), String> {
+        self.spend(name.len() + text.len())?;
         self.parts.push(Part {
             name,
             text,
@@ -179,10 +197,11 @@ impl Reader<'_> {
             ordered,
             test,
         });
+        Ok(())
     }
 
     /// Records an attribute of `owner`; one that is a list counts as its members.
-    fn record_attribute(&mut self, at: usize, open: usize, owner: &str) {
+    fn record_attribute(&mut self, at: usize, open: usize, owner: &str) -> Result<(), String> {
         let (from, to) = (open + 1, self.tokens.close(open));
         let (path, inside) = self.path_of(from, to);
         let mark = self.tokens.written(at, open);
@@ -196,8 +215,9 @@ impl Reader<'_> {
         };
         for text in members {
             let name = format!("the attributes of {owner}");
-            self.part(name, text, Merge::EachAlone, false, false);
+            self.part(name, text, Merge::EachAlone, false, false)?;
         }
+        Ok(())
     }
 
     /// Returns where the piece an attribute stands on ends: at its separator, its block or its surroundings.
@@ -221,15 +241,15 @@ impl Reader<'_> {
     }
 
     /// Records what stands inside ordinary code and still decides what is built.
-    fn inside_code(&mut self, from: usize, to: usize, owner: &str) {
+    fn inside_code(&mut self, from: usize, to: usize, owner: &str) -> Result<(), String> {
         for at in from..to {
             if let Some(open) = self.attribute(at) {
                 let close = self.tokens.close(open);
-                self.record_attribute(at, open, owner);
+                self.record_attribute(at, open, owner)?;
                 if self.is_test(open + 1, close, false) {
                     let text = self.tokens.written(at, self.piece(close + 1, to));
                     let name = format!("the code for tests in {owner}");
-                    self.part(name, text, Merge::OnlyAdded, false, true);
+                    self.part(name, text, Merge::OnlyAdded, false, true)?;
                 }
             }
             let called = self.tokens.word(at).unwrap_or_default();
@@ -239,9 +259,10 @@ impl Reader<'_> {
                     .tokens
                     .written(at, self.tokens.close(open).min(to - 1) + 1);
                 let name = format!("the {called}! calls in {owner}");
-                self.part(name, text, Merge::OnlyAdded, false, false);
+                self.part(name, text, Merge::OnlyAdded, false, false)?;
             }
         }
+        Ok(())
     }
 
     /// Records each name a `use` brings in, with what stands before it.
@@ -251,30 +272,21 @@ impl Reader<'_> {
         before: &str,
         place: &str,
         test: bool,
-        deep: usize,
     ) -> Result<(), String> {
-        if deep > DEEPEST {
-            return Err("its `use` lines are nested too deep".to_owned());
-        }
         let group = (from..to).find(|at| self.tokens.is(*at, "{"));
         let path = format!("{before}{}", self.tokens.written(from, group.unwrap_or(to)));
+        self.spend(path.len())?;
         let Some(open) = group else {
             let text = path.strip_suffix("::self").unwrap_or(&path).to_owned();
             let text = text.replace("::self as ", " as ");
-            self.part(
-                format!("the `use` lines of {place}"),
-                text,
-                Merge::EachAlone,
-                false,
-                test,
-            );
-            return Ok(());
+            let name = format!("the `use` lines of {place}");
+            return self.part(name, text, Merge::EachAlone, false, test);
         };
         if self.tokens.close(open) + 1 != to {
             return Err("a `use` line cannot be read".to_owned());
         }
         for range in self.listed(open + 1, self.tokens.close(open)) {
-            self.leaves(range, &path, place, test, deep + 1)?;
+            self.leaves(range, &path, place, test)?;
         }
         Ok(())
     }
@@ -387,25 +399,36 @@ impl Reader<'_> {
         Ok((Some(open), close + 1 + usize::from(!braces)))
     }
 
-    /// Returns the attributes that start at `at`, each as where it starts and opens, and where they end.
+    /// Returns the attributes that start at `at`, past doc comments, each as where it starts and opens, and where they end.
     fn attributes(&self, at: usize, to: usize) -> (Vec<(usize, usize)>, usize) {
         let (mut found, mut at) = (Vec::new(), at);
-        while let Some(open) = self.attribute(at).filter(|open| *open < to) {
-            if open != at + 1 {
-                break;
+        while at < to {
+            match self.attribute(at).filter(|open| *open == at + 1) {
+                Some(open) => {
+                    found.push((at, open));
+                    at = self.tokens.close(open) + 1;
+                }
+                None if self.tokens.doc(at) == Some(false) => at += 1,
+                None => break,
             }
-            found.push((at, open));
-            at = self.tokens.close(open) + 1;
         }
         (found, at)
+    }
+
+    /// Returns where what starts at `at` ends, if it is an attribute or a doc comment on what it stands in.
+    fn inner_end(&self, at: usize) -> Option<usize> {
+        match self.attribute(at).filter(|open| *open != at + 1) {
+            Some(open) => Some(self.tokens.close(open) + 1),
+            None => self.tokens.doc(at)?.then_some(at + 1),
+        }
     }
 
     /// Returns whether a module holds a function that runs as a test itself.
     fn holds_a_test(&self, from: usize, to: usize) -> Result<bool, String> {
         let mut at = from;
         while at < to {
-            if let Some(open) = self.attribute(at).filter(|open| *open != at + 1) {
-                at = self.tokens.close(open) + 1;
+            if let Some(end) = self.inner_end(at) {
+                at = end;
                 continue;
             }
             if self.tokens.is(at, ";") {
@@ -429,67 +452,82 @@ impl Reader<'_> {
         (from, to): (usize, usize),
         place: &str,
         tests: bool,
-        deep: usize,
     ) -> Result<(), String> {
-        if deep > DEEPEST {
-            return Err("its modules are nested too deep".to_owned());
-        }
         let mut at = from;
         while at < to {
-            if let Some(open) = self.attribute(at).filter(|open| *open != at + 1) {
-                self.record_attribute(at, open, place);
-                at = self.tokens.close(open) + 1;
+            if let Some(end) = self.inner_end(at) {
+                if let Some(open) = self.attribute(at) {
+                    self.record_attribute(at, open, place)?;
+                } else if tests {
+                    let name = format!("the attributes of {place}");
+                    let text = self.tokens.written(at, end);
+                    self.part(name, text, Merge::EachAlone, false, true)?;
+                }
+                at = end;
                 continue;
             }
             let (attributes, start) = self.attributes(at, to);
-            if attributes.is_empty() && self.tokens.is(at, ";") {
+            if start == at && self.tokens.is(at, ";") {
                 at += 1;
                 continue;
             }
             let head = self.head(start, to)?;
             let (word, name) = (head.word.as_str(), head.name.as_str());
+            let marks = |any: bool| {
+                let mut all = attributes.iter();
+                all.any(|(_, o)| self.is_test(o + 1, self.tokens.close(*o), any))
+            };
             let unknown = matches!(word, "fn" | "mod" | "impl" | "trait" | "!");
-            let test = tests
-                || attributes
-                    .iter()
-                    .any(|(_, o)| self.is_test(o + 1, self.tokens.close(*o), unknown));
-            let whole = self.tokens.written(at, head.end);
-            let called = format!("{word} {name}");
-            let owner = format!("{called} in {place}");
+            let test = tests || marks(unknown);
+            let with_docs = test || marks(true);
+            let text_to = |end: usize| {
+                if with_docs {
+                    return self.tokens.written(at, end);
+                }
+                let marks = attributes.iter();
+                let marks =
+                    marks.map(|(at, o)| self.tokens.written(*at, self.tokens.close(*o) + 1));
+                marks.collect::<String>() + &self.tokens.written(start, end)
+            };
+            let whole = || text_to(head.end);
+            let owner = format!("{word} {name} in {place}");
             match (word, head.body) {
                 ("use", _) => {
                     let keyword = (start..head.end).find(|at| self.tokens.is(*at, "use"));
                     let first = keyword.map_or(head.end, |at| at + 1);
-                    let before = self.tokens.written(at, first);
-                    self.leaves((first, head.end - 1), &format!("{before} "), place, test, 0)?;
+                    let before = format!("{} ", text_to(first));
+                    self.leaves((first, head.end - 1), &before, place, test)?;
                 }
                 ("mod", Some(open)) => {
                     let end = self.tokens.close(open);
                     let test = test || is_test_name(name) || self.holds_a_test(open + 1, end)?;
-                    let text = self.tokens.written(at, open + 1);
-                    self.part(owner, text, Merge::Never, true, test);
+                    let text = text_to(open + 1);
+                    self.part(owner, text, Merge::Never, true, test)?;
                     let inner = match place {
                         "the file" => format!("mod {name}"),
                         outer => format!("{outer}::{name}"),
                     };
-                    self.items((open + 1, end), &inner, test, deep + 1)?;
+                    self.items((open + 1, end), &inner, test)?;
                 }
                 ("mod" | "macro_rules" | "macro", _) => {
-                    self.part(owner, whole, Merge::Never, true, test);
+                    self.part(owner, whole(), Merge::Never, true, test)?;
                 }
                 ("!", _) => {
                     let name = format!("the {name} calls in {place}");
-                    self.part(name, whole, Merge::OnlyAdded, true, test);
+                    self.part(name, whole(), Merge::OnlyAdded, true, test)?;
                 }
                 ("extern", None) => {
                     let name = format!("the `extern crate` lines of {place}");
-                    self.part(name, whole, Merge::EachAlone, false, test);
+                    self.part(name, whole(), Merge::EachAlone, false, test)?;
                 }
                 ("impl" | "extern", _) if test => {
-                    self.part(owner, whole, Merge::OnlyAdded, true, true);
+                    self.part(owner, whole(), Merge::OnlyAdded, true, true)?;
                 }
-                _ if test => self.part(owner, whole, Merge::Never, true, true),
-                _ => self.inside_code(at, head.end, &owner),
+                _ if test => self.part(owner, whole(), Merge::Never, true, true)?,
+                _ => {
+                    self.spend(owner.len())?;
+                    self.inside_code(at, head.end, &owner)?;
+                }
             }
             at = head.end;
         }
@@ -579,8 +617,9 @@ impl Parts {
             tokens,
             renamed,
             parts: Vec::new(),
+            written: 0,
         };
-        reader.items((all.start, all.end), "the file", tests, 0)?;
+        reader.items((all.start, all.end), "the file", tests)?;
         Ok(Self(reader.parts))
     }
 

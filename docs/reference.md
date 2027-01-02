@@ -954,8 +954,16 @@ The queue makes the merge commit from the files itself, and refuses an answer th
 - changes a test in a Rust file, or what it needs to run (below);
 - fails the tests twice in the sandbox.
 
-Rust files are compared as the compiler reads them, so blanks, line breaks and comments make no
-difference. The answer must hold exactly what the two sides give, each in the module it is in:
+Rust files are compared by their tokens: names, numbers, texts, signs and brackets, each as it is
+written. Blanks, line breaks and plain comments (`//`, `/* */`) are not compared, except where a blank
+changes the tokens or could in some edition of Rust: `&&` is not `& &`, `"x"u8` is not `"x" u8`, and
+`x#` is not `x #`. Two ways to write the same thing, such as `r#name` and `name`, count as
+different. Doc comments (`///`, `//!`, `/** */`, `/*! */`) are compared in everything that is there
+for tests, in an item with an attribute the queue does not know, and inside `macro_rules!`
+definitions and the macro calls listed below, because a macro can read them. On other code they are
+free to change.
+
+The answer must hold exactly what the two sides give, each in the module it is in:
 
 - every test, and everything else in a module or a file that is there for tests, word for word. A
   function with an attribute the queue does not know counts as a test;
@@ -965,7 +973,9 @@ difference. The answer must hold exactly what the two sides give, each in the mo
   `include!`.
 
 The agent is free to change only ordinary code: the bodies and signatures of functions, types,
-constants and `impl` blocks. A Rust file that cannot be read with certainty is refused.
+constants and `impl` blocks. A Rust file that cannot be read with certainty is refused, and so is one
+over 2 MiB, one with brackets nested more than 128 deep, and one that would take too much work to
+compare.
 
 After a refusal a second agent is told the reason and tries once more. Failed tests are run again
 before that try too, so one unlucky run never costs an agent's work. Two tries are the limit: a
@@ -985,6 +995,8 @@ The check cannot see everything. Read what an agent resolved before you release 
   read from outside a folder for tests, in a file one side changed;
 - tests written inside source files of languages other than Rust, and Rust doctests;
 - Rust tests that a procedural macro makes from ordinary code;
+- a change of blanks or lines alone that Rust code asks about, with `line!()`, `column!()`,
+  `stringify!` or a procedural macro;
 - Rust code in a file whose name does not end in `.rs`, and helpers in a file that tests take in
   through `#[path]`, `include!` or a module written inside another. Functions marked as tests there
   are still kept.

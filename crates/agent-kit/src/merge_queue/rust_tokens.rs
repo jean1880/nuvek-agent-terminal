@@ -1,5 +1,5 @@
-use std::borrow::Cow;
-
+const LONGEST: usize = 2 * 1024 * 1024;
+const DEEPEST: usize = 128;
 const TEXT_STARTS: [&str; 7] = ["b\"", "c\"", "b'", "br\"", "br#", "cr\"", "cr#"];
 const SIGNS: &str = "+-*/%^!&|=<>@.,:;?~$#";
 const KEYWORDS: [&str; 36] = [
@@ -15,16 +15,18 @@ pub(super) enum Kind {
     Word,
     Number,
     Text,
+    Doc,
     Sign,
     Open,
     Close,
 }
 
-/// One token of Rust, without the blanks and comments around it.
+/// One token of Rust, without the blanks and plain comments around it, and a name without its `r#`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Token<'a> {
-    pub text: Cow<'a, str>,
+    pub text: &'a str,
     pub kind: Kind,
+    raw: bool,
     touches: bool,
 }
 
@@ -107,23 +109,53 @@ fn raw_text(text: &str, from: usize) -> Option<usize> {
     Some(from + hashes + 1 + body.find(&end)? + end.len())
 }
 
-/// Returns the length of the number that starts at the first byte.
+/// Returns the length of the number that starts at the first byte, with its suffix.
 fn number(text: &str) -> usize {
-    let digit_at = |at: usize| text[at..].starts_with(|c: char| c.is_ascii_digit());
     let mut len = word_len(text);
-    if text[len..].starts_with('.') && digit_at(len + 1) {
-        len += 1 + word_len(&text[len + 1..]);
+    if let Some(after) = text[len..].strip_prefix('.') {
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            len += 1 + word_len(after);
+        } else if !after.starts_with(|c| c == '.' || in_word(c)) {
+            return len + 1;
+        }
     }
     let based = ["0x", "0b", "0o"].iter().any(|base| text.starts_with(base));
     let exponent = !based && text[..len].ends_with(['e', 'E']);
-    if exponent && text[len..].starts_with(['+', '-']) && digit_at(len + 1) {
+    if exponent && text[len..].starts_with(['+', '-']) {
         len += 1 + word_len(&text[len + 1..]);
     }
     len
 }
 
-/// Returns the next token's kind and length.
+/// Returns the length of the name that starts at the first byte, zero when none does.
+fn name_len(text: &str) -> usize {
+    if text.starts_with(|c: char| c.is_numeric()) {
+        0
+    } else {
+        word_len(text)
+    }
+}
+
+/// Returns whether a comment is one that Rust turns into an attribute.
+fn is_doc(comment: &str) -> bool {
+    let starts = |with: &str| comment.starts_with(with);
+    starts("//!")
+        || starts("/*!")
+        || (starts("///") && !starts("////"))
+        || (starts("/**") && !starts("/***") && !starts("/**/"))
+}
+
+/// Returns the next token's kind and length, a literal's with its suffix.
 fn next(text: &str) -> Result<(Kind, usize), &'static str> {
+    let (kind, len) = bare(text)?;
+    Ok(match kind {
+        Kind::Text => (kind, len + name_len(&text[len..])),
+        _ => (kind, len),
+    })
+}
+
+/// Returns the next token's kind and length, a text's without its suffix.
+fn bare(text: &str) -> Result<(Kind, usize), &'static str> {
     const NO_END: &str = "a text has no end";
     let mut chars = text.chars();
     let first = chars.next().unwrap_or_default();
@@ -137,7 +169,8 @@ fn next(text: &str) -> Result<(Kind, usize), &'static str> {
             _ => raw_text(text, 2),
         };
         let len = found.ok_or(NO_END)?;
-        if start.starts_with('c') && text[..len].contains('\\') {
+        let quotes = text[..len].matches('"').count();
+        if start.starts_with('c') && (quotes > 2 || text[..len].contains('\\')) {
             return Err("what a C string holds depends on the edition");
         }
         return Ok((Kind::Text, len));
@@ -157,6 +190,7 @@ fn next(text: &str) -> Result<(Kind, usize), &'static str> {
         }
         return match word_len(&text[1..]) {
             0 => Err("a quote stands alone"),
+            len if text[len + 1..].starts_with('\'') => Err("a character is more than one"),
             len => Ok((Kind::Word, len + 1)),
         };
     }
@@ -164,7 +198,7 @@ fn next(text: &str) -> Result<(Kind, usize), &'static str> {
         return Ok((Kind::Number, number(text)));
     }
     if in_word(first) {
-        let raw = text.strip_prefix("r#").map_or(0, word_len);
+        let raw = text.strip_prefix("r#").map_or(0, name_len);
         let len = if raw > 0 { raw + 2 } else { word_len(text) };
         return Ok((Kind::Word, len));
     }
@@ -176,17 +210,40 @@ fn next(text: &str) -> Result<(Kind, usize), &'static str> {
     }
 }
 
-/// Returns a name as Rust compares it: without `r#`, unless it would read as a keyword then.
-fn plain_name(word: &str) -> &str {
+/// Returns a name without its `r#`, unless it would read as a keyword then, and whether it lost one.
+fn plain_name(word: &str) -> (&str, bool) {
     match word.strip_prefix("r#") {
-        Some(name) if !KEYWORDS.contains(&name) => name,
-        _ => word,
+        Some(name) if !KEYWORDS.contains(&name) => (name, true),
+        _ => (word, false),
+    }
+}
+
+/// Returns whether Rust may read two tokens that touch as others than the same two apart.
+fn joins(last: &Token, token: &Token) -> bool {
+    use Kind::{Number, Sign, Text, Word};
+    let is_hash = |t: &Token| t.text == "#";
+    match (last.kind, token.kind) {
+        (Word | Number | Text, Word | Number | Text) => true,
+        (Number, Sign) => {
+            let exponent = last.text.ends_with(['e', 'E']);
+            matches!(token.text, "#" | ".") || (exponent && matches!(token.text, "+" | "-"))
+        }
+        (Word | Text, Sign) => is_hash(token),
+        (Sign, Word | Text) => is_hash(last),
+        (Sign, Sign) => {
+            let alone = |t: &Token| matches!(t.text, "," | ";" | "#");
+            (is_hash(last) && is_hash(token)) || !(alone(last) || alone(token))
+        }
+        _ => false,
     }
 }
 
 impl<'a> Tokens<'a> {
     /// Takes a Rust file apart, or says why that cannot be done with certainty.
     pub fn of(text: &'a str) -> Result<Self, &'static str> {
+        if text.len() > LONGEST {
+            return Err("it is too long");
+        }
         let mut out = Self::default();
         let mut open = Vec::new();
         let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -212,7 +269,17 @@ impl<'a> Tokens<'a> {
                 0
             };
             if comment > 0 {
-                rest = &rest[comment..];
+                let (text, after) = rest.split_at(comment);
+                if is_doc(text) {
+                    out.closes.push(out.all.len());
+                    out.all.push(Token {
+                        text,
+                        kind: Kind::Doc,
+                        raw: false,
+                        touches: false,
+                    });
+                }
+                rest = after;
                 touches = false;
                 continue;
             }
@@ -224,6 +291,9 @@ impl<'a> Tokens<'a> {
             let at = out.all.len();
             out.closes.push(at);
             match kind {
+                Kind::Open if open.len() == DEEPEST => {
+                    return Err("its brackets are nested too deep");
+                }
                 Kind::Open => open.push((token, at)),
                 Kind::Close => {
                     let (with, from) = open.pop().ok_or("a bracket has no start")?;
@@ -234,12 +304,14 @@ impl<'a> Tokens<'a> {
                 }
                 _ => {}
             }
+            let (text, raw) = match kind {
+                Kind::Word => plain_name(token),
+                _ => (token, false),
+            };
             out.all.push(Token {
-                text: match kind {
-                    Kind::Word => plain_name(token).into(),
-                    _ => token.into(),
-                },
+                text,
                 kind,
+                raw,
                 touches,
             });
             touches = true;
@@ -264,36 +336,44 @@ impl<'a> Tokens<'a> {
             .is_some_and(|t| t.kind != Kind::Text && t.text == text)
     }
 
+    /// Returns whether the token at `at` is a doc comment, and then whether it is on what it stands in.
+    pub fn doc(&self, at: usize) -> Option<bool> {
+        let token = self.all.get(at).filter(|t| t.kind == Kind::Doc)?;
+        Some(token.text[2..].starts_with('!'))
+    }
+
     /// Returns the word at `at`, if one stands there.
     pub fn word(&self, at: usize) -> Option<&str> {
         let token = self.all.get(at).filter(|t| t.kind == Kind::Word)?;
-        Some(&token.text)
+        Some(token.text)
     }
 
-    /// Writes tokens so that two texts are the same only when Rust reads the same tokens.
+    /// Writes tokens so that two texts are the same only when Rust and its macros read the same tokens.
     pub fn written(&self, from: usize, to: usize) -> String {
         let mut out = String::new();
         let mut last: Option<&Token> = None;
         for token in &self.all[from..to] {
-            let worded = |t: &Token| matches!(t.kind, Kind::Word | Kind::Number | Kind::Text);
-            let split = |t: &Token| matches!(t.text.as_ref(), "," | ";" | "#");
             let apart = last.is_some_and(|last| {
-                if last.kind == Kind::Sign && token.kind == Kind::Sign {
-                    !token.touches && !split(last) && !split(token)
-                } else {
-                    (worded(last) && worded(token))
-                        || (last.kind == Kind::Number && token.text == ".")
-                        || (last.text == "." && token.kind == Kind::Number)
-                        || (split(last) && last.text != "#")
-                }
+                matches!(last.text, "," | ";") || (!token.touches && joins(last, token))
             });
             if apart {
                 out.push(' ');
             }
-            out.push_str(&token.text);
+            if token.raw {
+                out.push_str("r#");
+            }
+            out.push_str(token.text);
+            if token.kind == Kind::Doc {
+                out.push('\n');
+            }
             last = Some(token);
         }
         out
+    }
+
+    /// Writes a path as Rust looks it up, where `r#` makes no difference.
+    pub fn path(&self, from: usize, to: usize) -> String {
+        self.all[from..to].iter().map(|token| token.text).collect()
     }
 }
 
@@ -310,7 +390,7 @@ mod tests {
     fn texts_that_rust_reads_alike_are_written_alike_and_others_are_not() {
         for (one, other) in [
             ("# [ test ]", "#/* x */[test]"),
-            ("mod r#checks;", "mod checks ;"),
+            ("x . y ( )", "x\n.y()"),
             ("a(\n  b,\n  c\n)", "a(b, c)"),
             ("/* a /* b */ c */ x", "x // y"),
             ("#![a]", "# ! [a]"),
@@ -324,11 +404,47 @@ mod tests {
             ("b\"x\"", "b \"x\""),
             ("r#\"x\"#", "\"x\""),
             ("r#fn", "fn"),
+            ("mod r#checks;", "mod checks;"),
             ("'a 'b'", "'a' b"),
             ("ab", "a b"),
         ] {
             assert_ne!(written(one), written(other), "{one}");
         }
+    }
+
+    #[test]
+    fn no_two_short_texts_with_other_tokens_are_written_alike() {
+        const PIECES: [&str; 20] = [
+            "r", "#", "\"x\"", "'", "x", "1", "e", "+", ".", "b", "c", " ", "/", "*", "!", "\n",
+            "_", ",", "(", ")",
+        ];
+        let mut texts = vec![String::new()];
+        let mut seen = std::collections::HashMap::new();
+        for _ in 0..4 {
+            let longer = texts.iter().flat_map(|text| {
+                let add = |piece: &&str| format!("{text}{piece}");
+                PIECES.iter().map(add).collect::<Vec<_>>()
+            });
+            texts = longer.collect();
+            for text in &texts {
+                let Ok(tokens) = Tokens::of(text) else {
+                    continue;
+                };
+                let of = |at: usize| {
+                    let (token, last) = (&tokens.all[at], at.checked_sub(1));
+                    let joint = last.is_some_and(|last| joins(&tokens.all[last], token));
+                    let name = token.text.to_owned();
+                    (token.kind, name, token.raw, joint && token.touches)
+                };
+                let read: Vec<_> = (0..tokens.all.len()).map(of).collect();
+                let written = tokens.written(0, tokens.all.len());
+                let (first, was) = seen
+                    .entry(written)
+                    .or_insert_with(|| (text.clone(), read.clone()));
+                assert_eq!(*was, read, "{first:?} {text:?}");
+            }
+        }
+        assert!(seen.len() > 10_000);
     }
 
     #[test]
@@ -357,6 +473,8 @@ mod tests {
             "b'",
             "'''",
             "c\"\\0\"",
+            "cr#\"a\"b\"#",
+            "'ab'",
             "a\u{a0}b",
             "#! //x\n[a]",
             "`",

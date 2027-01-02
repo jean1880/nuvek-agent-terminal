@@ -844,7 +844,9 @@ Architectural mandates, standards, and workflows for this codebase.
   from the three versions (tests, test modules whole, `mod`, `use`, macros, attributes). The answer
   must hold exactly that; only ordinary code is free, by a list of what is free, and a file, an item
   or an attribute it does not know is refused or kept as a test. When both sides changed the same
-  part and git does not settle it, no agent is asked. Add a trick to the table in
+  part and git does not settle it, no agent is asked. Two texts that Rust's lexer or a macro can tell
+  apart are never written alike (`Tokens::written`), doubt counts as different, and the limits on
+  length, bracket depth and work bound every recursion over these files. Add a trick to the table in
   `rust_items/tests.rs`, or to the list in `docs/reference.md` of what the rule cannot see. A kept answer is tested in the same
   sandbox as any merge and lands by the same `land`; a red tree never lands, also when a side alone
   is as red. `resolve_tests` and `queue_agent_tests` prove these.

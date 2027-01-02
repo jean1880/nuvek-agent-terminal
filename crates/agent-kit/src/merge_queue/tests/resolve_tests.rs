@@ -206,6 +206,8 @@ fn an_answer_that_keeps_both_sides_lands_once_its_tests_pass() {
 #[test]
 fn an_answer_that_weakens_a_test_or_strays_is_refused_and_tries_end() {
     let hidden = both().replace("#[cfg(test)]", "#[cfg(any())]\n#[cfg(test)]");
+    let (open, close) = ("cfg_attr(all(),".repeat(100_000), ")".repeat(100_000));
+    let deep = format!("#[{open}{close}]");
     for (answer, why) in [
         (both().replace("        check_two();\n", ""), "check_two();"),
         (both().replace("> 0", "> 9"), "assert!(greet()>0);"),
@@ -235,6 +237,10 @@ fn an_answer_that_weakens_a_test_or_strays_is_refused_and_tries_end() {
         (
             both().replace("mod shared;", "# ! [cfg(any())]\nmod shared;"),
             "#![cfg(any())]",
+        ),
+        (
+            both().replace("mod two;", &format!("{deep}\nmod two;")),
+            "nested too deep",
         ),
         (
             both().replace("    30\n", "    30\n>>>>>>> TIP\n"),

@@ -1988,8 +1988,8 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    merge base, by the rules in `tests/qa/README.md`; `tools/changed_tests.py`). It fails when no
    test matches the change, documentation and tooling apart. The whole suite runs on every push
    to master, under coverage (`make coverage` holds `COVERAGE_FLOOR`). Nothing reports a red run
-   there, so whoever merges looks at master's run afterwards, and master must be green before a
-   release. The release runs the whole suite (`make check`) and coverage again on its own commit.
+   there, so whoever merges looks at master's run afterwards (a newer merge replaces a run that
+   has not ended), and master must be green before a release. The release runs the whole suite (`make check`) and coverage again on its own commit.
    A test that reads the source tree is a guard test: it goes in `tests/` or in `SOURCE_GUARDS`,
    so that every pull request runs it. Never run a test script by hand. GTK tests refuse to run
    outside the make targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`

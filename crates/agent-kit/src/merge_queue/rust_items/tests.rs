@@ -436,6 +436,11 @@ fn what_a_macro_can_tell_apart_is_a_change() {
         ("1 .", "1."),
         ("1 . .", "1. ."),
         ("1e + _5", "1e+_5"),
+        ("1e + 5", "1e+5"),
+        ("1_E - 5", "1_E-5"),
+        ("1.5e - 3f64", "1.5e-3f64"),
+        ("0b1e + 2", "0b1e+2"),
+        ("0o1_e + 2", "0o1_e+2"),
         ("x", "r#x"),
         ("z \"x\"", "z\"x\""),
         ("z 'x'", "z'x'"),
@@ -473,6 +478,13 @@ fn what_a_macro_can_tell_apart_is_a_change() {
         ("a b", "a /**/ b"),
         ("/// one\na b", "/// one\n\n  a // two\n b"),
         ("f(1,2)", "f( 1, 2 )"),
+        ("1usize+2", "1usize + 2"),
+        ("1_usize-2", "1_usize - 2"),
+        ("0x1e+2", "0x1e + 2"),
+        ("0xE-2", "0xE - 2"),
+        ("0b1usize+2", "0b1usize + 2"),
+        ("0o7usize+2", "0o7usize + 2"),
+        ("1e5+2", "1e5 + 2"),
     ] {
         let of = |text: &str| read(&format!("tests_for!{{{text}\n}}"));
         assert_eq!(of(one).expected().refuses(&of(other)), None, "{other}");

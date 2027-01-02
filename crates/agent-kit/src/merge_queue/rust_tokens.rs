@@ -109,6 +109,13 @@ fn raw_text(text: &str, from: usize) -> Option<usize> {
     Some(from + hashes + 1 + body.find(&end)? + end.len())
 }
 
+/// Returns whether a number ends in the `e` of an exponent, not in a suffix or a hexadecimal digit.
+fn opens_exponent(number: &str) -> bool {
+    let bare = ["0b", "0o"].iter().find_map(|b| number.strip_prefix(b));
+    let digits = bare.unwrap_or(number).strip_suffix(['e', 'E']);
+    digits.is_some_and(|d| d.chars().all(|c| matches!(c, '0'..='9' | '_' | '.')))
+}
+
 /// Returns the length of the number that starts at the first byte, with its suffix.
 fn number(text: &str) -> usize {
     let mut len = word_len(text);
@@ -119,9 +126,7 @@ fn number(text: &str) -> usize {
             return len + 1;
         }
     }
-    let based = ["0x", "0b", "0o"].iter().any(|base| text.starts_with(base));
-    let exponent = !based && text[..len].ends_with(['e', 'E']);
-    if exponent && text[len..].starts_with(['+', '-']) {
+    if opens_exponent(&text[..len]) && text[len..].starts_with(['+', '-']) {
         len += 1 + word_len(&text[len + 1..]);
     }
     len
@@ -225,8 +230,8 @@ fn joins(last: &Token, token: &Token) -> bool {
     match (last.kind, token.kind) {
         (Word | Number | Text, Word | Number | Text) => true,
         (Number, Sign) => {
-            let exponent = last.text.ends_with(['e', 'E']);
-            matches!(token.text, "#" | ".") || (exponent && matches!(token.text, "+" | "-"))
+            let signed = matches!(token.text, "+" | "-");
+            matches!(token.text, "#" | ".") || (signed && opens_exponent(last.text))
         }
         (Word | Text, Sign) => is_hash(token),
         (Sign, Word | Text) => is_hash(last),

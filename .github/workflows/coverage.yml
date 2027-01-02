@@ -71,7 +71,7 @@ jobs:
         if: github.server_url != 'https://github.com'
         run: |
           image=$(docker inspect --format '{{.Config.Image}}' "$(hostname)")
-          make test-sandbox CONTAINER=docker CI_IMAGE="$image" SANDBOX_ARCHIVER='cargo llvm-cov nextest-archive --no-clean'
+          make test-sandbox CONTAINER=docker CI_IMAGE="$image" SANDBOX_LIMITS=wanted SANDBOX_ARCHIVER='cargo llvm-cov nextest-archive --no-clean'
       # Diagnosis only, as in quality-gate.yml. An uninstrumented build: a crash here too means
       # the runner, not the instrumentation.
       - name: Rerun the crashing test under gdb

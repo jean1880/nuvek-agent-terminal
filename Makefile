@@ -211,12 +211,13 @@ CI_TARGET_VOLUME = agent-terminal-ci-target-$(shell printf %s '$(CURDIR)' | cksu
 CI_CARGO_VOLUME = agent-terminal-ci-cargo
 
 SANDBOX_ARCHIVER ?= cargo nextest archive
+SANDBOX_LIMITS ?= required
 
 .PHONY: test-sandbox
 test-sandbox:
 	@test -n "$(CONTAINER)" || { echo "test-sandbox needs a container engine: install docker or podman"; exit 2; }
 	exec python3 tools/sandbox_tests.py --engine "$(CONTAINER)" --image "$(CI_IMAGE)" --nextest "$(NEXTEST_VERSION)" \
-		-- $(SANDBOX_ARCHIVER)
+		--limits "$(SANDBOX_LIMITS)" -- $(SANDBOX_ARCHIVER)
 
 .PHONY: test-ci ci-clean
 # Runs the tests matching T in a container that stands for CI's, on a copy of the read-only source.

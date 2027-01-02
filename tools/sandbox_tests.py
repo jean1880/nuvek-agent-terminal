@@ -33,9 +33,9 @@ STARTER = """
 limit() { cat "/sys/fs/cgroup/$1" "/sys/fs/cgroup/$2" 2>/dev/null; }
 if [ "$(limit memory.max memory/memory.limit_in_bytes)" != "$1" ] || [ "$(limit pids.max pids/pids.max)" != "$2" ]; then
   echo "the container engine does not enforce the memory and process limits" >&2
-  exit 3
+  [ "$3" = wanted ] || exit 3
 fi
-shift 2
+shift 3
 read -r go && exec "$@" </dev/null
 """
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -124,7 +124,7 @@ class Run:
             self.options.engine, "run", "--rm", "--init", "-i", "--name", self.name, "--label", self.label,
             *RIGHTS, *LIMITS, "-w", str(ROOT), *variables, self.image,
             "timeout", "--kill-after=10", str(SECONDS), "sh", "-c", STARTER, "sandbox-tests", str(MEMORY), str(PROCESSES),
-            "cargo-nextest", "nextest", "run", "--archive-file", ARCHIVE, "--no-fail-fast", "--hide-progress-bar",
+            self.options.limits, "cargo-nextest", "nextest", "run", "--archive-file", ARCHIVE, "--no-fail-fast", "--hide-progress-bar",
             "--no-tests=fail", "--test-threads", str(THREADS), "-E", TESTS],
             cwd=ROOT, stdin=subprocess.PIPE, start_new_session=True)
         while self.ask("inspect", "--format", "{{.State.Running}}", self.name) != "true":
@@ -268,6 +268,7 @@ def parse(arguments):
     parser.add_argument("--engine", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--nextest", required=True)
+    parser.add_argument("--limits", choices=("required", "wanted"), default="required")
     parser.add_argument("archiver", nargs="+")
     options = parser.parse_args(arguments)
     if not shutil.which(options.engine):

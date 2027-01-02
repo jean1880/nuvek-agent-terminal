@@ -85,6 +85,32 @@ class SandboxProfile(unittest.TestCase):
             self.assertNotIn("--privileged", workflow.read_text(), workflow.name)
 
 
+class SandboxLimits(unittest.TestCase):
+    """What the container does before the tests when its limits are not in force."""
+
+    def begin(self, limits):
+        """Runs the container's first script here, where no such limits exist, and returns what came of it."""
+        return subprocess.run(["sh", "-c", sandbox_tests.STARTER, "sandbox-tests", "1", "1", limits, "echo", "tested"],
+                              input="go\n", capture_output=True, text=True, timeout=30)
+
+    def test_required_limits_stop_the_run(self):
+        """Without the limits nothing runs, and the reason is given."""
+        done = self.begin("required")
+        self.assertEqual((done.returncode, done.stdout), (3, ""))
+        self.assertIn("does not enforce", done.stderr)
+
+    def test_wanted_limits_only_give_notice(self):
+        """Without the limits the tests still run, and the log says so."""
+        done = self.begin("wanted")
+        self.assertEqual((done.returncode, done.stdout), (0, "tested\n"))
+        self.assertIn("does not enforce", done.stderr)
+
+    def test_limits_are_required_unless_the_caller_says_otherwise(self):
+        """The default is the strict one."""
+        self.assertEqual(sandbox_tests.parse(["--engine", "sh", "--image", "base", "--nextest", "1", "true"]).limits,
+                         "required")
+
+
 class SandboxRun(unittest.TestCase):
     """The runner's own steps, with shell scripts standing in for the container engine and cargo."""
 

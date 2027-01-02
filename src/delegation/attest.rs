@@ -89,6 +89,10 @@ impl DelegationHooks for Hooks {
                 sup.fail_worker(&worker, e.clone());
                 return Err(e.message);
             }
+            if let Err(e) = sup.recheck_lease(&worker).await {
+                sup.fail_worker(&worker, e.clone());
+                return Err(e.message);
+            }
             let epoch = sup
                 .settled_epoch_for(&worker, epoch)
                 .await

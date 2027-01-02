@@ -111,9 +111,11 @@ parent authority. The app does not merge child edits automatically. Keep the wor
 to inspect or integrate them; removal requires a clean worktree and never forces it.
 
 A message to a sub-agent whose process has ended starts it again, even if it switched its worktree
-to another branch: it goes on from there. Only its own `agent-terminal/…` branch can be merged
-from the app, and a worktree that is on another branch is never removed. If a message cannot be
-delivered, whoever sent it gets one failure message that says why.
+to another branch: it goes on from there. It is not started on another sub-agent's branch, on one
+that another worktree has checked out too, or in a folder that no longer leads to its own worktree.
+Only its own `agent-terminal/…` branch can be merged from the app, and a worktree that is on
+another branch is never removed. If a message cannot be delivered, whoever sent it gets one failure
+message that says why.
 
 A Claude or Codex sub-agent with a worktree of its own, allowed to change files and run
 commands, runs its commands without asking: they run in the agent's own sandbox, which keeps

@@ -137,6 +137,24 @@ impl Store {
         Ok(())
     }
 
+    /// Records git's own folder for a worker's worktree in its launch record.
+    pub fn set_delegation_worktree_admin(
+        &self,
+        worker: &str,
+        admin: &std::path::Path,
+    ) -> Result<()> {
+        let Some(admin) = admin.to_str() else {
+            return Ok(());
+        };
+        self.conn.execute(
+            "UPDATE delegation_workers
+             SET launch_json = json_set(launch_json, '$.worktree_admin', ?2)
+             WHERE id = ?1 AND json_valid(launch_json)",
+            params![worker, admin],
+        )?;
+        Ok(())
+    }
+
     /// Records the newest message a worker was woken for.
     pub fn set_delegation_woken(&self, worker: &str, seq: u64) -> Result<()> {
         self.conn.execute(

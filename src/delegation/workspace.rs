@@ -22,6 +22,7 @@ pub(crate) struct LeasePlan {
 pub(crate) struct WorktreeLease {
     pub source_repo: PathBuf,
     pub worktree: PathBuf,
+    pub admin: Option<PathBuf>,
     pub branch: String,
     pub base_commit: String,
 }
@@ -187,17 +188,23 @@ fn create_lease_by(
 ) -> Result<WorktreeLease, ToolError> {
     check_location(&plan.source_repo, &plan.path)?;
     make(plan).map_err(unsupported)?;
-    let lease = WorktreeLease {
+    let mut lease = WorktreeLease {
         source_repo: plan.source_repo.clone(),
         worktree: plan.path.clone(),
+        admin: None,
         branch: plan.branch.clone(),
         base_commit: plan.base_commit.clone(),
     };
-    let proven = verify_lease(&lease).and_then(|()| match head_of(&lease.worktree) {
-        Ok(head) if head == plan.base_commit => Ok(()),
-        Ok(_) => Err(untrusted("the new worktree is not at the base commit")),
-        Err(e) => Err(untrusted(e)),
-    });
+    let proven = admin_of(&lease)
+        .and_then(|admin| {
+            lease.admin = Some(admin);
+            verify_lease(&lease)
+        })
+        .and_then(|()| match head_of(&lease.worktree) {
+            Ok(head) if head == plan.base_commit => Ok(()),
+            Ok(_) => Err(untrusted("the new worktree is not at the base commit")),
+            Err(e) => Err(untrusted(e)),
+        });
     if let Err(e) = proven {
         tracing::warn!(
             reason = %e.message,
@@ -212,6 +219,46 @@ fn create_lease_by(
             .with_detail("branch", lease.branch.clone()));
     }
     Ok(lease)
+}
+
+/// Returns git's own folder for a lease's worktree: the recorded one, else the one the repository lists.
+pub(crate) fn admin_of(lease: &WorktreeLease) -> Result<PathBuf, ToolError> {
+    match &lease.admin {
+        Some(admin) => Ok(admin.clone()),
+        None => worktree::listed_admin(&lease.source_repo, &lease.worktree).map_err(untrusted),
+    }
+}
+
+/// Verifies a lease's worktree before an agent starts in it; a merge's agent needs its own branch.
+pub(crate) fn verify_launch(lease: &WorktreeLease, for_merge: bool) -> Result<(), ToolError> {
+    if for_merge {
+        return verify_lease(lease);
+    }
+    verify_place(lease)?;
+    verify_head(lease)
+}
+
+/// Refuses a worktree whose HEAD is on a branch that another worker or another worktree has.
+fn verify_head(lease: &WorktreeLease) -> Result<(), ToolError> {
+    let Some(head) = worktree::head_ref(&lease.worktree).map_err(untrusted)? else {
+        return Ok(());
+    };
+    let Some(branch) = head.strip_prefix("refs/heads/") else {
+        return Err(untrusted("the worktree's HEAD is not on a branch"));
+    };
+    if branch == lease.branch {
+        return Ok(());
+    }
+    if worktree::is_worker_branch(branch) {
+        return Err(untrusted("the worktree is on another worker's branch"));
+    }
+    match worktree::checkouts_of(&lease.source_repo, &head) {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(untrusted(
+            "the worktree's branch is checked out in another worktree too",
+        )),
+        Err(e) => Err(untrusted(e)),
+    }
 }
 
 /// Verifies that a lease's worktree is the one it names and still on the lease's own branch.
@@ -245,6 +292,12 @@ pub(crate) fn verify_place(lease: &WorktreeLease) -> Result<(), ToolError> {
     let main = std::fs::canonicalize(main).map_err(|e| untrusted(e.to_string()))?;
     if main != lease.source_repo {
         return Err(untrusted("the worktree belongs to another repository"));
+    }
+    let admin = admin_of(lease)?;
+    if !worktree::is_linked_by(&lease.source_repo, &lease.worktree, &admin) {
+        return Err(untrusted(
+            "the worktree's .git does not lead to its own git folder",
+        ));
     }
     Ok(())
 }
@@ -551,6 +604,109 @@ mod tests {
             ..lease
         };
         assert!(verify_place(&foreign).is_err(), "another repository");
+    }
+
+    /// Makes a second worker's lease of the same repository.
+    fn second_lease(main: &Path) -> WorktreeLease {
+        let id = WorkerId::parse("w_lease002").expect("id");
+        let plan = plan_lease(main, "HEAD", &id, None).expect("plan");
+        create_lease(&plan).expect("lease")
+    }
+
+    #[test]
+    fn a_worktree_that_leads_to_other_git_folders_is_refused() {
+        let Some((_tmp, main)) = new_repo() else {
+            return;
+        };
+        let plan = plan_lease(&main, "HEAD", &worker(), None).expect("plan");
+        let lease = create_lease(&plan).expect("lease");
+        let peer = second_lease(&main);
+        let unrecorded = WorktreeLease {
+            admin: None,
+            ..lease.clone()
+        };
+        let own = lease.admin.clone().expect("recorded");
+        let other = peer.admin.clone().expect("recorded");
+        assert_ne!(own, other);
+        assert_eq!(admin_of(&unrecorded), Ok(own.clone()));
+        let link = lease.worktree.join(".git");
+        let back = other.join("gitdir");
+        let (link_was, back_was) = (
+            fs::read(&link).expect("link"),
+            fs::read(&back).expect("back"),
+        );
+        let both = |ok: bool, what: &str| {
+            assert_eq!(verify_place(&lease).is_ok(), ok, "recorded: {what}");
+            assert_eq!(verify_place(&unrecorded).is_ok(), ok, "derived: {what}");
+        };
+        both(true, "as made");
+        for to in [&other, &main.join(".git")] {
+            fs::write(&link, format!("gitdir: {}\n", to.display())).expect("write");
+            both(false, "the link alone");
+        }
+        fs::write(&link, format!("gitdir: {}\n", other.display())).expect("write");
+        fs::write(&back, format!("{}\n", link.display())).expect("write");
+        both(false, "the peer's folder leads back too");
+        fs::write(&link, link_was).expect("write");
+        both_recorded_only(&lease, &unrecorded);
+        fs::write(&back, back_was).expect("write");
+        both(true, "put back");
+    }
+
+    /// Checks that two git folders claiming one worktree are told apart only by the record.
+    fn both_recorded_only(lease: &WorktreeLease, unrecorded: &WorktreeLease) {
+        assert_eq!(verify_place(lease), Ok(()));
+        assert!(verify_place(unrecorded).is_err(), "it cannot tell which");
+    }
+
+    #[test]
+    fn a_branch_that_someone_else_has_refuses_a_launch() {
+        let Some((tmp, main)) = new_repo() else {
+            return;
+        };
+        let plan = plan_lease(&main, "HEAD", &worker(), None).expect("plan");
+        let lease = create_lease(&plan).expect("lease");
+        let peer = second_lease(&main);
+        let ok = || verify_launch(&lease, false).is_ok();
+        let go = |to: &[&str]| {
+            let args = [&["checkout", "-q", "--ignore-other-worktrees"][..], to].concat();
+            git(&lease.worktree, &args);
+        };
+        assert!(ok());
+        go(&["-b", "free"]);
+        assert!(ok(), "an ordinary branch");
+        assert!(verify_launch(&lease, true).is_err(), "not for a merge");
+        go(&["--detach"]);
+        assert!(ok(), "a detached commit");
+        go(&[&peer.branch]);
+        assert!(!ok(), "another worker's");
+        git(&peer.worktree, &["checkout", "-q", "--detach"]);
+        assert!(!ok(), "another worker's, though it is not on it");
+        git(
+            &lease.worktree,
+            &[
+                "symbolic-ref",
+                "refs/heads/alias",
+                &format!("refs/heads/{}", peer.branch),
+            ],
+        );
+        go(&["--detach"]);
+        git(
+            &lease.worktree,
+            &["symbolic-ref", "HEAD", "refs/heads/alias"],
+        );
+        assert!(!ok(), "another worker's, by another name");
+        let main_branch = git(&main, &["symbolic-ref", "--short", "HEAD"]);
+        go(&[&main_branch]);
+        assert!(!ok(), "the main folder's");
+        go(&["free"]);
+        assert!(ok());
+        let user = tmp.path().join("user");
+        let user = user.to_str().expect("path");
+        git(&main, &["worktree", "add", "-q", "-f", user, "free"]);
+        assert!(!ok(), "one a worktree of the user has");
+        go(&[&lease.branch]);
+        assert!(ok(), "its own");
     }
 
     #[test]

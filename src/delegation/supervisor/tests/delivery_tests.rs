@@ -1813,3 +1813,65 @@ fn a_send_accepted_while_its_targets_exit_is_saved_is_reported() {
         stop(&sup).await;
     });
 }
+
+/// A worktree swapped for another worker's while its launch is prepared starts no agent.
+#[test]
+fn a_worktree_swapped_during_preparation_is_not_launched_in() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let (_, peer) = ended_isolated(&sup, &root, dir.path(), "swap-peer").await;
+        let (worker, lease) = ended_isolated(&sup, &root, dir.path(), "swap").await;
+        let checks = startup_checks(dir.path());
+        let hold = Rc::new(std::cell::Cell::new(true));
+        sup.state.borrow_mut().hold_checked_launch = Some(hold.clone());
+        let receipt = sup
+            .send_worker(&root, instruction(&worker, "go on", "swap-send"))
+            .await
+            .unwrap();
+        glib::timeout_future(Duration::from_millis(300)).await;
+        std::fs::copy(peer.worktree.join(".git"), lease.worktree.join(".git")).unwrap();
+        hold.set(false);
+        let op = receipt["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "failed").await;
+        pump_until(|| !lost_notices(&sup, &root, &worker).is_empty()).await;
+        assert!(lost_notices(&sup, &root, &worker)[0].contains("its own git folder"));
+        assert_eq!(startup_checks(dir.path()), checks, "no process was started");
+        stop(&sup).await;
+    });
+}
+
+/// A worktree's git folder is recorded when it is made, and for an older record at its next start.
+#[test]
+fn a_worktrees_git_folder_is_recorded() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let (worker, lease) = ended_isolated(&sup, &root, dir.path(), "recorded").await;
+        let admin = lease.admin.clone().expect("known");
+        let stored = |sup: &Rc<Supervisor>| {
+            let row = sup
+                .services
+                .handle
+                .reader()
+                .delegation_worker(worker.as_str());
+            let launch = row.unwrap().unwrap().launch_json;
+            serde_json::from_str::<Value>(&launch).unwrap()["worktree_admin"].clone()
+        };
+        assert_eq!(stored(&sup), admin.to_str().unwrap());
+        sup.services
+            .handle
+            .reader()
+            .set_delegation_worktree_admin(worker.as_str(), std::path::Path::new("old"))
+            .unwrap();
+        let forget = |sup: &Rc<Supervisor>| {
+            let mut state = sup.state.borrow_mut();
+            let spec = state.child_specs.get_mut(&worker).unwrap();
+            spec.lease.as_mut().unwrap().admin = None;
+        };
+        forget(&sup);
+        sup.recheck_lease(&worker).await.unwrap();
+        pump_until(|| stored(&sup) == admin.to_str().unwrap()).await;
+        let held = sup.state.borrow().child_specs[&worker].lease.clone();
+        assert_eq!(held.unwrap().admin, Some(admin));
+        stop(&sup).await;
+    });
+}

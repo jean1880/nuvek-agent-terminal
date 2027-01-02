@@ -853,6 +853,7 @@ mod tests {
             spec.lease = Some(super::super::workspace::WorktreeLease {
                 source_repo: dir.path().to_owned(),
                 worktree: worktree.path().to_owned(),
+                admin: None,
                 branch: "w".to_owned(),
                 base_commit: "0".to_owned(),
             });
@@ -3069,6 +3070,8 @@ pub(super) struct Runtime {
     pub hold_cancel_accept: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_launch: Option<Rc<std::cell::Cell<bool>>>,
+    #[cfg(test)]
+    pub hold_checked_launch: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_wake: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]

@@ -1952,10 +1952,16 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    instance to work around this; it is someone's live session.
 4. **Linting**: `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`.
    CI enforces fmt, clippy, and tests under Xvfb.
-5. **Testing**: `make test` while working; `make check` is what CI and a release run (lint,
-   the suite, the `#[ignore]`d display tests one at a time); `make coverage` holds
-   `COVERAGE_FLOOR`. Never run a test script by hand. GTK tests refuse to run outside the make
-   targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`
+5. **Testing**: `make test` while working; a pull request runs `make check-changed`
+   (lint, the scripts' tests, and `make test-changed`: the tests of the code changed since the
+   merge base, by the rules in `tests/qa/README.md`; `tools/changed_tests.py`). It fails when no
+   test matches the change, documentation and tooling apart. The whole suite runs on every push
+   to master, under coverage (`make coverage` holds `COVERAGE_FLOOR`). Nothing reports a red run
+   there, so whoever merges looks at master's run afterwards, and master must be green before a
+   release. The release runs the whole suite (`make check`) and coverage again on its own commit.
+   A test that reads the source tree is a guard test: it goes in `tests/` or in `SOURCE_GUARDS`,
+   so that every pull request runs it. Never run a test script by hand. GTK tests refuse to run
+   outside the make targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`
    marker). Mutation testing (`cargo mutants`) runs
    in CI only (`mutants.yml`), never on a developer machine. Mutation tests run only in
    resource-limited CI because mutants may allocate without bound. Fuzzing (`cargo fuzz`, the

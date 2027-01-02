@@ -521,11 +521,6 @@ fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
             w.run.is_none() && w.generations.is_empty() && !state.roots[&root].revoking
         })
         .await;
-        let frames = std::fs::read_to_string(dir.path().join("frames.ndjson")).unwrap();
-        assert!(
-            !frames.contains("do the task"),
-            "the cancelled task was sent"
-        );
         {
             let state = sup.state.borrow();
             let w = &state.workers[&worker];

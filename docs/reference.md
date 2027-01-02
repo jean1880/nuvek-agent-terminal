@@ -1032,6 +1032,9 @@ started, still working, merged, or have nothing to merge. A row opens its thread
 - A merged branch is not called **merged** once it has new commits, or while its folder has files
   that are not committed. The report runs no program that a repository names in its settings, such
   as a file monitor or a filter; what only such a program could judge is given as not read.
+- When a sub-agent's folder is on another branch or commit with work its own branch does not have,
+  the report says so beside what became of its branch, and does not call it **merged** or finished
+  without a change. Look in its folder for that work.
 - The branches of a project that is a submodule, or that keeps its git folder somewhere else, are
   always given as not read.
 - **Tests passed** is said of a collecting branch only while it is at the commit the queue tested.

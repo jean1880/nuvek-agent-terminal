@@ -330,7 +330,7 @@ impl Supervisor {
                     if let Some(w) = self.state.borrow_mut().workers.get_mut(&entry.worker) {
                         w.end_dispatch();
                     }
-                    self.fail_undispatched(&entry, e);
+                    self.fail_undispatched(&entry, e, false);
                     return;
                 }
             }
@@ -342,7 +342,8 @@ impl Supervisor {
             .get(&entry.worker)
             .map(|w| (w.run.clone(), w.generation))
         else {
-            self.fail_undispatched(&entry, error(ErrorCode::NotFound, "unknown worker"));
+            let e = error(ErrorCode::NotFound, "unknown worker");
+            self.fail_undispatched(&entry, e, false);
             return;
         };
         let reserved_run = match self
@@ -365,7 +366,7 @@ impl Supervisor {
                 if let Some(w) = self.state.borrow_mut().workers.get_mut(&entry.worker) {
                     w.end_dispatch();
                 }
-                self.fail_undispatched(&entry, e);
+                self.fail_undispatched(&entry, e, false);
                 return;
             }
         };
@@ -471,11 +472,7 @@ impl Supervisor {
             let Some(w) = state.workers.get(worker) else {
                 return;
             };
-            if w.run.is_some()
-                || w.dispatching
-                || w.row.state == "closed"
-                || w.row.delegation_status == "restricted"
-            {
+            if w.run.is_some() || w.dispatching || w.row.delegation_status == "restricted" {
                 return;
             }
             let entry = state.deferred.get_mut(worker).and_then(|q| q.pop_front());
@@ -498,6 +495,12 @@ impl Supervisor {
             if let Some(w) = sup.state.borrow_mut().workers.get_mut(&worker) {
                 w.dispatching = true;
             }
+            let told = |sup: &Self| {
+                let state = sup.state.borrow();
+                let w = state.workers.get(&worker)?;
+                Some((w.told_generation, w.row.state == "failed"))
+            };
+            let before = told(&sup);
             let ready = sup.ensure_child(&worker, &mut entry.input).await;
             #[cfg(test)]
             {
@@ -510,11 +513,14 @@ impl Supervisor {
                 w.end_dispatch();
             }
             if let Err(e) = ready {
-                sup.fail_undispatched(&entry, e);
+                let parent_told = told(&sup).is_some_and(|(generation, failed)| {
+                    failed && before.is_none_or(|(earlier, _)| earlier != generation)
+                });
+                sup.fail_undispatched(&entry, e, parent_told);
                 return;
             }
             if let Some(e) = sup.wake_overtaken(&worker, &entry.input.source) {
-                sup.fail_undispatched(&entry, e);
+                sup.fail_undispatched(&entry, e, false);
                 return;
             }
             entry.input.plan = DeliveryPlan::StartTurn;
@@ -773,42 +779,68 @@ impl Supervisor {
             error(ErrorCode::ProviderUnavailable, "child session unavailable"),
         );
     }
-    /// Fails a delivery that failed before it reserved a run.
-    fn fail_undispatched(self: &Rc<Self>, entry: &Delivery, e: ToolError) {
-        self.tell_undelivered(entry, &e);
+    /// Fails a delivery that reserved no run; `parent_told` if the worker's failure was reported.
+    fn fail_undispatched(self: &Rc<Self>, entry: &Delivery, e: ToolError, parent_told: bool) {
+        self.give_up_undispatched(entry, &e, parent_told);
         self.wake_undelivered(&entry.worker, &entry.input.source, &e);
         self.record_input(&entry.input, DispatchFact::Failed(e));
         if !matches!(entry.input.source, InputSource::Task) {
             self.drain_deferred(&entry.worker);
         }
     }
-    /// Tells a worker's parent that a message could not reach it, unless its end says so.
-    fn tell_undelivered(self: &Rc<Self>, entry: &Delivery, e: &ToolError) {
-        let gone = self
-            .state
-            .borrow()
-            .workers
-            .get(&entry.worker)
-            .is_none_or(|w| matches!(w.row.state.as_str(), "closed" | "failed"));
-        let refused = matches!(
-            e.code,
-            ErrorCode::StaleEpoch
-                | ErrorCode::StaleRun
-                | ErrorCode::WorkerClosed
-                | ErrorCode::AuthorityDenied
-                | ErrorCode::NotFound
-        );
-        if gone || refused || !matches!(entry.input.source, InputSource::Message { .. }) {
-            return;
+    /// Logs a delivery that never got as far as its worker's session, and tells its sender.
+    pub(super) fn give_up_undispatched(
+        self: &Rc<Self>,
+        entry: &Delivery,
+        e: &ToolError,
+        parent_told: bool,
+    ) {
+        if !matches!(entry.input.source, InputSource::Wake { .. }) {
+            warn!(
+                worker = %entry.worker,
+                operation = %entry.input.operation,
+                code = %e.code,
+                reason = %agent_core::redact::redact(&e.message),
+                "a delegated delivery failed before it was dispatched"
+            );
         }
-        self.report_trouble(&entry.worker, undelivered(e));
+        self.tell_undelivered(entry, e, parent_told);
+    }
+    /// Tells a message's sender, once, that it never arrived, unless it is a parent already told.
+    fn tell_undelivered(self: &Rc<Self>, entry: &Delivery, e: &ToolError, parent_told: bool) {
+        let InputSource::Message { id, .. } = entry.input.source.clone() else {
+            return;
+        };
+        {
+            let state = self.state.borrow();
+            let parent = state.workers.get(&entry.worker);
+            let parent = parent.and_then(|w| w.row.parent());
+            if state.shutting_down || (parent_told && parent.as_ref() == Some(&entry.input.from)) {
+                return;
+            }
+        }
+        let text = undelivered(e);
+        let sup = self.clone();
+        gtk4::glib::spawn_future_local(async move {
+            let told = sup
+                .services
+                .durable("report an undelivered message", move |s| {
+                    s.report_undelivered_message(&id, &text)
+                })
+                .await;
+            match told {
+                Ok(Some(sender)) => sup.notify_reports(&sender),
+                Ok(None) => {}
+                Err(e) => warn!(reason = %e.message, "a sender was not told of a lost message"),
+            }
+        });
     }
     fn end_failed_dispatch(self: &Rc<Self>, entry: &Delivery, used: &Dispatch, e: ToolError) {
         warn!(
             worker = %entry.worker,
             operation = %entry.input.operation,
             code = %e.code,
-            reason = %e.message,
+            reason = %agent_core::redact::redact(&e.message),
             "delegated dispatch failed"
         );
         self.state
@@ -819,9 +851,16 @@ impl Supervisor {
         let wake = matches!(entry.input.source, InputSource::Wake { .. });
         let fact_only = |e: ToolError| self.record_input(&entry.input, DispatchFact::Failed(e));
         let Some(run) = used.run.clone() else {
+            self.tell_undelivered(entry, &e, false);
             fact_only(e);
             return;
         };
+        let run_told = self
+            .state
+            .borrow()
+            .workers
+            .get(&entry.worker)
+            .is_some_and(|w| w.told_run.as_ref() == Some(&run));
         let (current, stopping) = {
             let state = self.state.borrow();
             state
@@ -836,6 +875,8 @@ impl Supervisor {
                     )
                 })
         };
+        let cancelled = current && stopping && used.fresh;
+        self.tell_undelivered(entry, &e, run_told || cancelled);
         if !current {
             fact_only(e);
             return;
@@ -880,9 +921,7 @@ impl Supervisor {
             None,
             None,
         );
-        if self.claim_run_end(&entry.worker, &run) && !wake {
-            self.report_trouble(&entry.worker, undelivered(&e));
-        }
+        self.claim_run_end(&entry.worker, &run);
         let reason = e.code.as_str().to_owned();
         let operation = entry.input.operation.clone();
         let fact = DispatchFact::Failed(e);
@@ -967,7 +1006,7 @@ impl Supervisor {
         });
     }
 }
-/// What a parent is told of a message its worker never got.
+/// What a sender is told of a message its worker never got.
 fn undelivered(e: &ToolError) -> String {
     format!(
         "[A message to this worker could not be delivered: {}]",

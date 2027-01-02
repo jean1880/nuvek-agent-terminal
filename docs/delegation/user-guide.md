@@ -112,7 +112,7 @@ to inspect or integrate them; removal requires a clean worktree and never forces
 
 A message to a sub-agent whose process has ended starts it again, even if it switched its worktree
 to another branch: it goes on from there. It is not started on another sub-agent's branch, on one
-that another worktree has checked out too, or in a folder that no longer leads to its own worktree.
+that another worktree is using too, or in a folder that no longer leads to its own worktree.
 Only its own `agent-terminal/…` branch can be merged from the app, and a worktree that is on
 another branch is never removed. If a message cannot be delivered, whoever sent it gets one failure
 message that says why.

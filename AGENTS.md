@@ -1035,10 +1035,10 @@ Architectural mandates, standards, and workflows for this codebase.
 - **A worker starts again wherever it left its worktree**: a worker that changed branch or detached
   HEAD goes on there and nothing is moved. A launch checks the folder, its links, its location, its
   repository and that the folder and its own git folder name each other (`workspace::verify_place`),
-  and refuses a branch that is another worker's or is checked out in another worktree too
-  (`verify_launch`; its own branch is always allowed). `recheck_lease` does so before the launch is
-  prepared and again right before the process starts. The git folder is recorded when the worktree
-  is made (`WorktreeLease::admin`, `launch_json.worktree_admin`). A lease without a record takes the
+  and refuses a branch that is another worker's, or that another worktree has checked out, is
+  rebasing or is bisecting (`verify_launch`; its own branch is always allowed). `recheck_lease`
+  does so before the launch is prepared and again right before the process starts. The git folder
+  is recorded when the worktree is made (`WorktreeLease::admin`, `launch_json.worktree_admin`). A lease without a record takes the
   one entry of the repository's own worktree list that leads back to its folder, never what its
   `.git` file says, and is refused when there is none or more than one. A merge's agent and the
   clean-up need the lease's own branch too (`verify_lease`): a worktree off it is kept. Merges act

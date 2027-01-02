@@ -1875,3 +1875,43 @@ fn a_worktrees_git_folder_is_recorded() {
         stop(&sup).await;
     });
 }
+
+/// After a restart of the app, a worktree is held to the git folder on record, not to what it says now.
+#[test]
+fn a_swapped_worktree_is_refused_after_the_app_restarts() {
+    in_context(async {
+        TEST_WRITER.with(|w| w.set(Some(Default::default())));
+        let (dir, old, root) = harness();
+        let (_, peer) = ended_isolated(&old, &root, dir.path(), "reopen-peer").await;
+        let (worker, lease) = ended_isolated(&old, &root, dir.path(), "reopen").await;
+        let admin = lease.admin.clone().expect("recorded");
+        let thread = old.state.borrow().roots[&root].row.root_thread_id.clone();
+        let mut services = old.services.clone();
+        let profile = (services.profiles)().remove(0);
+        stop(&old).await;
+        drop(old);
+        let path = services.store_path.clone().expect("a file");
+        services.handle = agent_kit::store_writer::StoreHandle::Queued {
+            reader: Rc::new(Store::open(&path).unwrap()),
+            writer: agent_kit::store_writer::StoreWriter::spawn(&path).unwrap(),
+        };
+        let sup = Supervisor::start(services, Limits::default(), Rc::new(Verified))
+            .await
+            .unwrap();
+        let root = sup.prepare_root(&thread, &profile, Driver::Claude).await;
+        assert!(root.is_some());
+        let held = sup.state.borrow().child_specs[&worker].lease.clone();
+        assert_eq!(held.unwrap().admin.as_ref(), Some(&admin));
+        sup.recheck_lease(&worker).await.expect("as it was made");
+        let link = lease.worktree.join(".git");
+        let theirs = peer.admin.clone().expect("recorded");
+        std::fs::copy(peer.worktree.join(".git"), &link).unwrap();
+        std::fs::write(theirs.join("gitdir"), format!("{}\n", link.display())).unwrap();
+        std::fs::write(admin.join("gitdir"), "/nowhere/.git\n").unwrap();
+        let listed = agent_kit::worktree::listed_admin(&lease.source_repo, &lease.worktree);
+        assert_eq!(listed, Ok(theirs), "the list alone would take the other");
+        let refused = sup.recheck_lease(&worker).await.expect_err("swapped");
+        assert!(refused.message.contains("its own git folder"));
+        stop(&sup).await;
+    });
+}

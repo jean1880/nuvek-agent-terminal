@@ -238,27 +238,33 @@ pub(crate) fn verify_launch(lease: &WorktreeLease, for_merge: bool) -> Result<()
     verify_head(lease)
 }
 
-/// Refuses a worktree whose HEAD is on a branch that another worker or another worktree has.
+/// Refuses a worktree that is on, rebasing or bisecting a branch another worker or another worktree has.
 fn verify_head(lease: &WorktreeLease) -> Result<(), ToolError> {
-    let Some(head) = worktree::head_ref(&lease.worktree).map_err(untrusted)? else {
-        return Ok(());
-    };
-    let Some(branch) = head.strip_prefix("refs/heads/") else {
-        return Err(untrusted("the worktree's HEAD is not on a branch"));
-    };
-    if branch == lease.branch {
-        return Ok(());
+    let admin = admin_of(lease)?;
+    let head = worktree::head_ref(&lease.worktree).map_err(untrusted)?;
+    let mut held = worktree::reserved_by(&admin).map_err(untrusted)?;
+    held.extend(head.clone());
+    for full in held {
+        let Some(branch) = full.strip_prefix("refs/heads/") else {
+            return Err(untrusted("the worktree's HEAD is not on a branch"));
+        };
+        if branch == lease.branch {
+            continue;
+        }
+        if worktree::is_worker_branch(branch) {
+            return Err(untrusted("the worktree is on another worker's branch"));
+        }
+        let own = usize::from(head.as_ref() == Some(&full));
+        let checkouts = worktree::checkouts_of(&lease.source_repo, &full).map_err(untrusted)?;
+        let reserved = worktree::is_reserved_elsewhere(&lease.source_repo, &admin, &full)
+            .map_err(untrusted)?;
+        if checkouts > own || reserved {
+            return Err(untrusted(
+                "the worktree's branch is in use in another worktree too",
+            ));
+        }
     }
-    if worktree::is_worker_branch(branch) {
-        return Err(untrusted("the worktree is on another worker's branch"));
-    }
-    match worktree::checkouts_of(&lease.source_repo, &head) {
-        Ok(1) => Ok(()),
-        Ok(_) => Err(untrusted(
-            "the worktree's branch is checked out in another worktree too",
-        )),
-        Err(e) => Err(untrusted(e)),
-    }
+    Ok(())
 }
 
 /// Verifies that a lease's worktree is the one it names and still on the lease's own branch.
@@ -707,6 +713,99 @@ mod tests {
         assert!(!ok(), "one a worktree of the user has");
         go(&[&lease.branch]);
         assert!(ok(), "its own");
+    }
+
+    /// Stops a rebase of the branch checked out in `dir` at its first step.
+    fn pause_rebase(dir: &Path) {
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(
+            dir,
+            &[
+                "-c",
+                "sequence.editor=sed -i 1ibreak",
+                "rebase",
+                "-q",
+                "-i",
+                "HEAD~1",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_branch_being_rebased_or_bisected_elsewhere_refuses_a_launch() {
+        let Some((tmp, main)) = new_repo() else {
+            return;
+        };
+        let plan = plan_lease(&main, "HEAD", &worker(), None).expect("plan");
+        let lease = create_lease(&plan).expect("lease");
+        let user = tmp.path().join("user");
+        let at = user.to_str().expect("path");
+        git(&main, &["worktree", "add", "-q", "-b", "topic", at]);
+        let ok = || verify_launch(&lease, false).is_ok();
+        let take = |branch: &str| {
+            let args = ["checkout", "-q", "--ignore-other-worktrees", branch];
+            git(&lease.worktree, &args);
+        };
+        pause_rebase(&user);
+        take("topic");
+        assert_eq!(
+            worktree::checkouts_of(&main, "refs/heads/topic"),
+            Ok(1),
+            "git lists the other as detached"
+        );
+        assert!(!ok(), "a paused rebase");
+        git(&user, &["rebase", "--abort"]);
+        git(&user, &["checkout", "-q", "--detach"]);
+        assert!(ok(), "nobody else has it now");
+        git(
+            &user,
+            &["checkout", "-q", "--ignore-other-worktrees", "topic"],
+        );
+        git(&user, &["bisect", "start"]);
+        git(&user, &["checkout", "-q", "--detach"]);
+        assert!(!ok(), "a bisect");
+        git(&user, &["checkout", "-q", "-b", "spare"]);
+        git(&user, &["bisect", "reset", "HEAD"]);
+        assert!(ok());
+        let theirs = worktree::listed_admin(&main, &user).expect("listed");
+        for (file, held) in [
+            ("rebase-apply/head-name", "refs/heads/topic\n"),
+            ("rebase-merge/update-refs", "refs/heads/topic\naaa\nbbb\n"),
+        ] {
+            let file = theirs.join(file);
+            let dir = file.parent().expect("dir");
+            fs::create_dir(dir).expect("dir");
+            fs::write(&file, held).expect("write");
+            assert!(!ok(), "{}", file.display());
+            fs::write(&file, "refs/heads/spare\n").expect("write");
+            assert!(ok(), "another branch in {}", file.display());
+            fs::remove_file(&file).expect("remove");
+            fs::create_dir(&file).expect("dir");
+            assert!(!ok(), "unreadable {}", file.display());
+            fs::remove_dir_all(dir).expect("remove");
+        }
+        assert!(ok());
+    }
+
+    #[test]
+    fn a_paused_rebase_in_the_worktree_itself_counts_as_being_on_its_branch() {
+        let Some((_tmp, main)) = new_repo() else {
+            return;
+        };
+        let plan = plan_lease(&main, "HEAD", &worker(), None).expect("plan");
+        let lease = create_lease(&plan).expect("lease");
+        pause_rebase(&lease.worktree);
+        assert_eq!(verify_launch(&lease, false), Ok(()), "its own branch");
+        git(&lease.worktree, &["rebase", "--abort"]);
+        git(&lease.worktree, &["checkout", "-q", "-b", "free"]);
+        pause_rebase(&lease.worktree);
+        assert_eq!(verify_launch(&lease, false), Ok(()), "an ordinary branch");
+        git(&lease.worktree, &["rebase", "--abort"]);
+        let main_branch = git(&main, &["symbolic-ref", "--short", "HEAD"]);
+        let args = ["checkout", "-q", "--ignore-other-worktrees", &main_branch];
+        git(&lease.worktree, &args);
+        pause_rebase(&lease.worktree);
+        assert!(verify_launch(&lease, false).is_err(), "the main folder's");
     }
 
     #[test]

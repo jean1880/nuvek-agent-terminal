@@ -410,14 +410,16 @@ fn a_merges_agent_that_fails_or_is_not_offered_says_why_and_a_closing_app_is_no_
         assert!(why.contains("can no longer be used"), "{why}");
         std::fs::remove_file(dir.path().join("opted-out")).unwrap();
 
-        std::fs::write(dir.path().join("bad-init"), "").unwrap();
-        ask.attempt = 3;
-        let reply = sup.resolve_merge(&ask, &AtomicBool::new(false)).await;
-        let Ok(Reply::NotStarted(why)) = reply else {
-            panic!("{reply:?}");
-        };
-        assert!(why.contains("could not be started"), "{why}");
-        std::fs::remove_file(dir.path().join("bad-init")).unwrap();
+        for (attempt, other_tool) in [(3, "bad-init"), (4, "bridge-tool")] {
+            std::fs::write(dir.path().join(other_tool), "").unwrap();
+            ask.attempt = attempt;
+            let reply = sup.resolve_merge(&ask, &AtomicBool::new(false)).await;
+            let Ok(Reply::NotStarted(why)) = reply else {
+                panic!("{other_tool}: {reply:?}");
+            };
+            assert!(why.contains("could not be started"), "{why}");
+            std::fs::remove_file(dir.path().join(other_tool)).unwrap();
+        }
 
         let closing = sup.clone();
         ask.task = "hold".into();

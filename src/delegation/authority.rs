@@ -369,10 +369,7 @@ impl ChildAuthority {
                 reason: "delegated agents cannot start their own sub-agents".to_owned(),
             };
         }
-        let for_files = matches!(
-            effect,
-            Effect::Read | Effect::Edit | Effect::Mcp { own: true }
-        );
+        let for_files = matches!(effect, Effect::Read | Effect::Edit);
         if self.params.files_only && !for_files {
             return GateVerdict::Deny {
                 reason: "this agent may only read and change files".to_owned(),
@@ -1420,7 +1417,16 @@ mod tests {
             }));
         let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
         let run = json!({"command": "ls"});
-        for tool in ["Task", "Agent", "Bash", "WebFetch", "Monitor", "Unheard"] {
+        for tool in [
+            "Task",
+            "Agent",
+            "Bash",
+            "WebFetch",
+            "Monitor",
+            "Unheard",
+            "mcp__agent_terminal__cross_agent_capabilities",
+            "mcp__agent_terminal__cross_agent_spawn",
+        ] {
             assert!(is_deny(&gate.judge(tool, &run, None)), "{tool}");
         }
         for tool in ["Read", "Edit", "Write"] {

@@ -1146,31 +1146,7 @@ pub fn claude_child_init_ok_with_grants(
     init_mcp_servers: &[String],
     grants: &ChildMcpGrants,
 ) -> bool {
-    init_ok(
-        (child_tools(mode, sandboxed), child_core(mode, sandboxed)),
-        init_tools,
-        init_mcp_servers,
-        grants,
-    )
-}
-
-/// Checks the `system/init` of a Claude child that may only read and change files.
-pub fn claude_files_child_init_ok(init_tools: &[String], init_mcp_servers: &[String]) -> bool {
-    init_ok(
-        (CLAUDE_CHILD_TOOLS_FILES, CLAUDE_CHILD_TOOLS_FILES),
-        init_tools,
-        init_mcp_servers,
-        &ChildMcpGrants::default(),
-    )
-}
-
-/// Returns whether a child reports only the `expected` tools, all the `required` ones and the granted servers.
-fn init_ok(
-    (expected, required): (&[&str], &[&str]),
-    init_tools: &[String],
-    init_mcp_servers: &[String],
-    grants: &ChildMcpGrants,
-) -> bool {
+    let (expected, required) = (child_tools(mode, sandboxed), child_core(mode, sandboxed));
     let tool_allowed = |t: &str| {
         if expected.contains(&t) {
             return true;
@@ -1196,6 +1172,21 @@ fn init_ok(
             .all(|name| unique_servers.contains(name));
 
     tools_ok && servers_ok
+}
+
+/// Checks the `system/init` of a Claude child that may only read and change files.
+pub fn claude_files_child_init_ok(init_tools: &[String], init_mcp_servers: &[String]) -> bool {
+    init_mcp_servers.is_empty()
+        && init_tools
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            == CLAUDE_CHILD_TOOLS_FILES.iter().copied().collect()
+}
+
+/// Returns the `--mcp-config` overlay of a Claude child that may only read and change files: no server.
+pub fn claude_files_child_overlay() -> Value {
+    json!({ "mcpServers": {} })
 }
 
 /// Returns whether a Codex child started exactly the bridge server.

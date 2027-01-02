@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use agent_core::adapter::Driver;
 use agent_core::delegation::launch::{
-    claude_child_args, claude_files_child_args, claude_parent_args, merge_inherited_mcp_servers,
-    overlay_file_name, overlay_sweep_candidate, parse_claude_json_mcp_servers,
-    parse_mcp_json_servers, ChildMcpGrants, InheritedMcpServer,
+    claude_child_args, claude_files_child_args, claude_files_child_overlay, claude_parent_args,
+    merge_inherited_mcp_servers, overlay_file_name, overlay_sweep_candidate,
+    parse_claude_json_mcp_servers, parse_mcp_json_servers, ChildMcpGrants, InheritedMcpServer,
 };
 use agent_core::delegation::{CapabilityToken, DelegationBinding};
 
@@ -235,6 +235,7 @@ fn prepare_with(
             let argv = argv_for(&path_str)?;
             let overlay_value = match req.role {
                 Role::Root => binding.claude_overlay(req.app_pid),
+                Role::Child if req.files_only => claude_files_child_overlay(),
                 Role::Child => binding.claude_child_overlay(req.app_pid, &applied_child_mcp),
             };
             let body = serde_json::to_vec(&overlay_value)
@@ -370,6 +371,9 @@ mod tests {
         assert_eq!(args[at + 1], "Read,Glob,Grep,Edit,Write,NotebookEdit");
         assert!(args.contains(&"--restricted".to_owned()));
         assert!(!args.contains(&"--settings".to_owned()));
+        let overlay = std::fs::read(p.overlay.as_ref().expect("overlay")).expect("read");
+        let overlay: Value = serde_json::from_slice(&overlay).expect("json");
+        assert_eq!(overlay, serde_json::json!({ "mcpServers": {} }));
         for driver in [Driver::Agy, Driver::Codex, Driver::Local] {
             req.driver = driver;
             assert!(prepare_with(&req, [3; 32], 41).is_err(), "{driver:?}");

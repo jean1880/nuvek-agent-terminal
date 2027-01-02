@@ -970,7 +970,7 @@ Architectural mandates, standards, and workflows for this codebase.
   block of that one message, `Driver::message_of`; its own sub-agents' messages left out, its end
   kept when it is too long; the commentary stays in the child's transcript), what it sends (`report`, `question`, `reply`, `blocked`, the
   last to a parent only) and exactly one app-written `failure` for a failed run, a dead process or
-  a usage limit (`report_trouble`; `MessageKind::Failure` cannot be sent by an agent). `wake` on
+  a usage limit (`claim_failure`; `MessageKind::Failure` cannot be sent by an agent). `wake` on
   `cross_agent_spawn`, or later on `cross_agent_send` from the direct parent alone
   (`wake_not_parent` otherwise), decides which of them start a turn in an idle parent
   (`agent_core::delegation::wake::WakePolicy`): `needs_me` (the default, and what an unreadable
@@ -1027,7 +1027,17 @@ Architectural mandates, standards, and workflows for this codebase.
   remain visible to the recipient's parent via `cross_agent_read`/`cross_agent_wait` on its
   child, pulse both cards along their tree lines via `WorkerSubscriber::spoke`, and fail/cancel
   when either sender or recipient is closed or revoked (`latch_revoke`, `revoke_delegation`,
-  `fail_undispatched`, `drain_deferred`).
+  `fail_undispatched`, `drain_deferred`). An accepted message that fails before its dispatch is
+  never lost in silence: it is logged (`give_up_undispatched`) and its sender, parent or not, gets
+  one app-written `failure` that replies to it (`Store::report_undelivered_message`), unless that
+  sender is the parent and the worker's own failure just said so. Only a parent's counts as unread
+  and wakes; another sender sees it on its next read or wait. Nothing is sent while the app quits.
+- **A worker starts again wherever it left its worktree**: a restart checks the folder, its links,
+  its location and its repository (`workspace::verify_place`), not what is checked out, so a worker
+  that changed branch or detached HEAD goes on there and nothing is moved. A merge's agent and the
+  clean-up need the lease's own branch too (`verify_lease`): a worktree off it is kept. Merges act
+  on the lease's branch alone, and the work report says when a folder left it
+  (`BranchWork::Elsewhere`).
 - **Closing or losing one worker never leaves its siblings stale**: a `Close` or
   `GenerationExited` bumps the tree's authority epoch to fence what was in flight and revokes
   only that subtree; `commit_revoke` moves every other worker's token from the replaced epoch to

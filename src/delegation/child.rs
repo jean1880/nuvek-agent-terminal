@@ -868,14 +868,21 @@ impl Supervisor {
             }
         }
         if let Some(lease) = spec.lease.clone() {
-            gtk4::gio::spawn_blocking(move || super::workspace::verify_lease(&lease))
-                .await
-                .map_err(|_| {
-                    error(
-                        ErrorCode::UnsupportedWorkspace,
-                        "lease verification worker failed",
-                    )
-                })??;
+            let own_branch_only = spec.for_merge;
+            gtk4::gio::spawn_blocking(move || {
+                if own_branch_only {
+                    super::workspace::verify_lease(&lease)
+                } else {
+                    super::workspace::verify_place(&lease)
+                }
+            })
+            .await
+            .map_err(|_| {
+                error(
+                    ErrorCode::UnsupportedWorkspace,
+                    "lease verification worker failed",
+                )
+            })??;
         }
         self.resolve_codex_folder(spec).await?;
         if spec.driver == Driver::Agy {
@@ -1169,24 +1176,6 @@ impl Supervisor {
             Some(run) => self.claim_run_end(worker, run),
             None => fresh,
         }
-    }
-    /// Tells `worker`'s parent, once, what went wrong with it.
-    pub(super) fn report_trouble(self: &Rc<Self>, worker: &WorkerId, text: String) {
-        let sup = self.clone();
-        let worker = worker.clone();
-        gtk4::glib::spawn_future_local(async move {
-            let told = sup
-                .services
-                .durable("report delegated worker trouble", move |s| {
-                    s.report_worker_trouble(&worker, &text)
-                })
-                .await;
-            match told {
-                Ok(Some(parent)) => sup.notify_reports(&parent),
-                Ok(None) => {}
-                Err(e) => tracing::warn!(reason = %e.message, "a worker's trouble was not told"),
-            }
-        });
     }
     /// Stores a worker's failure, with a report of it when `tell` is set.
     pub(super) async fn persist_worker_failure(

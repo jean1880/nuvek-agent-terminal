@@ -214,8 +214,17 @@ fn create_lease_by(
     Ok(lease)
 }
 
-/// Verifies a lease's worktree before a relaunch.
+/// Verifies that a lease's worktree is the one it names and still on the lease's own branch.
 pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
+    verify_place(lease)?;
+    if worktree::current_branch(&lease.worktree).as_deref() != Some(lease.branch.as_str()) {
+        return Err(untrusted("the worktree is no longer on its branch"));
+    }
+    Ok(())
+}
+
+/// Verifies that a lease's worktree is the one it names, whatever it has checked out.
+pub(crate) fn verify_place(lease: &WorktreeLease) -> Result<(), ToolError> {
     let meta = std::fs::symlink_metadata(&lease.worktree)
         .map_err(|e| untrusted(format!("the worktree is gone: {e}")))?;
     if !meta.is_dir() {
@@ -236,9 +245,6 @@ pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
     let main = std::fs::canonicalize(main).map_err(|e| untrusted(e.to_string()))?;
     if main != lease.source_repo {
         return Err(untrusted("the worktree belongs to another repository"));
-    }
-    if worktree::current_branch(&lease.worktree).as_deref() != Some(lease.branch.as_str()) {
-        return Err(untrusted("the worktree is no longer on its branch"));
     }
     Ok(())
 }
@@ -512,6 +518,42 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_off_its_branch_keeps_its_place_and_is_never_cleaned_up() {
+        let Some((_tmp, main)) = new_repo() else {
+            return;
+        };
+        let plan = plan_lease(&main, "HEAD", &worker(), None).expect("plan");
+        let lease = create_lease(&plan).expect("lease");
+        for away in [&["-b", "other"][..], &["--detach"][..]] {
+            git(
+                &lease.worktree,
+                &[&["checkout", "-q"][..], away, &[lease.branch.as_str()][..]].concat(),
+            );
+            git(
+                &lease.worktree,
+                &["commit", "-q", "--allow-empty", "-m", "work"],
+            );
+            assert_eq!(verify_place(&lease), Ok(()), "{away:?}");
+            assert!(verify_lease(&lease).is_err(), "{away:?}");
+            assert!(
+                matches!(cleanup_if_clean(&lease, false), Ok(Cleanup::Retained(_))),
+                "{away:?}"
+            );
+            assert!(lease.worktree.exists(), "{away:?}");
+            let own = format!("refs/heads/{}", lease.branch);
+            assert_eq!(git(&main, &["rev-parse", &own]), plan.base_commit);
+        }
+        let Some((_other_tmp, other)) = new_repo() else {
+            return;
+        };
+        let foreign = WorktreeLease {
+            source_repo: other,
+            ..lease
+        };
+        assert!(verify_place(&foreign).is_err(), "another repository");
+    }
+
+    #[test]
     fn verify_notices_a_moved_or_replaced_worktree() {
         let Some((tmp, main)) = new_repo() else {
             return;
@@ -536,6 +578,7 @@ mod tests {
             ..lease.clone()
         };
         assert!(verify_lease(&linked).is_err());
+        assert!(verify_place(&linked).is_err());
         assert!(matches!(
             cleanup_if_clean(&linked, false),
             Ok(Cleanup::Retained(_))

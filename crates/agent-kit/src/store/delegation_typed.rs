@@ -1636,7 +1636,7 @@ impl Store {
                     _ => MessageKind::Failure,
                 };
                 for part in c.result.iter().take(MAX_RESULT_PARTS) {
-                    parts.push(s.insert_worker_report(&worker, parent, kind, part, now)?);
+                    parts.push(s.insert_worker_report(&worker, parent, kind, part, None, now)?);
                 }
             }
             Ok(Completed {
@@ -1647,24 +1647,30 @@ impl Store {
         })
     }
 
-    /// Puts one app-written report from `worker` in its parent's mailbox.
+    /// Puts one app-written report from `worker` in `recipient`'s mailbox.
     fn insert_worker_report(
         &self,
         worker: &WorkerRow,
-        parent: &str,
+        recipient: &str,
         kind: MessageKind,
         text: &str,
+        reply_to: Option<&MessageId>,
         now: i64,
     ) -> Result<(MessageId, i64)> {
+        let to = self.worker_row(&worker_id(recipient)?)?;
+        let direction = match worker.parent_id.as_deref() {
+            Some(parent) if parent != recipient && to.parent_id.is_some() => Direction::Peer,
+            _ => Direction::ChildToParent,
+        };
         let message = self.new_message_id()?;
         let row = MessageRow {
             id: message.to_string(),
             root_id: worker.root_id.clone(),
             operation_id: None,
             sender_worker_id: worker.id.clone(),
-            recipient_worker_id: parent.to_owned(),
+            recipient_worker_id: recipient.to_owned(),
             kind: name_of(&kind),
-            reply_to: None,
+            reply_to: reply_to.map(ToString::to_string),
             body: truncate_bytes(&redact(text), MAX_RESULT_BYTES).to_owned(),
             delivery_policy: name_of(&Delivery::Auto),
             target_run_id: None,
@@ -1678,7 +1684,7 @@ impl Store {
             updated_at: now,
             event_seq: None,
         };
-        let seq = self.insert_message_and_event(&row, Direction::ChildToParent, kind)?;
+        let seq = self.insert_message_and_event(&row, direction, kind)?;
         Ok((message, seq))
     }
 
@@ -1689,8 +1695,41 @@ impl Store {
             let Some(parent) = row.parent_id.clone().filter(|_| row.state != "closed") else {
                 return Ok(None);
             };
-            s.insert_worker_report(&row, &parent, MessageKind::Failure, text, s.now())?;
+            s.insert_worker_report(&row, &parent, MessageKind::Failure, text, None, s.now())?;
             worker_id(&parent).map(Some)
+        })
+    }
+
+    /// Tells an open sender, once, why `message` never reached its worker, and returns the sender.
+    pub fn report_undelivered_message(
+        &self,
+        message: &MessageId,
+        text: &str,
+    ) -> Result<Option<WorkerId>> {
+        self.atomically(|s| {
+            let Some(lost) = s.delegation_message(message.as_str())? else {
+                return Ok(None);
+            };
+            let told: bool = s.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM delegation_messages
+                 WHERE reply_to = ?1 AND operation_id IS NULL)",
+                params![lost.id],
+                |r| r.get(0),
+            )?;
+            let sender = worker_id(&lost.sender_worker_id)?;
+            if told || s.worker_row(&sender)?.state == "closed" {
+                return Ok(None);
+            }
+            let worker = s.worker_row(&worker_id(&lost.recipient_worker_id)?)?;
+            s.insert_worker_report(
+                &worker,
+                sender.as_str(),
+                MessageKind::Failure,
+                text,
+                Some(message),
+                s.now(),
+            )?;
+            Ok(Some(sender))
         })
     }
 
@@ -1809,6 +1848,7 @@ impl Store {
                      FROM delegation_messages m
                      JOIN delegation_workers s ON s.id = m.sender_worker_id
                      WHERE m.root_id = ?1 AND m.delivery_state IN ('queued', 'queued_next_turn')
+                       AND m.operation_id IS NOT NULL
                        AND (s.parent_id IS NULL OR s.parent_id != m.recipient_worker_id)
                      ORDER BY m.rowid",
                 )?;

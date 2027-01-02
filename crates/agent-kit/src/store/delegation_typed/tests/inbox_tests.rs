@@ -23,7 +23,7 @@ fn finish(s: &Store, child: &WorkerId, parent: &WorkerId, text: &str) -> Message
         .delegation_worker(child.as_str())
         .expect("q")
         .expect("row");
-    s.insert_worker_report(&row, parent.as_str(), MessageKind::Report, text, 5)
+    s.insert_worker_report(&row, parent.as_str(), MessageKind::Report, text, None, 5)
         .expect("report")
         .0
 }
@@ -458,4 +458,57 @@ fn a_replayed_cut_page_goes_on_where_the_first_did() {
         next.after = Some(next_cursor(&out.page));
         assert_eq!(ids(&page(&f.s, &next).page), names(&[&a]));
     }
+}
+
+/// Checks that a lost message is told once to whoever sent it, redacted, and outlives a revocation.
+#[test]
+fn a_lost_message_is_told_once_to_its_sender() {
+    let f = fx();
+    let child = pair(&f);
+    let grandchild = spawn(&f.s, &child, "spawn-grandchild")
+        .worker
+        .expect("worker");
+    let peer = spawn(&f.s, &f.root.worker, "spawn-peer")
+        .worker
+        .expect("worker");
+    let secret = format!("{}_{}", "ghp", "Ab3D".repeat(9));
+    for (from, to, direction) in [
+        (&f.root.worker, &child, "child_to_parent"),
+        (&f.root.worker, &grandchild, "child_to_parent"),
+        (&peer, &child, "peer"),
+    ] {
+        let key = format!("lost-{from}-{to}");
+        let lost = new_op(send(&f.s, from, to.as_str(), "instruction", "x", &key))
+            .message
+            .expect("message");
+        let why = format!("no folder {secret}");
+        let tell = || f.s.report_undelivered_message(&lost, &why).expect("told");
+        assert_eq!(tell().as_ref(), Some(from));
+        assert_eq!(tell(), None, "once");
+        f.s.revoke_delegation(
+            &f.root.worker,
+            &RevocationEvent::GenerationExited(to.clone()),
+        )
+        .expect("revoked");
+        let (id, event): (String, String) =
+            f.s.conn
+                .query_row(
+                    "SELECT m.id, e.envelope_json FROM delegation_messages m
+                     JOIN events e ON e.seq = m.event_seq WHERE m.reply_to = ?1",
+                    params![lost.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("one notice");
+        let notice = f.s.delegation_message(&id).expect("q").expect("row");
+        assert_eq!(notice.sender_worker_id, to.as_str());
+        assert_eq!(notice.recipient_worker_id, from.as_str());
+        assert_eq!(notice.kind, "failure");
+        assert_eq!(notice.delivery_state, "queued", "a revocation leaves it");
+        assert!(notice.body.starts_with("no folder"), "{}", notice.body);
+        assert!(!notice.body.contains(&secret), "{}", notice.body);
+        assert!(event.contains(direction), "{event}");
+    }
+    let unknown = MessageId::from_suffix(&"7".repeat(32)).expect("id");
+    let none = f.s.report_undelivered_message(&unknown, "why");
+    assert_eq!(none.expect("none"), None);
 }

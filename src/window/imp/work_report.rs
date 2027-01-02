@@ -458,6 +458,7 @@ mod tests {
                 test_command: "make test".into(),
                 timeout_secs: 60,
                 readable: Vec::new(),
+                resolver: None,
             };
             self.store().save_merge_queue(&settings).unwrap()
         }

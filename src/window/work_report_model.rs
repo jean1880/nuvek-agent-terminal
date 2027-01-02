@@ -466,6 +466,10 @@ fn unqueued_standing(task: &WorkTask) -> (Standing, String) {
         None => (Standing::NothingToMerge, "without a branch of its own"),
         Some(BranchWork::Empty) => (Standing::NothingToMerge, "without a change"),
         Some(BranchWork::Gone) => (Standing::NothingToMerge, "and its branch is gone"),
+        Some(BranchWork::Elsewhere) => (
+            Standing::NotQueued,
+            "but its folder left its own branch; look there for its work",
+        ),
         Some(BranchWork::Uncommitted) => (Standing::NotQueued, "with changes it did not commit"),
         Some(BranchWork::Committed) => (Standing::NotQueued, "but not added to a merge queue"),
         Some(BranchWork::Unbased) => (
@@ -1204,6 +1208,7 @@ pub(crate) mod tests {
             (None, Standing::NothingToMerge),
             (Some(BranchWork::Empty), Standing::NothingToMerge),
             (Some(BranchWork::Gone), Standing::NothingToMerge),
+            (Some(BranchWork::Elsewhere), Standing::NotQueued),
             (Some(BranchWork::Unbased), Standing::NotQueued),
             (Some(BranchWork::Committed), Standing::NotQueued),
             (Some(BranchWork::Uncommitted), Standing::NotQueued),

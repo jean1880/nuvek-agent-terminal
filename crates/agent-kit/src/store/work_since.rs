@@ -22,6 +22,7 @@ pub enum TaskRun {
 pub enum BranchWork {
     Unread,
     Gone,
+    Elsewhere,
     Unbased,
     Empty,
     Uncommitted,

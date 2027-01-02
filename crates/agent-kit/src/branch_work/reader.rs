@@ -242,6 +242,14 @@ impl Reader {
         (admin.parent() == Some(ours.as_path()) && leads_back(&admin, worktree)).then_some(admin)
     }
 
+    /// Returns whether a linked worktree has something other than `branch` checked out.
+    pub fn is_elsewhere(&self, worktree: &Path, branch: &str) -> bool {
+        let head = self
+            .admin_of(worktree)
+            .and_then(|admin| read_small(&admin.join("HEAD")));
+        head.is_some_and(|head| head != *format!("ref: refs/heads/{branch}"))
+    }
+
     /// Returns whether a worktree holds changes or new files that no commit does, if that is certain.
     pub fn has_uncommitted(&self, worktree: &Path) -> Option<bool> {
         let admin = self.admin_of(worktree)?;

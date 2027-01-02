@@ -407,6 +407,80 @@ fn a_locked_agent_runs_in_the_project_and_cannot_write_beside_it() {
     });
 }
 
+/// Runs a command the user typed and returns its item's input and its output.
+fn run_line(
+    ctx: &glib::MainContext,
+    session: &ChatSession,
+    seen: &Seen,
+    command: &str,
+) -> (serde_json::Value, String) {
+    let from = seen.borrow().len();
+    session.run_shell_line(command).expect("started");
+    assert!(pump_until(ctx, 20, || !session.shell_line_running()));
+    let seen = seen.borrow();
+    let input = seen[from..].iter().find_map(|e| match &e.event {
+        Event::ItemStarted { input, .. } => input.clone(),
+        _ => None,
+    });
+    let output = seen[from..].iter().find_map(|e| match &e.event {
+        Event::ItemCompleted { output, .. } => output.clone(),
+        _ => None,
+    });
+    (input.expect("input"), output.unwrap_or_default())
+}
+
+#[test]
+fn a_line_beside_a_locked_agent_runs_outside_the_lock_and_says_so() {
+    use agent_core::shell_line::ran_outside_lock;
+    if !bubblewrap_works() {
+        return;
+    }
+    in_loop(|ctx| {
+        let place = Place::new();
+        let lock = LockGuard::on(place.helper(HELPER));
+        let body = "trap 'exit 0' TERM; echo up > up; while :; do sleep 0.05; done";
+        let bin = place.project.join("bin");
+        place.program(&bin);
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let open = OpenSession {
+            mode: Mode::Ask,
+            ..scripted(&place.project, body)
+        };
+        let (session, seen) = place.open(open, &[("PATH", &path)]);
+        let up = place.project.join("up");
+        assert!(pump_until(ctx, 20, || up.exists()), "{:?}", notices(&seen));
+        let line = "echo x > ../beside; command -v claude; echo \"$PATH\"";
+        let (input, output) = run_line(ctx, &session, &seen, line);
+        assert!(ran_outside_lock(Some(&input)), "{input}");
+        assert!(place.home.join("beside").exists(), "the user's own command");
+        assert_eq!(output, "/usr/bin:/bin");
+
+        lock.set(false);
+        let (input, _) = run_line(ctx, &session, &seen, "true");
+        assert!(ran_outside_lock(Some(&input)), "this agent is still in it");
+        session.inner.stop_current();
+        let (input, output) = run_line(ctx, &session, &seen, "echo \"$PATH\"");
+        assert!(!ran_outside_lock(Some(&input)), "the next one will not be");
+        assert_eq!(output, path);
+        session.shutdown(false);
+    });
+}
+
+#[test]
+fn a_line_in_a_thread_whose_lock_failed_does_not_speak_of_one() {
+    use agent_core::shell_line::ran_outside_lock;
+    in_loop(|ctx| {
+        let place = Place::new();
+        let _lock = LockGuard::on(place.helper("#!/bin/sh\nexit 1\n"));
+        let agent = answering(r#""subtype":"success","response":{}"#);
+        let (session, seen) = place.start(&agent, Mode::Ask);
+        assert!(pump_until(ctx, 20, || running(&session)), "never started");
+        let (input, _) = run_line(ctx, &session, &seen, "true");
+        assert!(!ran_outside_lock(Some(&input)));
+        session.shutdown(false);
+    });
+}
+
 #[test]
 fn a_thread_without_its_lock_starts_the_program_that_was_checked() {
     in_loop(|ctx| {

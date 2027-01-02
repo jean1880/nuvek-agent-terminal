@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, TurnState};
 use agent_core::shell_line::{
-    item_input, shown_command, shown_output, ShellResult, CLOSED, STOPPED,
+    item_input, outside_lock_input, shown_command, shown_output, ShellResult, CLOSED, STOPPED,
 };
 use agent_kit::shell_run::{ShellEnd, ShellKiller, ShellOutcome, ShellRun, ShellSpec};
 use agent_kit::store::TranscriptMessage;
@@ -141,27 +141,39 @@ impl Inner {
         }
         let server = self.launched_server.borrow().clone();
         let key_env = server.as_ref().and_then(|s| s.key_env().ok().flatten());
-        let env = self
-            .launch_env
-            .borrow()
-            .for_user_shell(model.as_deref(), key_env);
+        let (env, config) = {
+            let launch = self.launch_env.borrow();
+            let config = launch.lookup("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+            let home = || PathBuf::from(launch.lookup("HOME").unwrap_or_default());
+            (
+                launch.for_user_shell(model.as_deref(), key_env),
+                config.unwrap_or_else(|| home().join(".claude")),
+            )
+        };
+        let beside_lock = self.beside_lock();
         let spec = ShellSpec {
             command: command.to_owned(),
             cwd: PathBuf::from(cwd),
             env: env.env,
             unset: env.unset,
+            locked_config: beside_lock.then_some(config),
         };
         let (done, outcome) = tokio::sync::oneshot::channel();
         let run = agent_kit::shell_run::start(spec, move |outcome| drop(done.send(outcome)))
             .map_err(|e| format!("The command could not be started: {e}"))?;
         let id = glib::uuid_string_random().to_string();
         let command = shown_command(command);
+        let input = if beside_lock {
+            outside_lock_input(&command)
+        } else {
+            item_input(&command)
+        };
         self.record_shell(Envelope::new(Event::ShellLine { sent: false }).item(id.clone()));
         self.record_shell(Envelope::item_started(
             &id,
             ItemKind::Command,
             TITLE,
-            Some(item_input(&command)),
+            Some(input),
             None,
         ));
         let watch = ShellWatch::new(&run);

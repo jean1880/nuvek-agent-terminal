@@ -184,6 +184,33 @@ fn an_agent_that_does_not_answer_stop_runs_until_the_user_ends_it() {
 }
 
 #[test]
+fn a_command_the_user_runs_neither_answers_a_stop_nor_ends_with_the_agent() {
+    with_hung_agents(|replay| {
+        let session = &replay.session;
+        let asked = || session.lifecycle().stop_asked;
+        session.interrupt();
+        replay.settle();
+        let first = asked();
+        assert!(first.is_some());
+        session.inner.open.borrow_mut().cwd = "/".to_owned();
+        session.run_shell_line("echo quick").expect("started");
+        session.run_shell_line("sleep 600").expect("started");
+        let one_ended = || {
+            replay.settle();
+            session.shell_watches().len() == 1
+        };
+        assert!(pump_until(&glib::MainContext::default(), 20, one_ended));
+        assert_eq!(asked(), first, "the agent is still to answer");
+        session.end_unanswered();
+        replay.settle();
+        assert!(!session.status().alive && asked().is_none());
+        assert!(session.shell_line_running(), "it is the user's, not its");
+        session.shutdown(false);
+        assert!(!session.shell_line_running());
+    });
+}
+
+#[test]
 fn a_message_after_an_unanswered_stop_goes_on_in_the_same_conversation() {
     with_hung_agents(|replay| {
         replay.session.interrupt();

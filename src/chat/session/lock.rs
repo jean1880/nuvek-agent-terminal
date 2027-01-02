@@ -343,6 +343,12 @@ impl Inner {
             && self.adapter.borrow().driver() == Driver::Claude
     }
 
+    /// Returns whether the thread's agent runs in the lock, or will when it starts.
+    pub(super) fn beside_lock(&self) -> bool {
+        let held = self.lock.told.borrow().as_deref() == Some(LOCKED_NOTICE);
+        held && self.state.borrow().alive || self.lock_covers() && !self.lock.asks()
+    }
+
     /// Decides how the next process is held, and makes a thread without its lock ask.
     pub(super) fn plan_hold(&self) -> Hold {
         let refused = self.lock.refused.take();

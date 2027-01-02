@@ -523,8 +523,8 @@ asked for, since you typed it. `!important`, with no space, is an ordinary messa
   everything it started. Whatever it leaves in the background ends with it too.
 - Your agent is told of it with your next ordinary message, once: the command and its output go
   above your text, marked as data, not instructions. If the agent stops or is interrupted before
-  it is known to have read them, they go along again with the message after. A message such as `/compact` does not take
-  them along. Your own message is kept as you typed it.
+  it is known to have read them, they go along again with the message after. A message such as
+  `/compact` does not take them along. Your own message is kept as you typed it.
 - Output is redacted, then cut to its last 200 lines and 12,000 characters, with a line saying how
   much was left out. Masking is best-effort, as it is for terminal output.
 - The command gets the environment your agent gets, from the profile's environment file and the
@@ -532,7 +532,13 @@ asked for, since you typed it. `!important`, with no space, is an ordinary messa
   input and no terminal, so a program that asks a question or draws a screen does not work: use
   the thread's terminal for those.
 - Only pressing Send in the message box runs a command. Scheduled prompts, saved prompts, reviews
-  and messages between agents that start with `! ` are plain text.
+  and messages between agents that start with `! ` are plain text, and a reply your agent suggests
+  is not offered as a button when it starts that way.
+- In a thread whose agent runs in the [system lock](features.md#the-system-lock), the command runs
+  outside the lock, as it would in the thread's terminal, and its card says so. It looks for
+  programs only in folders the agent cannot write to, so one in the project's own `bin` or
+  `node_modules/.bin` needs its path (`! ./bin/tool`), and it does not read `BASH_ENV`. Files the
+  agent wrote are still files the agent wrote: `! make` runs the project's Makefile.
 - A thread on another machine refuses it, and so does a message with images or with nothing after
   the `!`. Your text stays in the message box.
 

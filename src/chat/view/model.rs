@@ -1003,7 +1003,8 @@ impl Transcript {
             .first()
             .map(|q| q.options.iter().map(|o| o.label.clone()).collect())
             .unwrap_or_default();
-        if options.is_empty() {
+        let runs = |option: &String| agent_core::shell_line::parse(option).is_some();
+        if options.is_empty() || options.iter().any(runs) {
             return out;
         }
         let request = request.map_or_else(|| self.next_id("reply"), str::to_owned);
@@ -5953,6 +5954,21 @@ mod tests {
         let mut t = Transcript::new();
         t.apply(&reply_chips("reply:a1", &[]), Driver::Codex);
         assert!(!t.has_quick_replies());
+    }
+
+    #[test]
+    fn an_agents_reply_that_would_run_in_bash_is_never_offered() {
+        for option in ["! touch x", " ! touch x", "!"] {
+            let mut t = Transcript::new();
+            t.apply(&reply_chips("reply:a1", &["Yes", option]), Driver::Claude);
+            assert!(!t.has_quick_replies(), "{option}");
+        }
+        let mut t = Transcript::new();
+        t.apply(
+            &reply_chips("reply:a1", &["Yes", "!important"]),
+            Driver::Claude,
+        );
+        assert!(t.has_quick_replies());
     }
 
     #[test]

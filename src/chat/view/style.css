@@ -311,7 +311,9 @@ textview.code-view, textview.code-view text {
     color: @at_danger_soft;
 }
 .status-declined .status-badge { background-color: alpha(@at_warning, 0.15); color: @at_warning_soft; }
-.status-interrupted .status-badge { background-color: alpha(@at_fg_dim, 0.15); color: @at_fg_soft; }
+.status-interrupted .status-badge,
+.status-completed .status-badge { background-color: alpha(@at_fg_dim, 0.15); color: @at_fg_soft; }
+.outside-lock { padding: 0 14px 8px 14px; color: @at_fg_dim; font-size: 0.85em; }
 
 .card-body { padding: 4px 14px 14px 14px; }
 .diff-bar { padding: 0 12px 8px 12px; }

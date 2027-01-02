@@ -337,7 +337,8 @@ including one you approved. It needs `bubblewrap` and applies when a thread's ag
   outside the project. Claude cannot change your `CLAUDE.md` or its memory. A thread open for longer
   than Claude's sign-in lasts (some hours) has to start its agent again.
 
-Agents on another machine, sub-agents, and the other agents are not locked.
+Agents on another machine, sub-agents, and the other agents are not locked. Neither is a command
+you type yourself with `! `; see [Running a command yourself](reference.md).
 
 ### Git safety net
 

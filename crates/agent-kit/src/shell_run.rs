@@ -17,13 +17,14 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 
 static LIVE: Mutex<Vec<Arc<Control>>> = Mutex::new(Vec::new());
 
-/// A command for bash, and where and with what environment to run it.
+/// A command for bash, where and with what environment to run it, and a locked agent's records.
 #[derive(Clone, Default)]
 pub struct ShellSpec {
     pub command: String,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub unset: Vec<String>,
+    pub locked_config: Option<PathBuf>,
 }
 
 /// How a run ended.
@@ -176,6 +177,27 @@ pub fn kill_all() {
     live.iter().for_each(|control| control.kill());
 }
 
+/// Finds bash and a `PATH` for it, both out of the reach of the locked agent beside it.
+#[cfg(target_os = "linux")]
+fn beside_lock(spec: &ShellSpec) -> Result<Option<(String, String)>, String> {
+    let Some(config) = &spec.locked_config else {
+        return Ok(None);
+    };
+    let given = spec.env.iter().rev().find(|(name, _)| name == "PATH");
+    let search = given
+        .map(|(_, path)| path.clone())
+        .or_else(|| std::env::var("PATH").ok());
+    let found = crate::agent_lock::program("bash", search.as_deref(), &spec.cwd, config)
+        .map_err(|why| format!("bash was not started: {why}"))?;
+    Ok(Some((found.path, found.search)))
+}
+
+/// Returns nothing to keep out of reach of, where there is no lock.
+#[cfg(not(target_os = "linux"))]
+fn beside_lock(_spec: &ShellSpec) -> Result<Option<(String, String)>, String> {
+    Ok(None)
+}
+
 /// Starts bash as the leader of a new session tied to this app.
 fn spawn(spec: &ShellSpec) -> Result<(Child, std::io::PipeReader), String> {
     if !spec.cwd.is_dir() {
@@ -186,7 +208,9 @@ fn spawn(spec: &ShellSpec) -> Result<(Child, std::io::PipeReader), String> {
     }
     let failed = |e: std::io::Error| format!("could not start bash: {e}");
     let (reader, writer) = std::io::pipe().map_err(failed)?;
-    let mut command = Command::new("bash");
+    let checked = beside_lock(spec)?;
+    let bash = checked.as_ref().map_or("bash", |(bash, _)| bash);
+    let mut command = Command::new(bash);
     command
         .arg("-c")
         .arg(&spec.command)
@@ -199,6 +223,9 @@ fn spawn(spec: &ShellSpec) -> Result<(Child, std::io::PipeReader), String> {
     }
     for key in &spec.unset {
         command.env_remove(key);
+    }
+    if let Some((_, search)) = &checked {
+        command.env("PATH", search).env_remove("BASH_ENV");
     }
     let app = std::process::id();
     unsafe {
@@ -428,6 +455,40 @@ mod tests {
         assert!(matches!(missing.end, ShellEnd::NotStarted(why) if why.contains("not there")));
         let nul = finish(spec(dir.path(), "echo \0"));
         assert!(matches!(nul.end, ShellEnd::NotStarted(_)));
+    }
+
+    /// Checks that a run beside a locked agent starts nothing the agent could have put in its way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_beside_a_lock_finds_no_program_the_agent_could_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        let bin = project.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let plant = |name: &str| {
+            let at = bin.join(name);
+            std::fs::write(&at, "#!/bin/sh\necho planted\n").unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        plant("ls");
+        std::fs::write(project.join("env.sh"), "echo sourced\n").unwrap();
+        let run = |locked: bool| {
+            let mut s = spec(&project, "ls env.sh; echo \"$PATH\"");
+            let path = format!("{}:bin:/usr/bin:/bin", bin.display());
+            let sourced = project.join("env.sh").display().to_string();
+            s.env = vec![("PATH".into(), path), ("BASH_ENV".into(), sourced)];
+            s.locked_config = locked.then(|| dir.path().join("config"));
+            finish(s)
+        };
+        assert!(run(false).output.starts_with("sourced\nplanted\n"));
+        assert_eq!(run(true).output, "env.sh\n/usr/bin:/bin\n");
+        plant("bash");
+        let refused = run(true);
+        assert!(
+            matches!(&refused.end, ShellEnd::NotStarted(why) if why.contains("a locked agent can write to")),
+            "{refused:?}"
+        );
     }
 
     #[test]

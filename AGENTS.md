@@ -1543,16 +1543,20 @@ Architectural mandates, standards, and workflows for this codebase.
   session's send path never parses it. `agent_kit::shell_run` runs `bash -c` in its own process
   group and ends the group on stop, thread close and quit: the closing window waits for it as it
   does for agents (`ShellWatch`), and `kill_all` at shutdown only kills, never waits.
-  `AgentEnv::for_user_shell` gives it the
-  agent's environment without `STRIP_ON_SPAWN` and the model server's key, by name and by value.
-  It is stored as a Command item after an `Event::ShellLine` mark, redacted before it is cut;
-  `OutputTail`, which bounds the raw output, never keeps the rest of a line or a PEM block whose
-  start it dropped. The
-  result rides on the next typed message (`chat/session/shell_line.rs`) and stays owed until a
-  turn starts with it (`ShellLine { sent: true }`), or for a steer until the agent answers its tag
-  (`Adapter::confirms_steer`, Codex) or the turn completes, so every path that drops, holds or returns a
-  prompt must give back its `QueuedPrompt::shell`. `shell_line_tests`, `shell_run::tests` and
-  `only_a_typed_shell_line_runs` prove it.
+  `AgentEnv::for_user_shell` gives it the agent's environment without `STRIP_ON_SPAWN` and the
+  model server's key, by name and by value. It is stored as a Command item after an
+  `Event::ShellLine` mark, redacted before it is cut; `OutputTail`, which bounds the raw output,
+  never keeps the rest of a line or a PEM block whose start it dropped. Its events never go through
+  `Inner::apply`, so a command is not a turn and answers no Stop. The result rides on the next
+  typed message (`chat/session/shell_line.rs`) and stays owed until a turn starts with it
+  (`ShellLine { sent: true }`), or for a steer until the agent answers its tag
+  (`Adapter::confirms_steer`, Codex) or the turn completes, so every path that drops, holds or
+  returns a prompt must give back its `QueuedPrompt::shell`. Beside a locked agent
+  (`Inner::beside_lock`) it runs outside the lock, since the user typed it, and says so; bash and
+  its `PATH` are then vetted as a locked start's are (`ShellSpec::locked_config`). Text an agent
+  wrote must never reach the composer so that Send would run it: `offer_quick_replies` drops such
+  a reply. `shell_line_tests`, `lock_tests`, `shell_run::tests` and `only_a_typed_shell_line_runs`
+  prove it.
 - **The low-context offer only offers, once per crossing, and keeps nothing**: when a live
   reading first passes `context_warning` (Settings → General → Threads: 60, 75 or 90% used,
   or never; any other stored value loads as 75), the view shows a note above the composer

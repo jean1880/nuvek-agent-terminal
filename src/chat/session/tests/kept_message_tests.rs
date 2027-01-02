@@ -56,6 +56,38 @@ fn messages_codex_never_got_go_once_and_in_order_after_a_crash() {
 }
 
 #[test]
+fn a_command_result_goes_once_with_the_message_codex_never_got() {
+    use agent_core::shell_line::{message_with_results, unsent_results};
+    before_the_thread(|replay| {
+        let session = &replay.session;
+        session.inner.open.borrow_mut().cwd = "/".to_owned();
+        session.run_shell_line("echo seen").expect("started");
+        let ended = || {
+            replay.settle();
+            !session.shell_line_running()
+        };
+        assert!(pump_until(&glib::MainContext::default(), 20, ended));
+        let owed = || {
+            let stored = replay.stored();
+            unsent_results(stored.iter().map(|(_, event)| event))
+        };
+        let results = owed();
+        assert_eq!(results.len(), 1);
+        let told = message_with_results(&results, "one");
+        session.send_input(&PromptInput::typed("one"));
+        end(session, Some(1));
+        assert_eq!(waiting(session), ["one"]);
+        assert_eq!((replay.deliveries(&told), owed().len()), (0, 1));
+        replay.advance(Duration::from_secs(3));
+        replay.play_to_end();
+        replay.settle();
+        assert_eq!(replay.launches().len(), 2);
+        assert_eq!((replay.deliveries(&told), replay.deliveries("one")), (1, 0));
+        assert!(owed().is_empty(), "the turn took it");
+    });
+}
+
+#[test]
 fn a_message_codex_never_got_goes_once_after_a_restart_by_the_user() {
     before_the_thread(|replay| {
         replay.session.send_prompt("one");

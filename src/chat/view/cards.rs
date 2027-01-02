@@ -1663,8 +1663,9 @@ fn refresh_read_open(
     ))]);
 }
 
-/// The Stop button of a command the user ran.
+/// The Stop button of a command the user ran, and the note that it is outside the lock.
 struct StopUi {
+    outside: gtk4::Label,
     bar: gtk4::Box,
     #[cfg_attr(not(test), allow(dead_code))]
     button: gtk4::Button,
@@ -1689,7 +1690,14 @@ impl StopUi {
         bar.append(&button);
         let (sink, id) = (sink.clone(), id.to_owned());
         button.connect_clicked(move |_| sink(RowEvent::StopShellLine { id: id.clone() }));
-        Self { bar, button }
+        let outside = label(agent_core::shell_line::OUTSIDE_LOCK, &["outside-lock"]);
+        wrapping(&outside);
+        outside.set_visible(false);
+        Self {
+            outside,
+            bar,
+            button,
+        }
     }
 }
 
@@ -1909,6 +1917,7 @@ impl ToolCard {
         let read = ReadOpenUi::new(sink);
         root.append(&read.bar);
         let stop = StopUi::new(id, sink);
+        root.append(&stop.outside);
         root.append(&stop.bar);
         header.update_relation(&[gtk4::accessible::Relation::Controls(&[diff
             .revealer
@@ -2324,6 +2333,9 @@ impl ToolCard {
             tool.input.as_ref(),
             &tool.input_text,
             tool.driver,
+        );
+        self.stop.outside.set_visible(
+            tool.user_run && agent_core::shell_line::ran_outside_lock(tool.input.as_ref()),
         );
         self.title.set_text(&action_title);
         self.title

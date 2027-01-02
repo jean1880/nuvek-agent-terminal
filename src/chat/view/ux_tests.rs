@@ -1014,6 +1014,55 @@ fn native_toasts_clear_the_composer() {
     }
 }
 
+/// Checks that the cards of commands the user ran fit at every width and say how each one ended.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_shell_line_cards_fit_and_say_how_they_ended() {
+    use agent_core::event::ItemStatus;
+    use agent_core::shell_line::{item_input, outside_lock_input, EXITED_OK, OUTSIDE_LOCK};
+    let ctx = crate::testutil::native_init();
+    let line = |id: &str, input, status, output: &str, error: Option<&str>| {
+        [
+            Envelope::new(Event::ShellLine { sent: false }).item(id),
+            item_started(id, ItemKind::Command, "Shell", input),
+            Envelope::item_completed(id, status, Some(output), error),
+        ]
+    };
+    let status = "On branch main\nChanges not staged for commit:\n\tmodified:   src/main.rs";
+    let missing = "make: *** No rule to make target 'chekc'.  Stop.";
+    let finished = (ItemStatus::Completed, status, None, EXITED_OK);
+    let failed = (ItemStatus::Failed, missing, Some("exit code 2"), "Failed");
+    for (name, command, (state, output, error, end), outside) in [
+        ("finished", "git status", finished, false),
+        ("failed", "make chekc", failed, false),
+        ("finished-outside-lock", "git status", finished, true),
+        ("failed-outside-lock", "make chekc", failed, true),
+    ] {
+        let input = if outside {
+            outside_lock_input(command)
+        } else {
+            item_input(command)
+        };
+        for width in [360, 900] {
+            let history = line("mine", input.clone(), state, output, error);
+            let (window, view) = shown_view(width, &history, &ctx);
+            assert!(window.width() <= width, "{name} widened {width}px");
+            let shown: Vec<String> = crate::testutil::descendants(view.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_mapped())
+                .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+                .filter(|l| !l.layout().is_ellipsized())
+                .map(|l| l.text().to_string())
+                .collect();
+            let says = |text: &str| shown.iter().any(|l| l == text);
+            assert!(says(end), "{name} at {width}px: {shown:?}");
+            assert_eq!(says(OUTSIDE_LOCK), outside, "{name} at {width}px");
+            crate::testutil::capture_window(&window, &format!("shell-line-{name}-{width}"));
+            window.destroy();
+        }
+    }
+}
+
 /// Checks that the low-context offer fits at every width.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]

@@ -768,8 +768,8 @@ impl Supervisor {
             .borrow()
             .child_specs
             .get(&r.worker_id)
-            .and_then(|s| s.lease.clone());
-        if let Some(lease) = lease {
+            .and_then(|s| Some((s.lease.clone()?, s.for_merge)));
+        if let Some((lease, for_merge)) = lease {
             let tab_open_in = self.services.tab_open_in.clone();
             let watches = self
                 .state
@@ -795,7 +795,11 @@ impl Supervisor {
                     || tab_open_in(&worktree),
                     |open| async move {
                         gio::spawn_blocking(move || {
-                            super::workspace::cleanup_if_clean(&lease, open)
+                            if for_merge {
+                                super::workspace::cleanup_merge_lease(&lease, open)
+                            } else {
+                                super::workspace::cleanup_if_clean(&lease, open)
+                            }
                         })
                         .await
                         .ok();

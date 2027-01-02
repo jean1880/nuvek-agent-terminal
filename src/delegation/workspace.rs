@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use agent_core::delegation::authority::WorkspaceScope;
 use agent_core::delegation::{ErrorCode, ToolError, WorkerId};
 use agent_kit::git::{git_raw, QUERY_TIMEOUT_SECS};
+use agent_kit::merge_queue::OwnWorktree;
 use agent_kit::worktree;
 
 /// What `plan_lease` resolved at acceptance.
@@ -107,19 +108,46 @@ pub(crate) fn plan_lease(
     worker: &WorkerId,
     root: Option<&Path>,
 ) -> Result<LeasePlan, ToolError> {
-    let caller = std::fs::canonicalize(caller_tree)
-        .map_err(|e| unsupported(format!("cannot resolve the caller's directory: {e}")))?;
-    let main = worktree::main_toplevel(&caller).map_err(unsupported)?;
+    let caller = resolved(caller_tree)?;
+    let plan = plan_from(&caller, base, worker, root)?;
+    Ok(LeasePlan {
+        dirty_parent: has_changes(&caller),
+        ..plan
+    })
+}
+
+/// Plans the lease of an agent that resolves a merge, without looking at the files of the caller.
+pub(crate) fn plan_merge_lease(
+    caller_tree: &Path,
+    base: &str,
+    worker: &WorkerId,
+) -> Result<LeasePlan, ToolError> {
+    plan_from(&resolved(caller_tree)?, base, worker, None)
+}
+
+fn resolved(caller_tree: &Path) -> Result<PathBuf, ToolError> {
+    std::fs::canonicalize(caller_tree)
+        .map_err(|e| unsupported(format!("cannot resolve the caller's directory: {e}")))
+}
+
+/// Plans a lease from the repository that `caller` is in.
+fn plan_from(
+    caller: &Path,
+    base: &str,
+    worker: &WorkerId,
+    root: Option<&Path>,
+) -> Result<LeasePlan, ToolError> {
+    let main = worktree::main_toplevel(caller).map_err(unsupported)?;
     let source_repo = std::fs::canonicalize(&main)
         .map_err(|e| unsupported(format!("cannot resolve the repository: {e}")))?;
-    let base_commit = worktree::resolve_base(&caller, base)
+    let base_commit = worktree::resolve_base(caller, base)
         .map_err(|e| ToolError::invalid("base", "not_a_commit").with_detail("reason", e))?;
     let branch = lease_branch(worker);
     worktree::check_new_branch(&source_repo, &branch).map_err(unsupported)?;
     let path = worktree::default_path(&source_repo, &branch, root);
     check_location(&source_repo, &path)?;
     Ok(LeasePlan {
-        dirty_parent: has_changes(&caller),
+        dirty_parent: false,
         source_repo,
         base_commit,
         branch,
@@ -139,16 +167,16 @@ pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError>
     })
 }
 
-/// Creates the planned worktree without running a hook or filter of the repository, and proves it.
-pub(crate) fn create_lease_without_hooks(plan: &LeasePlan) -> Result<WorktreeLease, ToolError> {
+/// Creates the planned worktree without running a program of the repository, and proves it.
+pub(crate) fn create_merge_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError> {
     create_lease_by(plan, |plan| {
-        worktree::add_empty(
-            &plan.source_repo,
-            &plan.branch,
-            &plan.path,
-            &plan.base_commit,
-        )?;
-        agent_kit::merge_queue::lay_out(&plan.source_repo, &plan.base_commit, &plan.path)
+        OwnWorktree {
+            main: plan.source_repo.clone(),
+            path: plan.path.clone(),
+            branch: plan.branch.clone(),
+            commit: plan.base_commit.clone(),
+        }
+        .make()
     })
 }
 
@@ -220,6 +248,35 @@ pub(crate) fn cleanup_if_clean(
     lease: &WorktreeLease,
     tab_open_in: bool,
 ) -> Result<Cleanup, String> {
+    cleanup_by(
+        lease,
+        tab_open_in,
+        || worktree::is_clean(&lease.worktree),
+        || worktree::remove(&lease.source_repo, &lease.worktree),
+    )
+}
+
+/// Removes the worktree of a merge's agent as [`cleanup_if_clean`] does, without running a program of the repository.
+pub(crate) fn cleanup_merge_lease(
+    lease: &WorktreeLease,
+    tab_open_in: bool,
+) -> Result<Cleanup, String> {
+    let own = OwnWorktree {
+        main: lease.source_repo.clone(),
+        path: lease.worktree.clone(),
+        branch: lease.branch.clone(),
+        commit: lease.base_commit.clone(),
+    };
+    cleanup_by(lease, tab_open_in, || own.is_untouched(), || own.remove())
+}
+
+/// Removes a worktree with `remove` when it is the lease's still, no tab is in it and `is_clean` holds.
+fn cleanup_by(
+    lease: &WorktreeLease,
+    tab_open_in: bool,
+    is_clean: impl FnOnce() -> Result<bool, String>,
+    remove: impl FnOnce() -> Result<(), String>,
+) -> Result<Cleanup, String> {
     if tab_open_in {
         return Ok(Cleanup::Retained("a tab is open in it".to_owned()));
     }
@@ -229,7 +286,7 @@ pub(crate) fn cleanup_if_clean(
     if let Err(e) = verify_lease(lease) {
         return Ok(Cleanup::Retained(e.message));
     }
-    match worktree::is_clean(&lease.worktree) {
+    match is_clean() {
         Ok(true) => {}
         Ok(false) => {
             return Ok(Cleanup::Retained(
@@ -238,7 +295,7 @@ pub(crate) fn cleanup_if_clean(
         }
         Err(e) => return Ok(Cleanup::Retained(e)),
     }
-    worktree::remove(&lease.source_repo, &lease.worktree)?;
+    remove()?;
     Ok(Cleanup::Removed)
 }
 

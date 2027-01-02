@@ -262,7 +262,7 @@ pub(super) fn sweep(dir: &Path) {
 }
 
 /// Removes a folder however deep it is and whatever permissions tests left in it, following no link.
-fn remove_tree(dir: &Path) -> Result<(), String> {
+pub(super) fn remove_tree(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(found) if found.is_dir() => {}
         Ok(_) => return std::fs::remove_file(dir).map_err(|e| e.to_string()),

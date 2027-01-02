@@ -76,6 +76,15 @@ impl Drop for View {
     }
 }
 
+/// Returns what git said on its output, or as an error why it failed.
+fn answered(out: Output) -> Result<Vec<u8>, String> {
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(failure_message(&out.stderr))
+    }
+}
+
 fn unread(why: std::io::Error) -> String {
     format!("Could not read what is checked out: {why}")
 }
@@ -156,18 +165,8 @@ impl Repo {
         self.run_with(args, clean_env())
     }
 
-    /// Writes the files of `commit` into its new, still empty linked worktree, running no hook or filter.
-    pub fn lay_out(&self, commit: &str, worktree: &Path) -> Result<(), String> {
-        let unread = |e: std::io::Error| format!("Could not read {}: {e}", worktree.display());
-        let link = std::fs::read_to_string(worktree.join(".git")).map_err(unread)?;
-        let admin = Path::new(link.trim().strip_prefix("gitdir: ").unwrap_or_default());
-        let inside = self.git_dir.join("worktrees");
-        if admin.canonicalize().map_err(unread)?.parent() != Some(inside.as_path()) {
-            return Err(format!(
-                "{} is not a worktree of this repository",
-                worktree.display()
-            ));
-        }
+    /// Runs git as [`Self::run`] does, but on the files of a linked worktree whose settings folder is `admin`.
+    pub fn ask_in(&self, worktree: &Path, admin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut env = clean_env();
         for (name, at) in [
             ("GIT_DIR", self.view.0.as_path()),
@@ -177,26 +176,17 @@ impl Repo {
         ] {
             env.push(pair(name, &at.to_string_lossy()));
         }
-        let out = run(
-            worktree,
-            &["read-tree", "--reset", "-u", commit],
-            &env,
-            LAY_OUT_SECS,
-        )?;
-        out.status
-            .success()
-            .then_some(())
-            .ok_or_else(|| failure_message(&out.stderr))
+        answered(run(worktree, args, &env, LAY_OUT_SECS)?)
+    }
+
+    /// Returns the folder that holds the settings folders of linked worktrees.
+    pub fn worktrees(&self) -> PathBuf {
+        self.git_dir.join("worktrees")
     }
 
     /// Runs git as [`Self::run`] does and returns its output, failing when git does.
     pub fn ask(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let out = self.run(args)?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(failure_message(&out.stderr))
-        }
+        answered(self.run(args)?)
     }
 
     /// Looks something up in the repository's settings file, which git reads as plain data.

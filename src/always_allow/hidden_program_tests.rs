@@ -228,6 +228,7 @@ impl Place {
             }),
             child_mcp: Rc::default(),
             sandboxed: None,
+            files_only: false,
             sandbox_live: Rc::new(|| false),
             claude_sandbox_broken: Rc::new(|| false),
         })

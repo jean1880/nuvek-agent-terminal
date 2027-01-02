@@ -30,10 +30,11 @@ pub struct Ask {
     pub task: String,
 }
 
-/// How an agent's work ended.
+/// How an agent's work ended, if it began.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Worked(PathBuf),
+    NotStarted(String),
     GaveUp(String),
     Cancelled,
 }
@@ -81,11 +82,6 @@ enum Sides {
 /// Writes the lines of a text as a quotation.
 fn quoted(text: &str) -> String {
     text.lines().map(|line| format!("> {line}\n")).collect()
-}
-
-/// Lays a commit's files out in its new linked worktree without running any hook or filter.
-pub fn lay_out(main: &Path, commit: &str, worktree: &Path) -> Result<(), String> {
-    Repo::open(main)?.lay_out(commit, worktree)
 }
 
 impl<S: QueueStore> Runner<'_, S> {
@@ -160,7 +156,7 @@ impl<S: QueueStore> Runner<'_, S> {
         self.aside(at.entry, state, at.before, exit_code, output)
     }
 
-    /// Runs failed tests again, and asks an agent when only both sides together fail.
+    /// Runs failed tests again, then each side's alone, and asks an agent when only both together fail.
     pub(super) fn after_failed_tests(
         &self,
         at: Place<'_>,
@@ -170,7 +166,7 @@ impl<S: QueueStore> Runner<'_, S> {
         if self.resolving(at.queue).is_none() {
             return self.give_up(at, trouble);
         }
-        if at.entry.resolution.tries > 0 {
+        if at.entry.resolution.working {
             return self.resolve(at, trouble);
         }
         let trouble = match self.trial(at, merge)? {
@@ -248,7 +244,7 @@ impl<S: QueueStore> Runner<'_, S> {
             return self.give_up(at, trouble);
         };
         if at.entry.resolution.working {
-            let why = "The app stopped while the agent was at work.".to_owned();
+            let why = "The try was cut short before the agent's answer was read.".to_owned();
             return self.refuse(at, why, None);
         }
         if self.cancel.load(Ordering::Relaxed) {
@@ -284,6 +280,11 @@ impl<S: QueueStore> Runner<'_, S> {
         };
         let worktree = match resolver.ask(&ask, self.cancel)? {
             Reply::Worked(worktree) => worktree,
+            Reply::NotStarted(why) => {
+                self.store
+                    .run("take back a try", move |s| s.take_back_resolution(id, &why))?;
+                return self.give_up(at, trouble);
+            }
             Reply::GaveUp(why) => return self.refuse(at, why, None),
             Reply::Cancelled => {
                 let why = "The queue was stopped while the agent was at work.".to_owned();
@@ -381,7 +382,8 @@ impl<S: QueueStore> Runner<'_, S> {
              - Change only files that one of the two sides changed.\n\
              - Keep every test of both sides word for word. Where both added tests at one place, \
              keep those of {into} first, then those of {branch}. Add no test and no setting that \
-             leaves one out.\n\
+             leaves one out. In Rust files, write no attribute that neither side has, and leave \
+             each test and each `mod` line in the module it is in.\n\
              - Leave no conflict mark behind.\n\
              The app checks this itself and then runs all tests. If the two cannot both be kept, \
              change nothing and say why.\n\n\

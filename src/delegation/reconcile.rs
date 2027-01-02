@@ -14,6 +14,13 @@ fn stored_capabilities(
     }
 }
 
+/// Returns whether a child's launch record limits it to reading and changing files.
+fn stored_for_merge(launch: &serde_json::Value) -> bool {
+    launch
+        .get("for_merge")
+        .is_some_and(|v| v.as_bool().unwrap_or(true))
+}
+
 pub(super) async fn startup(services: &AppServices) -> Result<(), ToolError> {
     services
         .durable("reconcile delegation startup", |s| {
@@ -92,6 +99,7 @@ impl Supervisor {
                     root: cwd.to_string_lossy().into_owned(),
                 });
             let capabilities = stored_capabilities(&launch);
+            let for_merge = stored_for_merge(&launch);
             let env = (self.services.resolve)(&profile).map(|r| r.env);
             let sandboxed = super::child::sandboxed_for(
                 (self.services.sandboxed_commands)(),
@@ -101,7 +109,8 @@ impl Supervisor {
                 capabilities.as_deref(),
                 Some(profile.args.as_slice()),
                 env.as_ref(),
-            );
+            )
+            .filter(|_| !for_merge);
             let spec = super::child::ChildSpec {
                 sandboxed,
                 sandbox_since: super::authority::sandbox_withdrawals(),
@@ -127,6 +136,7 @@ impl Supervisor {
                 provider: provider.as_ref().map(|p| p.id.clone()).unwrap_or_default(),
                 resume: provider.and_then(|p| p.native_id),
                 lease,
+                for_merge,
             };
             let mut state = self.state.borrow_mut();
             if let Some(w) = state.workers.get_mut(&worker) {
@@ -143,9 +153,22 @@ impl Supervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::stored_capabilities;
+    use super::{stored_capabilities, stored_for_merge};
     use agent_core::delegation::authority::Capability;
     use serde_json::json;
+
+    #[test]
+    fn a_limit_to_files_is_restored_and_one_that_cannot_be_read_holds() {
+        for limited in [json!(true), json!("no"), json!(0), json!(null)] {
+            assert!(
+                stored_for_merge(&json!({ "for_merge": limited })),
+                "{limited}"
+            );
+        }
+        for free in [json!({}), json!({"for_merge": false})] {
+            assert!(!stored_for_merge(&free), "{free}");
+        }
+    }
 
     #[test]
     fn a_restored_declaration_never_widens() {

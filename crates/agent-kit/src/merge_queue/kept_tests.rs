@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use super::rust_items::{makes_a_test, Items};
+
 const TEST_FOLDERS: [&str; 10] = [
     "test",
     "tests",
@@ -16,7 +18,7 @@ const TEST_STEMS: [&str; 3] = ["test", "tests", "conftest"];
 const TEST_ENDINGS: [&str; 10] = [
     "_test", "_tests", "-test", "-tests", ".test", ".tests", "_spec", "-spec", ".spec", ".cy",
 ];
-const HIDES_RUST_TESTS: [&str; 6] = ["#[cfg", "cfg!", "#![", "/*", "*/", "macro_rules!"];
+const HIDES_RUST_TESTS: [&str; 4] = ["cfg!", "/*", "*/", "macro_rules!"];
 const RAW_TEXT_STARTS: [&str; 2] = ["r\"", "r#"];
 
 /// A line of a file, and whether it stands where both sides changed the same lines.
@@ -55,16 +57,6 @@ fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// Returns whether a line is a Rust attribute that makes what follows it a test.
-fn marks_a_test(line: &str) -> bool {
-    let line = line.trim_start();
-    line.starts_with("#[")
-        && !line.contains("not(test")
-        && line
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .any(|word| matches!(word, "test" | "rstest" | "proptest" | "test_case"))
-}
-
 /// Returns for each line whether it belongs to a test.
 fn marked(path: &str, lines: &[Line<'_>]) -> Vec<bool> {
     if is_test_file(path) {
@@ -76,7 +68,7 @@ fn marked(path: &str, lines: &[Line<'_>]) -> Vec<bool> {
     }
     let mut at = 0;
     while at < lines.len() {
-        if !marks_a_test(lines[at].text) {
+        if !makes_a_test(lines[at].text.trim_start()) {
             at += 1;
             continue;
         }
@@ -124,20 +116,13 @@ pub(super) fn plain(text: &str) -> Vec<Line<'_>> {
         .collect()
 }
 
-/// Returns the Rust modules a file brings into the build from other files.
-pub(super) fn modules(path: &str, text: &str) -> Vec<String> {
-    if !is_rust(path) {
-        return Vec::new();
+/// Returns what a Rust file holds that decides which tests are built, and nothing of any other file.
+pub(super) fn items(path: &str, text: &str) -> Items {
+    if is_rust(path) {
+        Items::of(text)
+    } else {
+        Items::default()
     }
-    text.lines()
-        .filter_map(|line| {
-            let words: Vec<&str> = line.trim().strip_suffix(';')?.split_whitespace().collect();
-            match words[..] {
-                [.., "mod", name] if !line.trim_start().starts_with("//") => Some(name.to_owned()),
-                _ => None,
-            }
-        })
-        .collect()
 }
 
 /// Returns whether a line starts a raw string, which can swallow the lines after it.
@@ -279,14 +264,13 @@ fn after() {}
 
     #[test]
     fn a_new_line_that_could_hide_a_test_is_found_and_a_known_one_is_not() {
-        let hidden = FILE.replace("use a::b;", "use a::b;\n#[cfg(any())]");
-        assert_eq!(hiding_line("a.rs", FILE, &hidden), Some("#[cfg(any())]"));
+        let hidden = FILE.replace("use a::b;", "use a::b;\n/* x");
+        assert_eq!(hiding_line("a.rs", FILE, &hidden), Some("/* x"));
         assert_eq!(hiding_line("a.rs", &hidden, &hidden), None);
         assert_eq!(hiding_line("a.py", FILE, &hidden), None);
         let raw = "const X: &str = r#\"\nlet why = \"an error\";\n";
         assert_eq!(hiding_line("a.rs", "", raw), raw.lines().next());
         assert_eq!(hiding_line("a.rs", raw.lines().next().unwrap(), raw), None);
-        let list = "mod a;\npub(crate) mod b;\n// mod c;\nmod d { }\n";
-        assert_eq!(modules("lib.rs", list), ["a", "b"]);
+        assert_eq!(items("a.py", FILE), Items::default());
     }
 }

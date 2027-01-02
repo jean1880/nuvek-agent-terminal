@@ -2,8 +2,10 @@ mod answer;
 mod claim;
 mod confine;
 mod kept_tests;
+mod own_worktree;
 mod repo;
 mod resolve;
+mod rust_items;
 mod scratch;
 #[cfg(test)]
 mod tests;
@@ -14,8 +16,9 @@ use std::time::{Duration, Instant};
 
 pub use confine::Sandbox;
 use confine::{check_readable, secret_folders, View};
+pub use own_worktree::OwnWorktree;
 use repo::{NotMoved, Repo};
-pub use resolve::{lay_out, Ask, Reply, Resolver, RESOLVE_TIME, RESOLVE_TRIES};
+pub use resolve::{Ask, Reply, Resolver, RESOLVE_TIME, RESOLVE_TRIES};
 use resolve::{Place, Trouble};
 use scratch::{clear, sweep, Made, Scratch};
 

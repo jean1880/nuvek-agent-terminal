@@ -28,9 +28,14 @@ enum Work {
     Over,
 }
 
-/// Returns whether a profile's agent can resolve a merge: it must read files without running a command.
+/// Returns whether an agent can be started with no tool but those for files, each call judged by the app.
+pub(super) fn keeps_to_files(driver: Driver) -> bool {
+    driver == Driver::Claude
+}
+
+/// Returns whether a profile's agent can resolve a merge.
 pub(crate) fn can_resolve(profile: &Profile) -> bool {
-    opted_in(profile) && profile_driver(profile).is_some_and(|d| d != Driver::Codex)
+    opted_in(profile) && profile_driver(profile).is_some_and(keeps_to_files)
 }
 
 impl Supervisor {
@@ -57,7 +62,7 @@ impl Supervisor {
             Err(_) if closing() => return Err(CLOSING.to_owned()),
             Err(e) => {
                 let why = format!("The agent could not be started: {}.", e.message);
-                return Ok(Reply::GaveUp(why));
+                return Ok(Reply::NotStarted(why));
             }
         };
         let began = Instant::now();
@@ -81,7 +86,15 @@ impl Supervisor {
                     }
                     break Reply::GaveUp("The agent has no worktree.".to_owned());
                 }
-                Work::Over => break Reply::GaveUp(self.why_it_ended(&worker, run).await),
+                Work::Over => {
+                    let started = self.was_ready(&worker);
+                    let why = self.why_it_ended(&worker, run).await;
+                    break if started {
+                        Reply::GaveUp(format!("The agent ended without an answer{why}"))
+                    } else {
+                        Reply::NotStarted(format!("The agent could not be started{why}"))
+                    };
+                }
                 Work::Asks if asks.get_or_insert_with(Instant::now).elapsed() >= ASKS_FOR => {
                     let why = "The agent asked for something only you can answer or allow, so it \
                                was stopped.";
@@ -143,7 +156,13 @@ impl Supervisor {
         }
     }
 
-    /// Returns why an agent's work ended without an answer, as the store tells it.
+    /// Returns whether an agent passed its startup check, after which it gets its task.
+    fn was_ready(&self, worker: &WorkerId) -> bool {
+        let state = self.state.borrow();
+        state.workers.get(worker).is_some_and(|w| w.readback.ready)
+    }
+
+    /// Returns the end of a sentence with the reason the store has for an agent's end.
     async fn why_it_ended(&self, worker: &WorkerId, run: Option<String>) -> String {
         let id = worker.to_string();
         let said = self
@@ -158,8 +177,8 @@ impl Supervisor {
             })
             .await;
         match said {
-            Ok(Some(why)) => format!("The agent ended without an answer: {why}"),
-            _ => "The agent ended without an answer.".to_owned(),
+            Ok(Some(why)) => format!(": {why}"),
+            _ => ".".to_owned(),
         }
     }
 
@@ -173,7 +192,12 @@ impl Supervisor {
         let profile = (self.services.profiles)()
             .into_iter()
             .find(|p| p.id == ask.profile && can_resolve(p))
-            .ok_or_else(|| unavailable("the chosen agent is not available for delegation"))?;
+            .ok_or_else(|| {
+                unavailable(
+                    "the agent chosen for this queue can no longer be used for this, which is \
+                     the same as Off; choose another in the queue's settings",
+                )
+            })?;
         let driver =
             profile_driver(&profile).ok_or_else(|| unavailable("the profile has no agent"))?;
         let profile_id = ProfileId::parse(&profile.id).map_err(invalid)?;
@@ -199,13 +223,7 @@ impl Supervisor {
             ))
             .map_err(invalid)?,
         };
-        let receipt = self
-            .spawn_worker_in(
-                &caller,
-                request,
-                super::workspace::create_lease_without_hooks,
-            )
-            .await?;
+        let receipt = self.spawn_worker_as(&caller, request, true).await?;
         let worker = receipt["worker_id"]
             .as_str()
             .and_then(|id| WorkerId::parse(id).ok())

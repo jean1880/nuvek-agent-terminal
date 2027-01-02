@@ -38,7 +38,8 @@ pub(super) fn is_claim(dir: &Path) -> bool {
     holds(MARK, MARKED) && holds("gitdir", &own_place(dir))
 }
 
-fn write_through(file: &Path, body: &str) -> std::io::Result<()> {
+/// Writes a new file whose content is on the disk when this returns.
+pub(super) fn write_through(file: &Path, body: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create_new(file)?;
     file.write_all(body.as_bytes())?;

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::kept_tests::{difference, hiding_line, modules, plain, tests_in, Line};
+use super::kept_tests::{difference, hiding_line, is_test_file, items, plain, tests_in, Line};
+use super::rust_items::Items;
 use super::scratch::{pair, said, text, Scratch};
 use crate::git::failure_message;
 
@@ -24,7 +25,7 @@ pub(super) struct Start {
 #[derive(Debug, Default)]
 struct Kept {
     tests: Vec<String>,
-    modules: Vec<String>,
+    items: Items,
     marked: bool,
 }
 
@@ -85,15 +86,6 @@ fn with_both_sides<'a>(marked: &'a str, before: &str, tip: &str) -> Option<Vec<L
         out.extend(sides.map(|text| Line { text, clash }));
     }
     Some(out)
-}
-
-/// Merges what three versions of a file list, as git merges lines that do not conflict.
-fn merged_list(base: &[String], ours: &[String], theirs: &[String]) -> Vec<String> {
-    let all: BTreeSet<&String> = ours.iter().chain(theirs).collect();
-    all.into_iter()
-        .filter(|name| !base.contains(name) || (ours.contains(name) && theirs.contains(name)))
-        .cloned()
-        .collect()
 }
 
 /// Cuts a text at a line near `most` bytes, and says so.
@@ -237,7 +229,7 @@ impl Scratch<'_> {
                 },
                 None => String::new(),
             };
-            lists.push(modules(path, &text));
+            lists.push(items(path, &text));
         }
         let marked = self.file(tree, path)?.unwrap_or_default();
         let Some(lines) = with_both_sides(&marked, before, tip) else {
@@ -250,7 +242,7 @@ impl Scratch<'_> {
         Ok(match tests_in(path, &lines) {
             Some(tests) if whole || tests.is_empty() => Ok(Kept {
                 tests: tests.into_iter().map(str::to_owned).collect(),
-                modules: merged_list(&lists[0], &lists[1], &lists[2]),
+                items: Items::merged(&lists[0], &lists[1], &lists[2]),
                 marked: lines.len() != marked.lines().count(),
             }),
             _ => Err(format!(
@@ -344,6 +336,11 @@ impl Scratch<'_> {
                 continue;
             }
             let was = self.file(&start.commit, path)?;
+            if file.new_mode == GONE && is_test_file(path) && !start.kept.contains_key(path) {
+                refuse(format!("It deleted {path}, a file of the tests."));
+                with_tests.push(path.clone());
+                continue;
+            }
             let now = match self.file(tree, path)? {
                 None if file.new_mode != GONE => {
                     refuse(format!("{path} is no longer a text file."));
@@ -354,7 +351,7 @@ impl Scratch<'_> {
             let was = was.unwrap_or_default();
             let clean = || Kept {
                 tests: owned(tests_in(path, &plain(&was))),
-                modules: modules(path, &was),
+                items: items(path, &was),
                 marked: false,
             };
             let made;
@@ -388,11 +385,8 @@ impl Scratch<'_> {
             if let Some(reason) = difference(path, &old, &new) {
                 refuse(reason);
             }
-            let listed = modules(path, &now);
-            if let Some(gone) = kept.modules.iter().find(|name| !listed.contains(name)) {
-                refuse(format!(
-                    "It took the module {gone} out of {path}, and its tests with it."
-                ));
+            if let Some(reason) = kept.items.hidden_by(&items(path, &now)) {
+                refuse(format!("In {path}: {reason}"));
             }
             if let Some(line) = hiding_line(path, &was, &now) {
                 refuse(format!(
@@ -486,13 +480,6 @@ mod tests {
         let unclear = text.replacen("ours", "ours\n=======", 1);
         assert_eq!(with_both_sides(&unclear, "aaa", "bbb"), None);
         assert_eq!(with_both_sides(text, "ccc", "bbb").unwrap().len(), 15);
-    }
-
-    #[test]
-    fn a_module_either_side_added_stays_and_one_a_side_removed_goes() {
-        let list = |names: &str| names.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        let merged = merged_list(&list("a b"), &list("a b c"), &list("a d"));
-        assert_eq!(merged, list("a c d"));
     }
 
     #[test]

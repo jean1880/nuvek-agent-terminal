@@ -193,21 +193,6 @@ pub fn base_branch(repo: &Path, start: &str) -> Option<String> {
 
 /// Creates `branch` at `base`.
 pub fn add(main_toplevel: &Path, branch: &str, path: &Path, base: &str) -> Result<(), String> {
-    add_with(main_toplevel, branch, path, base, &[])
-}
-
-/// Creates `branch` at `base` in a worktree without files, which runs no hook of a commit.
-pub fn add_empty(main: &Path, branch: &str, path: &Path, base: &str) -> Result<(), String> {
-    add_with(main, branch, path, base, &["--no-checkout"])
-}
-
-fn add_with(
-    main_toplevel: &Path,
-    branch: &str,
-    path: &Path,
-    base: &str,
-    flags: &[&str],
-) -> Result<(), String> {
     if path.exists() {
         return Err(format!("{} already exists", path.display()));
     }
@@ -216,10 +201,8 @@ fn add_with(
             .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
     }
     let path_arg = path.as_os_str().to_os_string();
-    let args: Vec<std::ffi::OsString> = ["worktree", "add"]
+    let args: Vec<std::ffi::OsString> = ["worktree", "add", "-b", branch.trim(), "--"]
         .iter()
-        .chain(flags)
-        .chain(&["-b", branch.trim(), "--"])
         .map(std::ffi::OsString::from)
         .chain([path_arg, base.into()])
         .collect();
@@ -515,7 +498,17 @@ pub fn remove(main_toplevel: &Path, path: &Path) -> Result<(), String> {
         "--".into(),
         path.as_os_str().to_os_string(),
     ];
-    git_raw(main_toplevel, args, &[], WORKTREE_TIMEOUT_SECS)
+    let settings = crate::git::settings_in(path);
+    let quiet = if settings.is_empty() {
+        Vec::new()
+    } else {
+        crate::merge::config_env(&settings)
+    };
+    let env: Vec<(&str, &std::ffi::OsStr)> = quiet
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_ref()))
+        .collect();
+    git_raw(main_toplevel, args, &env, WORKTREE_TIMEOUT_SECS)
         .map(|_| ())
         .map_err(with_prune_hint)
 }

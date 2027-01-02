@@ -73,8 +73,13 @@ impl Resolver for Scripted<'_> {
     fn ask(&self, ask: &Ask, _cancel: &AtomicBool) -> Result<Reply, String> {
         let name = format!("agent-{}-{}", ask.entry, ask.attempt);
         let worktree = self.f.root.join(&name);
-        crate::worktree::add_empty(&ask.repo, &name, &worktree, &ask.start)?;
-        lay_out(&ask.repo, &ask.start, &worktree)?;
+        OwnWorktree {
+            main: ask.repo.clone(),
+            path: worktree.clone(),
+            branch: name,
+            commit: ask.start.clone(),
+        }
+        .make()?;
         self.started
             .borrow_mut()
             .push(sh(&worktree, &["status", "--porcelain"]));
@@ -198,8 +203,24 @@ fn an_answer_that_weakens_a_test_or_strays_is_refused_and_tries_end() {
             "#[ignore]",
         ),
         (side("one", 30), "removed or changed"),
-        (both().replace("mod two;\n", ""), "took the module two"),
-        (hidden, "could hide tests"),
+        (both().replace("mod two;\n", ""), "stands: mod two"),
+        (
+            both().replace("mod two;", "#[path = \"gone.rs\"]\n\nmod two;"),
+            "#[path=\"gone.rs\"]",
+        ),
+        (hidden, "neither side has there: #[cfg(any())]"),
+        (
+            both().replace("#[cfg(test)]", "#[ cfg(any())]\n#[cfg(test)]"),
+            "neither side",
+        ),
+        (
+            both().replace("#[cfg(test)]", "# [cfg(any())]\n// x\n#[cfg(test)]"),
+            "neither side",
+        ),
+        (
+            both().replace("mod shared;", "# ! [cfg(any())]\nmod shared;"),
+            "#![cfg(any())]",
+        ),
         (
             both().replace("    30\n", "    30\n>>>>>>> TIP\n"),
             "left a conflict",
@@ -404,8 +425,245 @@ fn an_app_stopped_in_every_try_sets_the_branch_aside_and_a_fault_leaves_it_waiti
     assert_eq!(agent.run(), Ok(RunEnd::Empty));
     let entry = f.entry(2);
     assert_eq!(entry.state, MergeState::Conflict);
-    assert!(entry.resolution.note.contains("The app stopped"));
+    assert!(entry.resolution.note.contains("cut short"));
     assert_eq!(agent.times(), 0);
+}
+
+/// A queue of two branches that merge cleanly but fail `command` together.
+fn failing_together(command: &str) -> Option<Fixture> {
+    let mut f = fixture(command)?;
+    f.queue.settings.resolver = Some("agent".into());
+    f.store.save_merge_queue(&f.queue.settings).unwrap();
+    f.branch("one", &[("one.txt", "1\n")]);
+    f.branch("two", &[("two.txt", "2\n")]);
+    f.join("one");
+    f.join("two");
+    Some(f)
+}
+
+#[test]
+fn failed_tests_run_twice_before_every_try_not_only_the_first() {
+    let Some(f) = failing_together(
+        "if test -e one.txt && test -e two.txt; then
+             echo x >> ../../runs; test $(wc -l < ../../runs) -ge 4; fi",
+    ) else {
+        return;
+    };
+    let work = |_: &Path| Reply::GaveUp("no idea".into());
+    let agent = Scripted::new(&f, &work);
+    assert_eq!(agent.run(), Ok(RunEnd::Empty));
+    assert_eq!(f.entry(2).state, MergeState::Merged, "{:?}", f.entry(2));
+    assert_eq!(agent.times(), 1);
+}
+
+#[test]
+fn a_side_that_fails_alone_by_the_second_try_is_named_and_no_agent_asked() {
+    let Some(f) =
+        failing_together("if test -e two.txt; then test ! -e one.txt && test ! -e ../../later; fi")
+    else {
+        return;
+    };
+    let work = |_: &Path| {
+        fs::write(f.root.join("scratch/later"), "").unwrap();
+        Reply::GaveUp("no idea".into())
+    };
+    let agent = Scripted::new(&f, &work);
+    assert_eq!(agent.run(), Ok(RunEnd::Empty));
+    let entry = f.entry(2);
+    assert_eq!(entry.state, MergeState::TestsFailed);
+    assert!(entry.resolution.note.contains("on two alone"), "{entry:?}");
+    assert_eq!(agent.times(), 1);
+}
+
+#[test]
+fn an_agent_that_never_started_costs_no_try_and_is_not_asked_again() {
+    let Some(f) = conflicted("true") else { return };
+    let work = |_: &Path| Reply::NotStarted("There is no such agent.".into());
+    let agent = Scripted::new(&f, &work);
+    assert_eq!(agent.run(), Ok(RunEnd::Empty));
+    let entry = f.entry(2);
+    assert_eq!(entry.state, MergeState::Conflict);
+    assert_eq!((agent.times(), entry.resolution.tries), (1, 0));
+    assert!(entry.resolution.note.contains("no such agent"));
+}
+
+#[test]
+fn a_test_file_that_is_no_text_may_not_be_deleted() {
+    let Some(mut f) = fixture("true") else {
+        return;
+    };
+    fs::create_dir(f.main.join("tests")).unwrap();
+    fs::write(f.main.join("tests/image.bin"), [0xff, 0]).unwrap();
+    sh(&f.main, &["add", "tests"]);
+    sh(&f.main, &["commit", "-q", "-m", "base"]);
+    sh(&f.main, &["branch", "-f", "sprint", "main"]);
+    f.queue.settings.resolver = Some("agent".into());
+    f.store.save_merge_queue(&f.queue.settings).unwrap();
+    f.branch("one", &[("a.txt", "1\n")]);
+    let wt = f.root.join("wt-two");
+    f.branch("two", &[("a.txt", "2\n")]);
+    sh(
+        &f.main,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "two"],
+    );
+    fs::write(wt.join("tests/image.bin"), [0xff, 1]).unwrap();
+    sh(&wt, &["commit", "-q", "-a", "-m", "image"]);
+    f.join("one");
+    f.join("two");
+    let work = |dir: &Path| {
+        fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
+        fs::remove_file(dir.join("tests/image.bin")).unwrap();
+        Reply::Worked(dir.to_path_buf())
+    };
+    let agent = Scripted::new(&f, &work);
+    assert_eq!(agent.run(), Ok(RunEnd::Empty));
+    let entry = f.entry(2);
+    assert_eq!(entry.state, MergeState::Conflict);
+    let note = &entry.resolution.note;
+    assert!(note.contains("deleted tests/image.bin"), "{note}");
+}
+
+/// Commits programs that leave a mark when they run, and sets git to run each from a checkout.
+fn plant_programs(f: &Fixture, mark: &Path) {
+    let program = format!("#!/bin/sh\necho \"$0\" >> '{}'\ncat\n", mark.display());
+    let hooks = [
+        "tools/run",
+        "tools/post-checkout",
+        "tools/reference-transaction",
+        "tools/post-index-change",
+    ];
+    let mut files = vec![
+        (".gitattributes", "*.dat filter=evil\n"),
+        ("data.dat", "raw\n"),
+    ];
+    files.extend(hooks.map(|hook| (hook, program.as_str())));
+    f.branch("evil", &files);
+    sh(&f.main, &["checkout", "-q", "evil"]);
+    configure_hooks(&f.main, mark);
+    let filter = format!("'{}'", f.main.join("tools/run").display());
+    for (key, value) in [
+        ("core.hooksPath", "tools"),
+        ("core.fsmonitor", "tools/run"),
+        ("filter.evil.smudge", filter.as_str()),
+        ("filter.evil.clean", filter.as_str()),
+    ] {
+        sh(&f.main, &["config", key, value]);
+    }
+    let _ = fs::remove_file(mark);
+}
+
+#[test]
+fn no_program_of_the_repository_runs_for_the_changes_of_an_agents_worktree() {
+    use crate::diff::DiffBase;
+    use crate::git::{
+        take_worktree_baseline, take_worktree_snapshot, worktree_changes, worktree_diff,
+        DiffOutcome,
+    };
+    let Some(f) = fixture("true") else { return };
+    let mark = f.root.join("ran");
+    plant_programs(&f, &mark);
+    let commit = f.tip("evil");
+    let own = OwnWorktree {
+        main: f.main.clone(),
+        path: f.root.join("looked-at"),
+        branch: "agents/looked-at".into(),
+        commit: commit.clone(),
+    };
+    let _ = fs::remove_file(&mark);
+    own.make().unwrap();
+    let look = |dir: &Path| {
+        fs::write(dir.join("data.dat"), "other\n").unwrap();
+        fs::write(dir.join("new.dat"), "new\n").unwrap();
+        for base in DiffBase::ALL {
+            let diff = worktree_diff(dir, base, Some(&commit), None).unwrap();
+            if let DiffOutcome::Ready(diff) = diff {
+                let paths: Vec<&str> = diff.stats.iter().map(|s| s.path.as_str()).collect();
+                for path in ["data.dat", "new.dat"] {
+                    assert!(paths.contains(&path), "{base:?}: {paths:?}");
+                }
+                assert!(diff.text.contains("+other"), "{}", diff.text);
+            }
+        }
+        take_worktree_baseline(dir).unwrap().unwrap();
+        take_worktree_snapshot(dir).unwrap().unwrap();
+        let changed = worktree_changes(dir, &commit).unwrap().unwrap();
+        assert_eq!(changed.len(), 2);
+        assert_eq!(crate::worktree::is_clean(dir), Ok(false));
+    };
+    look(&own.path);
+    assert!(!mark.exists(), "{}", fs::read_to_string(&mark).unwrap());
+    fs::write(own.path.join("data.dat"), "raw\n").unwrap();
+    fs::remove_file(own.path.join("new.dat")).unwrap();
+    assert_eq!(crate::worktree::is_clean(&own.path), Ok(true));
+    assert_eq!(crate::worktree::remove(&f.main, &own.path), Ok(()));
+    assert!(!own.path.exists());
+    assert!(!mark.exists(), "{}", fs::read_to_string(&mark).unwrap());
+
+    let plain = f.root.join("plain");
+    let at = plain.to_str().unwrap();
+    sh(&f.main, &["worktree", "add", "-q", "--detach", at, "evil"]);
+    let _ = fs::remove_file(&mark);
+    look(&plain);
+    let ran = fs::read_to_string(&mark).unwrap();
+    for program in ["post-index-change", "tools/run"] {
+        assert!(ran.contains(program), "{program} works elsewhere: {ran}");
+    }
+}
+
+#[test]
+fn no_program_of_the_repository_runs_for_an_agents_worktree() {
+    let Some(f) = fixture("true") else { return };
+    let mark = f.root.join("ran");
+    plant_programs(&f, &mark);
+    let own = |name: &str| OwnWorktree {
+        main: f.main.clone(),
+        path: f.root.join(name),
+        branch: format!("agents/{name}"),
+        commit: f.tip("evil"),
+    };
+    let (made, commit) = (own("made"), f.tip("evil"));
+    let _ = fs::remove_file(&mark);
+    assert_eq!(made.make(), Ok(()));
+    assert_eq!(
+        fs::read_to_string(made.path.join("data.dat")).unwrap(),
+        "raw\n"
+    );
+    assert_eq!(made.is_untouched(), Ok(true));
+    fs::write(made.path.join("data.dat"), "other\n").unwrap();
+    assert_eq!(made.is_untouched(), Ok(false));
+    fs::write(made.path.join("new"), "").unwrap();
+    assert!(made.make().is_err(), "its place is taken");
+    assert!(made.path.join("new").exists(), "what was there stays");
+    assert!(!mark.exists(), "{}", fs::read_to_string(&mark).unwrap());
+
+    let listed = sh(&f.main, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains("branch refs/heads/agents/made"), "{listed}");
+    assert_eq!(sh(&made.path, &["rev-parse", "HEAD"]), commit);
+    let _ = fs::remove_file(&mark);
+    assert_eq!(made.remove(), Ok(()));
+    assert!(!made.path.exists() && !mark.exists());
+    assert!(!sh(&f.main, &["worktree", "list"]).contains("made"));
+    assert_eq!(f.tip("agents/made"), commit);
+    let broken = OwnWorktree {
+        commit: "0123456789012345678901234567890123456789".into(),
+        ..own("broken")
+    };
+    assert!(broken.make().is_err());
+    assert!(!broken.path.exists());
+
+    let plain = f.root.join("plain");
+    let added = std::process::Command::new("git")
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&plain)
+        .arg("evil")
+        .current_dir(&f.main)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status();
+    assert!(added.unwrap().success());
+    let ran = fs::read_to_string(&mark).unwrap();
+    assert!(ran.contains("reference-transaction"), "{ran}");
+    assert!(ran.contains("tools/run"), "{ran}");
 }
 
 impl Fixture {

@@ -3730,7 +3730,7 @@ impl Supervisor {
             };
             self.settled_epoch_for(worker, before).await?
         };
-        let (driver, role, task_mode, sandboxed, worker_dir, repo_root) = {
+        let (driver, role, task_mode, sandboxed, files_only, worker_dir, repo_root) = {
             let state = self.state.borrow();
             let w = state
                 .workers
@@ -3753,6 +3753,7 @@ impl Supervisor {
                 },
                 w.row.task_mode_kind(),
                 spec.and_then(|spec| spec.sandboxed),
+                spec.is_some_and(|spec| spec.for_merge),
                 worker_dir,
                 repo_root,
             )
@@ -3778,6 +3779,7 @@ impl Supervisor {
                 if role == Role::Child
                     && driver == Driver::Claude
                     && profile.share_mcp_with_workers
+                    && !files_only
                     && inherits_mcp =>
             {
                 let env = (self.services.resolve)(profile)
@@ -3811,6 +3813,7 @@ impl Supervisor {
             inherit_mcp,
             mcp_folder,
             sandboxed: sandboxed.filter(|_| role == Role::Child && driver == Driver::Claude),
+            files_only,
         };
         if !opted_in(profile) {
             return Err(error(

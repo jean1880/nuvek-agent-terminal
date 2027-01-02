@@ -16,10 +16,6 @@ use agent_core::delegation::wire::*;
 use agent_core::delegation::{AuthorityEpoch, ErrorCode, ProcessGeneration, ToolError, WorkerId};
 use agent_kit::store::delegation_typed::*;
 
-/// Makes the worktree of a planned lease.
-pub(super) type MakeLease =
-    fn(&super::workspace::LeasePlan) -> Result<super::workspace::WorktreeLease, ToolError>;
-
 #[derive(Clone)]
 pub(super) struct ChildSpec {
     pub worker: WorkerId,
@@ -38,6 +34,7 @@ pub(super) struct ChildSpec {
     pub provider: String,
     pub lease: Option<super::workspace::WorktreeLease>,
     pub resume: Option<String>,
+    pub for_merge: bool,
     pub sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
     pub sandbox_since: u64,
 }
@@ -197,7 +194,11 @@ impl Supervisor {
             }
         }
         self.narrow_sandbox(&mut spec);
-        let child_mcp = snapshot_child_mcp(spec.driver, &spec.profile)?;
+        let child_mcp = if spec.for_merge {
+            Default::default()
+        } else {
+            snapshot_child_mcp(spec.driver, &spec.profile)?
+        };
         if spec.provider.is_empty() {
             let thread = spec.thread.clone();
             let driver = spec.driver;
@@ -233,7 +234,8 @@ impl Supervisor {
                 .with_capabilities(spec.capabilities.clone())
                 .with_child_mcp(staged_mcp)
                 .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
-                .with_sandboxed(spec.sandboxed);
+                .with_sandboxed(spec.sandboxed)
+                .with_files_only(spec.for_merge);
             Ok(())
         };
         let session = if let Some(session) = session {
@@ -308,17 +310,27 @@ impl Supervisor {
         caller: &WorkerId,
         r: SpawnRequest,
     ) -> Result<serde_json::Value, ToolError> {
-        self.spawn_worker_in(caller, r, super::workspace::create_lease)
-            .await
+        self.spawn_worker_as(caller, r, false).await
     }
 
-    /// Starts a worker, whose worktree, when it gets one, `make_lease` makes.
-    pub(super) async fn spawn_worker_in(
+    /// Starts a worker; one `for_merge` only reads and changes files, and starts no other.
+    pub(super) async fn spawn_worker_as(
         self: &Rc<Self>,
         caller: &WorkerId,
         r: SpawnRequest,
-        make_lease: MakeLease,
+        for_merge: bool,
     ) -> Result<serde_json::Value, ToolError> {
+        let resolves = {
+            let state = self.state.borrow();
+            let spec = state.child_specs.get(caller);
+            spec.is_some_and(|spec| spec.for_merge)
+        };
+        if resolves {
+            return Err(error(
+                ErrorCode::AuthorityDenied,
+                "an agent that resolves a merge starts no other agent",
+            ));
+        }
         if let Some(v) = self
             .existing(caller, &ToolRequest::Spawn(r.clone()))
             .await?
@@ -351,7 +363,17 @@ impl Supervisor {
         })?;
         let driver = crate::config::profile_driver(&profile)
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "profile has no adapter"))?;
-        let child_mcp = snapshot_child_mcp(driver, &profile)?;
+        if for_merge && !super::queue_agent::keeps_to_files(driver) {
+            return Err(error(
+                ErrorCode::ProviderUnavailable,
+                "this agent cannot be limited to files",
+            ));
+        }
+        let child_mcp = if for_merge {
+            Default::default()
+        } else {
+            snapshot_child_mcp(driver, &profile)?
+        };
         let (parent_driver, root, cwd, depth) = {
             let state = self.state.borrow();
             let w = &state.workers[caller];
@@ -490,7 +512,11 @@ impl Supervisor {
             let base = base.clone().unwrap_or_else(|| "HEAD".into());
             Some(
                 gtk4::gio::spawn_blocking(move || {
-                    super::workspace::plan_lease(&cwd, &base, &namespace, None)
+                    if for_merge {
+                        super::workspace::plan_merge_lease(&cwd, &base, &namespace)
+                    } else {
+                        super::workspace::plan_lease(&cwd, &base, &namespace, None)
+                    }
                 })
                 .await
                 .map_err(|_| {
@@ -525,7 +551,7 @@ impl Supervisor {
             };
         }
         super::attest::sanitise_identity(&mut identity);
-        let plan=SpawnPlan{driver,identity,workspace,launch_json:serde_json::json!({"model":model,"effort":effort,"capabilities":capabilities,"cwd":child_cwd,"source_repo":lease_plan.as_ref().map(|l|&l.source_repo),"branch":lease_plan.as_ref().map(|l|&l.branch),"base_commit":lease_plan.as_ref().map(|l|&l.base_commit)}).to_string(),cwd:child_cwd.to_string_lossy().into_owned(),state:SpawnState::Starting,process_generation:1};
+        let plan=SpawnPlan{driver,identity,workspace,launch_json:serde_json::json!({"model":model,"effort":effort,"capabilities":capabilities,"for_merge":for_merge,"cwd":child_cwd,"source_repo":lease_plan.as_ref().map(|l|&l.source_repo),"branch":lease_plan.as_ref().map(|l|&l.branch),"base_commit":lease_plan.as_ref().map(|l|&l.base_commit)}).to_string(),cwd:child_cwd.to_string_lossy().into_owned(),state:SpawnState::Starting,process_generation:1};
         let accept = self.accept_request(
             caller,
             ToolRequest::Spawn(r.clone()),
@@ -563,7 +589,14 @@ impl Supervisor {
             }
         }
         let lease = if let Some(plan) = lease_plan {
-            match gtk4::gio::spawn_blocking(move || make_lease(&plan)).await {
+            let make = move || {
+                if for_merge {
+                    super::workspace::create_merge_lease(&plan)
+                } else {
+                    super::workspace::create_lease(&plan)
+                }
+            };
+            match gtk4::gio::spawn_blocking(make).await {
                 Ok(Ok(l)) => Some(l),
                 _ => {
                     self.persist_worker_failure(
@@ -628,7 +661,7 @@ impl Supervisor {
             Some(&resolved.env),
         );
         let sandboxed = self
-            .managed_keeps(&root, driver, r.task_mode, sandboxed)
+            .managed_keeps(&root, driver, r.task_mode, sandboxed.filter(|_| !for_merge))
             .await;
         let spec = ChildSpec {
             worker: worker.clone(),
@@ -647,6 +680,7 @@ impl Supervisor {
             provider,
             lease,
             resume: None,
+            for_merge,
             sandboxed,
             sandbox_since: super::authority::sandbox_withdrawals(),
         };
@@ -656,7 +690,8 @@ impl Supervisor {
             .with_capabilities(spec.capabilities.clone())
             .with_child_mcp(child_mcp.clone())
             .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
-            .with_sandboxed(spec.sandboxed);
+            .with_sandboxed(spec.sandboxed)
+            .with_files_only(for_merge);
         runtime.pending = Some(DelegatedInput {
             operation: accepted.operation.clone(),
             epoch,
@@ -935,6 +970,7 @@ impl Supervisor {
             driver: spec.driver,
             task_mode: spec.mode,
             capabilities: spec.capabilities.clone(),
+            files_only: spec.for_merge,
             home: authority_home(&resolved.env),
             live,
             child_mcp,
@@ -955,6 +991,9 @@ impl Supervisor {
         }
         if spec.driver == Driver::Claude {
             bound_mcp_wait(&mut env);
+        }
+        if spec.for_merge {
+            env.env.extend(agent_kit::git::quiet_env());
         }
         let open = OpenSession {
             program: resolved.program.clone(),

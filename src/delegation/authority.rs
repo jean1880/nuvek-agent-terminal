@@ -369,6 +369,15 @@ impl ChildAuthority {
                 reason: "delegated agents cannot start their own sub-agents".to_owned(),
             };
         }
+        let for_files = matches!(
+            effect,
+            Effect::Read | Effect::Edit | Effect::Mcp { own: true }
+        );
+        if self.params.files_only && !for_files {
+            return GateVerdict::Deny {
+                reason: "this agent may only read and change files".to_owned(),
+            };
+        }
         match effect {
             Effect::Delegate
                 if self.params.driver == Driver::Claude
@@ -687,6 +696,7 @@ mod tests {
         source: PathBuf,
         live: Rc<Cell<LiveAuthority>>,
         sandboxed: Cell<Option<agent_core::delegation::sandbox::SandboxedCommands>>,
+        files_only: Cell<bool>,
         broken: Rc<Cell<bool>>,
         sandbox_live: Rc<Cell<bool>>,
     }
@@ -707,6 +717,7 @@ mod tests {
                 source,
                 live: Rc::new(Cell::new(fixed_live(true, false, Mode::AcceptEdits))),
                 sandboxed: Cell::new(None),
+                files_only: Cell::new(false),
                 broken: Rc::new(Cell::new(false)),
                 sandbox_live: Rc::new(Cell::new(true)),
             }
@@ -737,6 +748,7 @@ mod tests {
             let broken = self.broken.clone();
             ChildAuthority::new(AuthorityParams {
                 sandboxed: self.sandboxed.get(),
+                files_only: self.files_only.get(),
                 sandbox_live: {
                     let live = self.sandbox_live.clone();
                     Rc::new(move || live.get())
@@ -1399,6 +1411,27 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_for_files_only_runs_nothing_and_starts_no_sub_agent() {
+        let f = Fixture::new();
+        f.files_only.set(true);
+        f.sandboxed
+            .set(Some(agent_core::delegation::sandbox::SandboxedCommands {
+                network: true,
+            }));
+        let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
+        let run = json!({"command": "ls"});
+        for tool in ["Task", "Agent", "Bash", "WebFetch", "Monitor", "Unheard"] {
+            assert!(is_deny(&gate.judge(tool, &run, None)), "{tool}");
+        }
+        for tool in ["Read", "Edit", "Write"] {
+            let v = gate.judge(tool, &json!({"file_path": f.inside()}), None);
+            assert_eq!(v, GateVerdict::Defer, "{tool}");
+        }
+        let v = gate.judge("Edit", &json!({"file_path": f.outside()}), None);
+        assert!(is_ask_only(&v), "{v:?}");
+    }
+
+    #[test]
     fn delegate_is_for_a_writing_claude_worker_only_and_foreign_mcp_is_denied() {
         let f = Fixture::new();
         for mode in TaskMode::ALL {
@@ -1747,6 +1780,7 @@ mod tests {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             sandboxed: None,
+            files_only: false,
             sandbox_live: Rc::new(|| true),
             claude_sandbox_broken: Rc::new(|| false),
         });
@@ -2025,6 +2059,7 @@ mod tests {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             sandboxed: Some(SandboxedCommands { network: false }),
+            files_only: false,
             sandbox_live: Rc::new(|| true),
             claude_sandbox_broken: Rc::new(|| false),
         });

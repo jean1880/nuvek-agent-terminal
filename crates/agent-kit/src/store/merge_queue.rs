@@ -483,6 +483,19 @@ impl Store {
         one_entry(changed, entry)
     }
 
+    /// Takes back an entry's open try, whose agent never started, and records why.
+    pub fn take_back_resolution(&self, entry: i64, why: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            &format!(
+                "UPDATE merge_queue_entries SET resolving = 0, resolve_note = ?2,
+                     resolve_tries = resolve_tries - 1
+                 WHERE id = ?1 AND {UNFINISHED} AND resolving = 1"
+            ),
+            params![entry, redact(why)],
+        )?;
+        one_entry(changed, entry)
+    }
+
     /// Returns the first prompt of the newest thread that worked on a branch in a worktree of its own.
     pub fn branch_task(&self, repo: &Path, branch: &str) -> Result<Option<String>> {
         let repo = path_text(repo)?;
@@ -670,6 +683,13 @@ mod tests {
         let read = || s.merge_entries(&q).expect("read").remove(0);
         assert!(s.keep_answer(e, "ccc", "").is_err(), "no agent is at work");
         assert_eq!(s.start_resolution(e, 2).expect("first"), 1);
+        s.take_back_resolution(e, "no agent").expect("take back");
+        assert!(s.take_back_resolution(e, "twice").is_err());
+        assert_eq!(
+            (read().resolution.tries, read().resolution.working),
+            (0, false)
+        );
+        assert_eq!(s.start_resolution(e, 2).expect("first again"), 1);
         assert!(read().resolution.working);
         assert!(s.start_resolution(e, 2).is_err(), "one agent for one try");
         let secret = format!("ghp_{}", "a1B2".repeat(9));

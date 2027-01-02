@@ -781,7 +781,7 @@ typed it.
 ### Stopping a turn
 
 **Stop** (or `Esc` in the message box) asks the agent to stop. If the agent has not answered
-after a second, the thread says so above the message box and counts the time since you asked.
+after two minutes, the thread says so above the message box and counts the time since you asked.
 The note goes away when the agent answers.
 
 **End Claude** in that note (it names the thread's own agent) ends the agent's process and the

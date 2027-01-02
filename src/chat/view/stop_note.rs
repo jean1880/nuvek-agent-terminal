@@ -7,7 +7,7 @@ use gtk4::prelude::*;
 
 use super::cards::wrapped_text;
 
-const SHOWN_AFTER: Duration = Duration::from_secs(1);
+const SHOWN_AFTER: Duration = Duration::from_secs(120);
 
 /// The note's widgets and the Stop it counts from.
 struct NoteInner {

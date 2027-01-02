@@ -1081,8 +1081,17 @@ fn native_an_unanswered_stop_is_shown_and_can_be_ended_at_every_width() {
         assert_eq!(note(), None);
 
         ComposerHost::interrupt(inner.as_ref());
-        assert_eq!(note(), None, "a Stop answered at once shows nothing");
-        assert!(crate::testutil::pump_until(&ctx, 5, || card().is_some()));
+        assert_eq!(note(), None, "a fresh Stop shows nothing");
+        let asked_ago = |secs| {
+            let mut lifecycle = backend.lifecycle.get();
+            lifecycle.stop_asked = Instant::now().checked_sub(Duration::from_secs(secs));
+            assert!(lifecycle.stop_asked.is_some());
+            backend.lifecycle.set(lifecycle);
+            view.refresh_status();
+        };
+        asked_ago(117);
+        assert_eq!(note(), None, "nothing is said before two minutes");
+        assert!(crate::testutil::pump_until(&ctx, 10, || card().is_some()));
         let said = note().expect("the note");
         assert!(said.starts_with("You asked Claude to stop "), "{said}");
         assert!(said.ends_with("Claude has not answered yet."), "{said}");
@@ -1091,14 +1100,10 @@ fn native_an_unanswered_stop_is_shown_and_can_be_ended_at_every_width() {
             "the time moves by itself"
         );
 
-        let asked = Instant::now().checked_sub(Duration::from_secs(65));
-        let mut lifecycle = backend.lifecycle.get();
-        lifecycle.stop_asked = asked;
-        backend.lifecycle.set(lifecycle);
-        view.refresh_status();
+        asked_ago(185);
         settle(&ctx);
         crate::testutil::pump_until(&ctx, 1, || false);
-        assert!(note().is_some_and(|said| said.contains(" 1 min ")));
+        assert!(note().is_some_and(|said| said.contains(" 3 min ")));
         let card = card().expect("the note");
         let bounds = card.compute_bounds(&window).expect("note bounds");
         assert!(window.width() <= width, "the note widened the window");
@@ -1134,9 +1139,7 @@ fn native_an_unanswered_stop_is_shown_and_can_be_ended_at_every_width() {
         );
 
         backend.status.borrow_mut().running_turn = true;
-        lifecycle.stop_asked = asked;
-        backend.lifecycle.set(lifecycle);
-        view.refresh_status();
+        asked_ago(185);
         assert!(note().is_some());
         backend.lifecycle.set(crate::chat::Lifecycle::default());
         view.refresh_status();

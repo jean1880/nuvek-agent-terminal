@@ -92,7 +92,7 @@ for line in sys.stdin:
             time.sleep(0.01)
         while "[until go]" in text and not bootstrap and not (root / "go").exists():
             time.sleep(0.01)
-        if "hold" not in text or bootstrap:
+        if bootstrap or not re.search(r"\bhold\b", text):
             done = {"type": "result", "subtype": "success", "is_error": False,
                     "session_id": "synthetic-session",
                     "result": "OK" if bootstrap else result_text()}

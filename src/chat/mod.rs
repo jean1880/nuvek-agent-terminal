@@ -18,12 +18,13 @@ pub struct PromptImage {
     pub data_base64: std::rc::Rc<str>,
 }
 
-/// What the user sends.
+/// What the user sends, and whether they typed the `! ` that lets it run in bash at the keyboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptInput {
     pub text: String,
     pub images: Vec<PromptImage>,
     pub typed: bool,
+    pub may_run: bool,
 }
 
 impl PromptInput {
@@ -33,6 +34,7 @@ impl PromptInput {
             text: text.into(),
             images: Vec::new(),
             typed: false,
+            may_run: false,
         }
     }
 

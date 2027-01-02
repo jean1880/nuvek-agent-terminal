@@ -14,6 +14,7 @@ use sourceview5::prelude::*;
 
 use super::cards::{label, wrap_words};
 use super::typeahead::{apply_completion, Key, KeyOutcome, LatestRequest, Popup};
+use super::typed_text::TypedText;
 
 /// Reads a thread's branch for a saved prompt's `{branch}`.
 pub type BranchReader = Box<dyn FnOnce() -> HeadBranch + Send + 'static>;
@@ -210,6 +211,7 @@ pub struct Composer {
     file_timer: Rc<RefCell<Option<glib::SourceId>>>,
     history: RefCell<PromptHistory>,
     editing: Cell<bool>,
+    typed: RefCell<TypedText>,
     preedit_active: Cell<bool>,
     host: RefCell<Option<std::rc::Weak<dyn ComposerHost>>>,
     me: RefCell<std::rc::Weak<Self>>,
@@ -359,6 +361,7 @@ impl Composer {
             file_timer: Rc::new(RefCell::new(None)),
             history: RefCell::default(),
             editing: Cell::new(false),
+            typed: RefCell::default(),
             preedit_active: Cell::new(false),
             host: RefCell::new(None),
             me: RefCell::new(std::rc::Weak::new()),
@@ -417,6 +420,14 @@ impl Composer {
         reset_preedit(&self.preedit_active);
         self.refresh_placeholder();
         self.refresh_trigger();
+    }
+
+    /// Puts the user's own message back in the box, with the permission to run it had.
+    fn put_back(&self, text: &str, may_run: bool) {
+        self.set_text(text);
+        if may_run {
+            self.typed.borrow_mut().restore_start(text);
+        }
     }
 
     /// Puts a suggested reply in the box with the cursor after it, and focuses the box.
@@ -544,7 +555,65 @@ impl Composer {
         self.send.has_css_class("stop")
     }
 
+    /// Returns what turns keys into text for the field, an input method included.
+    fn input_context(&self) -> Option<gtk4::IMContext> {
+        let controllers = self.view.observe_controllers();
+        (0..controllers.n_items())
+            .filter_map(|at| controllers.item(at))
+            .filter_map(|c| c.downcast::<gtk4::EventControllerKey>().ok())
+            .find_map(|keys| keys.im_context())
+    }
+
+    /// Types text as the keyboard or an input method does.
+    #[cfg(test)]
+    pub fn type_text(&self, text: &str) {
+        let input = self.input_context().expect("an input context");
+        input.emit_by_name::<()>("commit", &[&text]);
+    }
+
+    /// Presses Enter in the field.
+    #[cfg(test)]
+    pub fn press_enter(&self) {
+        let pressed = self.on_key(gdk::Key::Return, gdk::ModifierType::empty());
+        assert_eq!(pressed, glib::Propagation::Stop);
+    }
+
+    /// Follows which characters come from the keyboard, since only those can start a command.
+    fn follow_typing(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.buffer.connect_insert_text(move |_, at, text| {
+            if let Some(c) = weak.upgrade() {
+                let mut typed = c.typed.borrow_mut();
+                let at = usize::try_from(at.offset()).unwrap_or(0);
+                typed.insert(at, text.chars().count());
+                if c.editing.get() {
+                    typed.forget();
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.buffer.connect_delete_range(move |_, start, end| {
+            if let Some(c) = weak.upgrade() {
+                let at = |iter: &gtk4::TextIter| usize::try_from(iter.offset()).unwrap_or(0);
+                let (start, end) = (at(start), at(end));
+                let range = start.min(end)..start.max(end);
+                c.typed.borrow_mut().delete(range);
+            }
+        });
+        let Some(input) = self.input_context() else {
+            tracing::warn!("the message box has no input context, so it cannot run commands");
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        input.connect_commit(move |_, text| {
+            if let Some(c) = weak.upgrade() {
+                c.typed.borrow_mut().commit(text.chars().count());
+            }
+        });
+    }
+
     fn connect_signals(self: &Rc<Self>) {
+        self.follow_typing();
         let weak = Rc::downgrade(self);
         self.view.connect_preedit_changed(move |_, text| {
             if let Some(c) = weak.upgrade() {
@@ -727,7 +796,7 @@ impl Composer {
                         if current.trim().is_empty() && self.tray.is_empty() {
                             if let Some(host) = self.host() {
                                 if let Some(queued) = host.pop_queued_input() {
-                                    self.set_text(&queued.text);
+                                    self.put_back(&queued.text, queued.may_run);
                                     if !queued.images.is_empty() {
                                         self.tray.set_images(queued.images);
                                     }
@@ -790,15 +859,17 @@ impl Composer {
         if !owned.is_empty() {
             self.history.borrow_mut().record(&owned);
         }
+        let may_run = self.typed.borrow().starts_shell_line(&text);
         let input = crate::chat::PromptInput {
             text: owned,
             images,
             typed: true,
+            may_run,
         };
         if input.images.is_empty() {
             self.clear();
             if !host.submit_input(input) && self.text().is_empty() {
-                self.set_text(&text);
+                self.put_back(&text, may_run);
                 self.buffer.place_cursor(&self.buffer.end_iter());
             }
             return;
@@ -1499,6 +1570,185 @@ pub(super) mod tests {
         composer.dispose();
     }
 
+    /// A shown composer whose sent drafts stay in the box.
+    struct Typing {
+        ctx: glib::MainContext,
+        host: Rc<Host>,
+        _host: Rc<dyn ComposerHost>,
+        composer: Rc<Composer>,
+        window: gtk4::Window,
+    }
+
+    impl Typing {
+        fn new() -> Self {
+            crate::testutil::gtk_init().expect("GTK init");
+            let host = Rc::new(Host::default());
+            host.refuse.set(true);
+            let host_trait: Rc<dyn ComposerHost> = host.clone();
+            let composer = Composer::new();
+            composer.set_host(Rc::downgrade(&host_trait));
+            let window = gtk4::Window::new();
+            window.set_child(Some(composer.widget()));
+            window.present();
+            composer.grab_focus();
+            let ctx = glib::MainContext::default();
+            crate::testutil::settle(&ctx);
+            Self {
+                ctx,
+                host,
+                _host: host_trait,
+                composer,
+                window,
+            }
+        }
+
+        fn paste(&self, text: &str) {
+            let pasted = format!("{}{text}", self.composer.text());
+            self.composer.view.clipboard().set_text(text);
+            self.composer.view.emit_paste_clipboard();
+            let done = || self.composer.text() == pasted;
+            assert!(crate::testutil::pump_until(&self.ctx, 10, done), "{text}");
+        }
+
+        /// Sends the draft, which must be `text`, and returns whether it may run.
+        fn runs(&self, text: &str) -> bool {
+            self.composer.press_enter();
+            let sent = self.host.submitted.borrow().last().cloned();
+            assert_eq!(sent.as_deref(), Some(text.trim()));
+            assert_eq!(self.composer.text(), text, "the draft stays");
+            self.host.may_run.get()
+        }
+
+        /// Empties the box, lets `fill` fill it, and returns whether the draft may run.
+        fn case(&self, text: &str, fill: impl FnOnce(&Composer)) -> bool {
+            self.composer.clear();
+            fill(&self.composer);
+            self.runs(text)
+        }
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_line_runs_only_when_its_mark_and_space_were_typed() {
+        let t = Typing::new();
+        assert!(t.case("! ls", |c| c.type_text("! ls")));
+        assert!(t.runs("! ls"), "a refused one can be sent again");
+        assert!(t.case("! ls", |c| {
+            c.type_text("!");
+            c.type_text(" ");
+            t.paste("ls");
+        }));
+        assert!(t.case("! ls", |c| {
+            c.view.emit_preedit_changed("！");
+            c.type_text("! ls");
+            c.view.emit_preedit_changed("");
+        }));
+        assert!(!t.case("! ls", |_| t.paste("! ls")));
+        assert!(!t.case("! ls", |c| {
+            c.type_text("!");
+            t.paste(" ls");
+        }));
+        assert!(!t.case("! ls", |c| {
+            t.paste("!");
+            c.type_text(" ls");
+        }));
+        assert!(!t.case("! ls", |c| {
+            assert!(
+                c.buffer.insert_interactive_at_cursor("! ls", true),
+                "a drop"
+            );
+        }));
+        assert!(!t.case("! ls", |c| c.set_text("! ls")), "a restored draft");
+        t.window.destroy();
+        t.composer.dispose();
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_what_the_app_inserts_takes_the_permission_to_run_away() {
+        let t = Typing::new();
+        assert!(!t.case("! printf x", |c| {
+            c.type_text("!");
+            c.fill("printf x");
+        }));
+        assert!(!t.case("! ls\n\nquoted\n", |c| {
+            c.type_text("! ls");
+            c.insert_block("quoted");
+        }));
+        *t.host.saved.borrow_mut() = Some(("rel".to_owned(), "! touch x".to_owned()));
+        assert!(!t.case("! touch x", |c| {
+            c.type_text("/rel");
+            let entries = c.entries.borrow().clone();
+            let saved = entries
+                .iter()
+                .position(|e| matches!(e, Entry::Command(i) if i.kind == CompletionKind::Saved));
+            c.accept(saved.expect("offered"));
+        }));
+        t.composer.buffer.set_text("");
+        t.composer.type_text("! ls");
+        assert!(t.runs("! ls"), "typed again");
+        t.window.destroy();
+        t.composer.dispose();
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_undo_and_recall_give_no_permission_to_run() {
+        let t = Typing::new();
+        let undo_all = |c: &Composer| {
+            while c.buffer.can_undo() {
+                c.buffer.undo();
+            }
+        };
+        let redo_all = |c: &Composer| {
+            while c.buffer.can_redo() {
+                c.buffer.redo();
+            }
+        };
+        for typed in [true, false] {
+            assert!(!t.case("! ls", |c| {
+                match typed {
+                    true => c.type_text("! ls"),
+                    false => t.paste("! ls"),
+                }
+                undo_all(c);
+                assert_eq!(c.text(), "");
+                redo_all(c);
+            }));
+        }
+        assert!(
+            t.case("! ls", |c| {
+                c.type_text("! ls");
+                t.paste(" -l");
+                c.buffer.undo();
+            }),
+            "the typed start was never touched"
+        );
+        let up = |c: &Composer| {
+            let key = c.on_key(gdk::Key::Up, gdk::ModifierType::empty());
+            assert_eq!(key, glib::Propagation::Stop);
+        };
+        t.composer.set_history(vec!["! ls".to_owned()]);
+        assert!(!t.case("! ls", up), "an earlier message");
+        for may_run in [true, false] {
+            *t.host.queued.borrow_mut() = Some(crate::chat::PromptInput {
+                may_run,
+                ..crate::chat::PromptInput::text("! ls")
+            });
+            assert_eq!(t.case("! ls", up), may_run, "a queued one");
+        }
+        *t.host.queued.borrow_mut() = Some(crate::chat::PromptInput {
+            may_run: true,
+            ..crate::chat::PromptInput::text("! ls")
+        });
+        assert!(!t.case("! ls -l", |c| {
+            up(c);
+            c.fill("-l");
+        }));
+        t.window.destroy();
+        t.composer.dispose();
+    }
+
     #[test]
     fn keys_pass_through_during_preedit() {
         for key in [Key::Enter, Key::Up, Key::Down, Key::Tab, Key::Escape] {
@@ -1513,6 +1763,8 @@ pub(super) mod tests {
         running: Cell<bool>,
         refuse: Cell<bool>,
         all_typed: Cell<bool>,
+        may_run: Cell<bool>,
+        queued: RefCell<Option<crate::chat::PromptInput>>,
         interrupts: Cell<usize>,
         submitted: RefCell<Vec<String>>,
         saved: RefCell<Option<(String, String)>>,
@@ -1527,7 +1779,11 @@ pub(super) mod tests {
         fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
             self.submit(&input.text);
             self.all_typed.set(input.typed);
+            self.may_run.set(input.may_run);
             !self.refuse.get()
+        }
+        fn pop_queued_input(&self) -> Option<crate::chat::PromptInput> {
+            self.queued.borrow_mut().take()
         }
         fn interrupt(&self) {
             self.interrupts.set(self.interrupts.get() + 1);

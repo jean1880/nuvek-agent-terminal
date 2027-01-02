@@ -471,6 +471,7 @@ struct QueuedPrompt {
     stored: bool,
     for_switch: bool,
     typed: bool,
+    may_run: bool,
     shell: Vec<ShellResult>,
     steer: Option<String>,
 }
@@ -4321,6 +4322,7 @@ impl Inner {
             stored: false,
             for_switch: self.switch_reading.get(),
             typed: input.typed,
+            may_run: input.may_run,
             shell: Vec::new(),
             steer: None,
         });
@@ -4388,6 +4390,7 @@ impl Inner {
             stored,
             for_switch: false,
             typed: input.typed,
+            may_run: input.may_run,
             shell: Vec::new(),
             steer: None,
         };
@@ -4500,6 +4503,7 @@ impl Inner {
             stored,
             for_switch: false,
             typed: input.typed,
+            may_run: input.may_run,
             shell,
             steer: None,
         };
@@ -4889,6 +4893,7 @@ impl Inner {
                 text: queued.text,
                 images: queued.images,
                 typed: false,
+                may_run: queued.may_run,
             },
         ))
     }
@@ -10351,6 +10356,7 @@ pub(crate) mod tests {
                 text: "with an image".into(),
                 images: vec![staged('a')],
                 typed: false,
+                may_run: false,
             });
             session.queue_prompt("plain after");
             for _ in 0..2 {
@@ -10748,6 +10754,7 @@ pub(crate) mod tests {
                 text: "what is this?".into(),
                 images: vec![staged('a')],
                 typed: false,
+                may_run: false,
             });
             let sent: Vec<_> = log
                 .borrow()
@@ -10778,6 +10785,7 @@ pub(crate) mod tests {
                 text: "and this".into(),
                 images: vec![staged('b'), staged('c')],
                 typed: false,
+                may_run: false,
             });
             let (_, back) = session.pop_queued_input().expect("queued");
             assert_eq!(back.text, "and this");

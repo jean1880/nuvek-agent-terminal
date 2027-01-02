@@ -158,6 +158,7 @@ fn plant_unspawned(
             stored,
             for_switch: false,
             typed: false,
+            may_run: false,
             shell: Vec::new(),
             steer: None,
         }],

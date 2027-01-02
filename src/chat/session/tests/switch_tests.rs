@@ -238,6 +238,7 @@ fn a_stop_that_drops_a_switch_continuation_never_sends_what_it_carried() {
                 stored: true,
                 for_switch: false,
                 typed: false,
+                may_run: false,
                 shell: Vec::new(),
                 steer: None,
             });
@@ -358,6 +359,7 @@ fn messages_given_back_behind_a_held_one_are_said_to_be_held() {
             stored: true,
             for_switch,
             typed: false,
+            may_run: false,
             shell: Vec::new(),
             steer: None,
         };

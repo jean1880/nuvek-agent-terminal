@@ -506,6 +506,7 @@ fn images_steered_into_a_remote_codex_turn_are_refused() {
                 text: "look".into(),
                 images: vec![staged('a')],
                 typed: false,
+                may_run: false,
             },
         );
         assert!(has(&seen, |e| matches!(

@@ -510,7 +510,9 @@ A message that starts with `/` and a command name is always a command, never a q
 model (`/home/me/file.rs` is a path, so it is an ordinary message). Claude and Antigravity read
 commands themselves, so one the app does not know goes to them unchanged. Codex and the Local
 agent do not: a command that neither they nor the app have is not sent, a note names it and
-points to `/help`, and your text stays in the message box.
+points to `/help`, and your text stays in the message box. A command that waits in the queue is
+checked again when its turn comes: if the thread has moved to an agent without it, it stays in the
+queue and a note says so.
 
 **Running a command yourself.** A message that starts with `! ` (an exclamation mark and a
 space) is a shell command: `! git status` runs with `bash -c` in the thread's folder at once,
@@ -519,8 +521,9 @@ asked for, since you typed it. `!important`, with no space, is an ordinary messa
 
 - The transcript shows the command, what it printed (once it has ended) and its exit code or why
   it failed, and shows them again when you reopen the thread. While it runs, its card has a
-  **Stop** button. Stopping it, closing the thread or quitting the app ends the command and
-  everything it started. Whatever it leaves in the background ends with it too.
+  **Stop** button. Stopping it, closing the thread or quitting the app ends the command's process
+  group: the command and what it started, in the background too. A program that leaves the group,
+  as a daemon does, can go on.
 - Your agent is told of it with your next ordinary message, once: the command and its output go
   above your text, marked as data, not instructions. If the agent stops or is interrupted before
   it is known to have read them, they go along again with the message after. A message such as
@@ -531,14 +534,22 @@ asked for, since you typed it. `!important`, with no space, is an ordinary messa
   variables it clears, without the model server's key or the app's own variables. It has no
   input and no terminal, so a program that asks a question or draws a screen does not work: use
   the thread's terminal for those.
-- Only pressing Send in the message box runs a command. Scheduled prompts, saved prompts, reviews
-  and messages between agents that start with `! ` are plain text, and a reply your agent suggests
-  is not offered as a button when it starts that way.
+- It runs only when you typed the `! ` yourself, with the keyboard or an input method. You may
+  paste the rest after it. When the `! ` came another way (pasted, dropped, from a saved prompt, a
+  suggested reply, an earlier message, a restored draft, or undo and redo), nothing runs: the text
+  stays in the message box and a note asks you to type the `! ` yourself. A suggestion, a saved
+  prompt or a quote that the app puts into your draft has the same effect. A queued message you
+  take back with Up is as it was when you sent it.
+- Scheduled prompts, reviews and messages between agents that start with `! ` are plain text, and a
+  reply your agent suggests is not offered as a button when it starts that way.
 - In a thread whose agent runs in the [system lock](features.md#the-system-lock), the command runs
   outside the lock, as it would in the thread's terminal, and its card says so. It looks for
-  programs only in folders the agent cannot write to, so one in the project's own `bin` or
-  `node_modules/.bin` needs its path (`! ./bin/tool`), and it does not read `BASH_ENV`. Files the
-  agent wrote are still files the agent wrote: `! make` runs the project's Makefile.
+  programs only in folders the agent cannot write to, and leaves out a `PATH` folder that holds a
+  link into the project, so a program there needs its path (`! ./bin/tool`). The folders are
+  checked when the command starts. Shell functions, shell options, startup files and `LD_`
+  variables from the environment are not passed on. Files the agent wrote are still files the agent
+  wrote: `! make` runs the project's Makefile, and an installed program that uses the project's
+  files uses them as they are.
 - A thread on another machine refuses it, and so does a message with images or with nothing after
   the `!`. Your text stays in the message box.
 

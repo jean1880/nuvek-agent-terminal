@@ -1535,11 +1535,19 @@ Architectural mandates, standards, and workflows for this codebase.
   report no command list and parse none, so `commands::unknown_command` refuses a name that is
   neither a built-in nor reported, with a notice, and the composer keeps the draft. Claude and
   Antigravity get theirs unchanged. Codex's adapter turns `/compact <text>` into
-  `thread/compact/start` and says the text was not used.
-  `slash_messages_go_to_the_right_place` and
+  `thread/compact/start` and says the text was not used. A queued command is judged again by
+  `commands::missing_command` against the agent it would go to (`next_sendable_queued`) and waits,
+  with one notice, where it would be read as words.
+  `slash_messages_go_to_the_right_place`,
+  `a_queued_command_the_next_agent_lacks_waits_and_is_never_sent_as_words` and
   `a_compact_typed_during_a_turn_runs_when_it_ends_and_is_never_steered` prove it.
-- **Only the composer runs a shell line** (`! <command>`, `agent_core::shell_line`): the view
-  parses it, and only when `PromptInput::typed` is set, which only `Composer::submit` does. The
+- **Only a shell line the user typed runs** (`! <command>`, `agent_core::shell_line`): the view
+  parses it, and only when `PromptInput::typed` is set, which only `Composer::submit` does. It
+  runs only with `PromptInput::may_run`: the `!` and the space were typed. `view/typed_text.rs`
+  keeps that per character. A character counts as typed only when the field's input context
+  committed it, so paste, drop, undo and any new way in get no permission by default, and text the
+  app inserts (`Composer::editing`) takes it from the whole draft: set `editing` around every such
+  insertion. The `native_*_to_run*` and `native_a_line_runs_*` composer tests prove it. The
   session's send path never parses it. `agent_kit::shell_run` runs `bash -c` in its own process
   group and ends the group on stop, thread close and quit: the closing window waits for it as it
   does for agents (`ShellWatch`), and `kill_all` at shutdown only kills, never waits.
@@ -1553,10 +1561,11 @@ Architectural mandates, standards, and workflows for this codebase.
   (`Adapter::confirms_steer`, Codex) or the turn completes, so every path that drops, holds or
   returns a prompt must give back its `QueuedPrompt::shell`. Beside a locked agent
   (`Inner::beside_lock`) it runs outside the lock, since the user typed it, and says so; bash and
-  its `PATH` are then vetted as a locked start's are (`ShellSpec::locked_config`). Text an agent
-  wrote must never reach the composer so that Send would run it: `offer_quick_replies` drops such
-  a reply. `shell_line_tests`, `lock_tests`, `shell_run::tests` and `only_a_typed_shell_line_runs`
-  prove it.
+  its `PATH` are then vetted as a locked start's are (`ShellSpec::locked_config`), `PATH` folders
+  with a link into what the agent can write are left out (`agent_lock::program_outside`), and bash
+  is privileged (`-p`) without the variables `steers_bash` names. `offer_quick_replies` drops a
+  reply that parses as a shell line. `shell_line_tests`, `lock_tests`, `shell_run::tests` and
+  `only_a_typed_shell_line_runs` prove it.
 - **The low-context offer only offers, once per crossing, and keeps nothing**: when a live
   reading first passes `context_warning` (Settings → General → Threads: 60, 75 or 90% used,
   or never; any other stored value loads as 75), the view shows a note above the composer

@@ -121,6 +121,7 @@ fn a_message_that_cannot_be_sent_waits_and_can_be_taken_back() {
                 text: "one".into(),
                 images: vec![staged('a')],
                 typed: false,
+                may_run: false,
             };
             replay.session.send_input(&input);
             if stopped {

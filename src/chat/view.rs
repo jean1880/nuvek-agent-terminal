@@ -35,6 +35,7 @@ mod thread_images;
 mod transcript;
 mod tray;
 mod typeahead;
+mod typed_text;
 pub mod usage;
 
 pub(crate) use cards::guard_links;
@@ -136,6 +137,9 @@ type ScheduleActionHandler = Rc<dyn Fn(&str)>;
 
 const STYLE: &str = include_str!("view/style.css");
 const PROMPT_SELECTION_BYTES: usize = 256 * 1024;
+const TYPE_IT_YOURSELF: &str = "Nothing was run. A command runs only when you type the ! and the \
+    space in front of it yourself, and this text was put in the message box another way. Delete \
+    them and type them again to run it.";
 
 fn mode_change_asks_first(status: &SessionStatus, mode: Mode) -> bool {
     status.running_turn
@@ -2216,6 +2220,16 @@ impl ComposerHost for Inner {
 
     fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
         if let Some(line) = shell_line::parse(&input.text).filter(|_| input.typed) {
+            if !input.may_run {
+                if let Some(me) = self.view().and_then(|v| v.inner()) {
+                    let changes = me
+                        .model
+                        .borrow_mut()
+                        .push_notice(TYPE_IT_YOURSELF, Tone::Warning);
+                    me.handle(changes);
+                }
+                return false;
+            }
             return self.submit_shell_line(line, !input.images.is_empty());
         }
         let status = self.backend.status();
@@ -4304,11 +4318,17 @@ pub(crate) mod tests {
             backend.status.borrow_mut().running_turn = running;
             let view = ChatView::new(backend.clone());
             let inner = view.inner().expect("inner");
-            assert!(inner.submit_input(PromptInput::typed("! git status")));
+            let keyed = |text: &str| PromptInput {
+                may_run: true,
+                ..PromptInput::typed(text)
+            };
+            inner.composer.type_text("! git status");
+            inner.composer.press_enter();
             assert_eq!(*backend.shell.borrow(), ["git status"]);
+            assert_eq!(inner.composer.text(), "");
             assert!(backend.routes.borrow().is_empty(), "no turn");
 
-            assert!(!inner.submit_input(PromptInput::typed("!")));
+            assert!(!inner.submit_input(keyed("!")));
             let with_image = PromptInput {
                 images: vec![crate::chat::PromptImage {
                     meta: agent_core::attachment::AttachmentRef {
@@ -4324,11 +4344,11 @@ pub(crate) mod tests {
                     path: "/a.png".into(),
                     data_base64: "".into(),
                 }],
-                ..PromptInput::typed("! ls")
+                ..keyed("! ls")
             };
             assert!(!inner.submit_input(with_image));
             backend.refuse_shell.set(true);
-            assert!(!inner.submit_input(PromptInput::typed("! ls")));
+            assert!(!inner.submit_input(keyed("! ls")));
             assert_eq!(notices(&view), ["refused here"]);
             assert_eq!(backend.shell.borrow().len(), 1);
             assert!(backend.routes.borrow().is_empty());
@@ -4340,6 +4360,19 @@ pub(crate) mod tests {
             let sent = backend.sent.borrow().clone();
             assert_eq!(sent, ["!important", "! touch x", "! touch x"]);
             assert_eq!(backend.shell.borrow().len(), 1, "only the typed one ran");
+
+            inner.composer.type_text("!");
+            inner.row_event(RowEvent::QuickReply {
+                text: "printf x".to_owned(),
+            });
+            inner.composer.press_enter();
+            assert_eq!(inner.composer.text(), "! printf x", "the draft stays");
+            view.set_draft("! restored");
+            inner.composer.press_enter();
+            assert_eq!(inner.composer.text(), "! restored");
+            assert_eq!(notices(&view)[1..], [TYPE_IT_YOURSELF, TYPE_IT_YOURSELF]);
+            assert_eq!(backend.shell.borrow().len(), 1);
+            assert_eq!(backend.sent.borrow().len(), 3, "nor was it sent");
         }
     }
 

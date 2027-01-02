@@ -5165,6 +5165,59 @@ pub(crate) mod tests {
         window.destroy();
     }
 
+    /// Checks that a page loaded while rows beyond the budget wait to go keeps the reader's place.
+    #[test]
+    fn a_page_loaded_while_rows_wait_to_go_keeps_the_place() {
+        use transcript::ROW_BUDGET;
+        crate::testutil::adw_init().expect("libadwaita");
+        let ctx = glib::MainContext::default();
+        let (view, window, inner) = live_window();
+        let t = &inner.transcript;
+        for i in 0..1500 {
+            live_step(&view, &format!("s{i}"), None);
+        }
+        let (_, adj) = t.scroll_parts();
+        assert!(crate::testutil::pump_until(&ctx, 20, || {
+            adj.upper() > adj.page_size() + 1000.0
+                && adj.value() + adj.page_size() >= adj.upper() - 1.0
+        }));
+        let load = || {
+            adj.set_value(0.5);
+            t.load_older(&inner.model.borrow());
+            assert!(
+                crate::testutil::pump_until(&ctx, 20, || adj.value() > 1.0),
+                "{} rows: {}",
+                t.row_count(),
+                t.scroll_debug()
+            );
+        };
+        while t.row_count() <= ROW_BUDGET {
+            load();
+        }
+        let top = (0..1500)
+            .map(|i| format!("s{i}"))
+            .find(|id| t.with_row(id, |_| ()).is_some())
+            .expect("a built row");
+        load();
+        assert!(
+            t.row_in_view(&top),
+            "{top} moved away: {}",
+            t.scroll_debug()
+        );
+        assert!(
+            crate::testutil::pump_until(&ctx, 20, || t.row_count() <= ROW_BUDGET),
+            "{} rows: {}",
+            t.row_count(),
+            t.scroll_debug()
+        );
+        assert!(
+            t.row_in_view(&top),
+            "{top} moved away: {}",
+            t.scroll_debug()
+        );
+        window.destroy();
+    }
+
     /// Checks that the rows beyond the budget go while the main loop never runs idle.
     #[test]
     fn rows_beyond_the_budget_go_while_the_main_loop_is_busy() {

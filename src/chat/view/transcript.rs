@@ -827,6 +827,10 @@ impl TranscriptView {
         if self.stick.get() {
             return;
         }
+        if self.anchor.get().is_some() || self.restore_to.get().is_some() {
+            self.evict_due.set(true);
+            return;
+        }
         let adj = self.scroller.vadjustment();
         let edge = adj.value() + adj.page_size();
         let order = model.order();

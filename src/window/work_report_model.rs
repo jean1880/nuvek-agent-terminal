@@ -570,14 +570,19 @@ fn queued_standing(
             Standing::NotQueued,
             "its commits were merged, but its folder has changes it did not commit".to_owned(),
         ),
-        Some(BranchWork::Unread) if standing == Standing::Merged => (
-            standing,
-            format!("{reason}; its folder could not be checked for later changes"),
-        ),
-        _ if elsewhere && standing == Standing::Merged => (
-            Standing::NotQueued,
-            format!("its branch was merged ({reason})"),
-        ),
+        work if standing == Standing::Merged => {
+            let unread = if work == Some(BranchWork::Unread) {
+                "; its folder could not be checked for later changes"
+            } else {
+                ""
+            };
+            if elsewhere {
+                let merged = format!("its branch was merged ({reason}){unread}");
+                (Standing::NotQueued, merged)
+            } else {
+                (standing, format!("{reason}{unread}"))
+            }
+        }
         _ => (standing, reason),
     };
     (standing, format!("{reason}{more}"))
@@ -1359,6 +1364,12 @@ pub(crate) mod tests {
                 Some("merged"),
                 Standing::NotQueued,
                 "its branch was merged (into sprint at 03:10)",
+            ),
+            (
+                BranchWork::Unread,
+                Some("merged"),
+                Standing::NotQueued,
+                "its branch was merged (into sprint at 03:10); its folder could not be checked",
             ),
             (
                 BranchWork::Committed,

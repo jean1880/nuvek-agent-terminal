@@ -1213,6 +1213,7 @@ impl ClaudeAdapter {
             return Vec::new();
         }
         self.turn_open = false;
+        self.interrupt_id = None;
         let interrupted_by_us = std::mem::take(&mut self.interrupt_pending);
         self.blocks.clear();
         self.reasoning_shared.clear();
@@ -1435,6 +1436,7 @@ impl Adapter for ClaudeAdapter {
                 let line = self.answer_line(&request, decision, updated_input, message)?;
                 if decision == Decision::Cancel {
                     self.interrupt_pending = self.turn_open;
+                    self.interrupt_id = None;
                 }
                 line
             }
@@ -4489,6 +4491,28 @@ mod tests {
         assert_eq!(a.interrupt_request().as_deref(), Some("int-1"));
         a.handshake();
         assert_eq!(a.interrupt_request(), None);
+    }
+
+    #[test]
+    fn an_interrupt_id_lasts_until_its_turn_ends_or_a_card_stops_the_turn() {
+        let init = json!({"type": "system", "subtype": "init", "model": "m"}).to_string();
+        let ended =
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true})
+                .to_string();
+        let mut a = ClaudeAdapter::new();
+        a.feed(&init);
+        written(&mut a, Command::Interrupt);
+        assert!(a.interrupt_request().is_some());
+        a.feed(&ended);
+        assert_eq!(a.interrupt_request(), None, "its turn ended");
+
+        a.feed(&init);
+        for (decision, kept) in [(Decision::Deny, true), (Decision::Cancel, false)] {
+            pending_edit(&mut a);
+            written(&mut a, Command::Interrupt);
+            written(&mut a, approve(decision, "r1"));
+            assert_eq!(a.interrupt_request().is_some(), kept, "{decision:?}");
+        }
     }
 
     fn pending_edit(a: &mut ClaudeAdapter) {

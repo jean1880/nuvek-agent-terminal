@@ -2,6 +2,7 @@ use super::faults::{chosen, Fault, FaultKind};
 use super::simulator::{keep_panics, panics_elsewhere, steps, Replay, Run, Step};
 use super::*;
 use crate::testutil::seeds::{fewest, number, Failure};
+use serde_json::json;
 
 const RECORDING: &str =
     include_str!("../../../../crates/agent-core/tests/fixtures/claude-turn-approval.ndjson");
@@ -229,6 +230,65 @@ fn only_the_answer_to_a_stop_takes_it_back() {
             replay.session.status().alive,
             "an agent that answered is not ended"
         );
+    });
+}
+
+#[test]
+fn an_answer_to_stop_takes_it_back_while_the_turn_goes_on() {
+    for refused in [false, true] {
+        with_hung_agents(|replay| {
+            replay.session.interrupt();
+            replay.settle();
+            assert!(replay.session.lifecycle().stop_asked.is_some());
+            let mut answer = replay.answer_to_stop();
+            if refused && answer["id"].is_number() {
+                answer = json!({"id": answer["id"], "error": {"code": -32600, "message": "no"}});
+            } else if refused {
+                answer["response"]["subtype"] = json!("error");
+                answer["response"]["error"] = json!("no");
+            }
+            replay.print(&answer.to_string());
+            assert_eq!(replay.session.lifecycle().stop_asked, None, "{answer}");
+            let status = replay.session.status();
+            assert!(status.alive && status.running_turn);
+        });
+    }
+}
+
+#[test]
+fn a_late_answer_to_an_older_stop_leaves_a_stop_from_a_card_unanswered() {
+    in_loop(|ctx| {
+        let hang = Fault {
+            launch: 0,
+            step: step_of(&["text_delta"]),
+            kind: FaultKind::Hang,
+        };
+        let replay = Replay::with_faults(ctx, RECORDING, &[hang]);
+        replay.play_until_silent();
+        let asked = || replay.session.lifecycle().stop_asked.is_some();
+        replay.session.interrupt();
+        replay.settle();
+        let late = replay.answer_to_stop();
+        let ended =
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        replay.print(&ended.to_string());
+        assert!(!asked() && !replay.session.status().running_turn);
+
+        replay.say("Go on.");
+        let recorded = steps(RECORDING);
+        replay.print(&recorded[step_of(&["\"subtype\":\"init\""])].line());
+        let card = json!({"type": "control_request", "request_id": "card", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit", "tool_use_id": "edit",
+            "input": {"file_path": "/work/repo/calc.py", "old_string": "a", "new_string": "b"}}});
+        replay.print(&card.to_string());
+        assert!(replay.session.status().running_turn && !asked());
+        replay.session.respond_approval("card", Decision::Cancel);
+        replay.settle();
+        assert!(asked());
+        replay.print(&late.to_string());
+        assert!(asked(), "the answer was to the older Stop");
+        replay.print(&ended.to_string());
+        assert!(!asked());
     });
 }
 

@@ -97,7 +97,7 @@ enum Pending {
     ThreadStart,
     TurnStart(SubmittedModel),
     Compact,
-    Interrupt,
+    Interrupt(String),
     Steer(UserInput),
     DelegatedSteer(String),
     Models(String),
@@ -185,6 +185,7 @@ pub struct CodexAdapter {
     turn_id: Option<String>,
     turn_open: bool,
     interrupt_sent: bool,
+    interrupt_id: Option<String>,
     model: Option<String>,
     model_selected_during_start: bool,
     selection_revision: u64,
@@ -250,6 +251,7 @@ impl CodexAdapter {
             turn_id: None,
             turn_open: false,
             interrupt_sent: false,
+            interrupt_id: None,
             model: None,
             model_selected_during_start: false,
             selection_revision: 0,
@@ -1334,6 +1336,7 @@ impl CodexAdapter {
         self.turn_open = false;
         self.turn_id = None;
         self.interrupt_sent = false;
+        self.interrupt_id = None;
         self.compact_pending = false;
         out.push(Envelope::new(Event::TurnCompleted {
             state,
@@ -1963,12 +1966,19 @@ impl CodexAdapter {
         let mut updates = Vec::new();
         self.clear_worker_waits(&mut updates);
         self.outbox.events.extend(updates);
+        Some(self.interrupt_line(&thread, &turn))
+    }
+
+    /// Returns the `turn/interrupt` for `turn`, and keeps the id its answer is reported under.
+    fn interrupt_line(&mut self, thread: &str, turn: &str) -> String {
         self.interrupt_sent = true;
-        Some(self.request(
-            Pending::Interrupt,
+        let id = format!("codex-interrupt-{}", self.next_id + 1);
+        self.interrupt_id = Some(id.clone());
+        self.request(
+            Pending::Interrupt(id),
             "turn/interrupt",
             json!({"threadId": thread, "turnId": turn}),
-        ))
+        )
     }
 
     /// Handles a `Command::SubmitForm`.
@@ -2355,7 +2365,21 @@ impl CodexAdapter {
                     }));
                 }
             }
-            (Pending::Interrupt | Pending::Compact, _, _) => {}
+            (Pending::Interrupt(id), Some(result), _) => out.push(
+                Envelope::new(Event::ControlResult {
+                    ok: Some(result.clone()),
+                    error: None,
+                })
+                .request(id),
+            ),
+            (Pending::Interrupt(id), None, error) => out.push(
+                Envelope::new(Event::ControlResult {
+                    ok: None,
+                    error: Some(error.unwrap_or_else(|| "turn/interrupt failed".to_owned())),
+                })
+                .request(id),
+            ),
+            (Pending::Compact, _, _) => {}
         }
     }
 
@@ -2453,6 +2477,7 @@ impl Adapter for CodexAdapter {
         self.turn_open = false;
         self.effective_mode = None;
         self.interrupt_sent = false;
+        self.interrupt_id = None;
         self.approvals.clear();
         self.questions.clear();
         self.forms.clear();
@@ -2675,12 +2700,7 @@ impl Adapter for CodexAdapter {
                 else {
                     return Ok(Vec::new());
                 };
-                self.interrupt_sent = true;
-                let line = self.request(
-                    Pending::Interrupt,
-                    "turn/interrupt",
-                    json!({"threadId": thread, "turnId": turn}),
-                );
+                let line = self.interrupt_line(&thread, &turn);
                 Ok(vec![Action::Write(vec![line])])
             }
             Command::Approve {
@@ -2720,6 +2740,9 @@ impl Adapter for CodexAdapter {
                     )));
                 };
                 self.remember_settled_request(request, approval.scope.clone());
+                if decision == Decision::Cancel {
+                    self.interrupt_id = None;
+                }
                 if approval.form {
                     let result = match decision {
                         Decision::Allow | Decision::AllowForSession | Decision::AllowAlways => {
@@ -2995,6 +3018,10 @@ impl Adapter for CodexAdapter {
 
     fn active_turn(&self) -> Option<String> {
         self.turn_id.clone().filter(|_| self.turn_open)
+    }
+
+    fn interrupt_request(&self) -> Option<String> {
+        self.interrupt_id.clone()
     }
 
     fn supervise_as_child(&mut self) {
@@ -5865,6 +5892,66 @@ mod tests {
             }
         ));
         assert!(a.encode(Command::Interrupt).expect("idle again").is_empty());
+    }
+
+    #[test]
+    fn the_answer_to_an_interrupt_carries_the_id_it_was_exposed_with() {
+        for (answer, refusal) in [
+            (json!({"result": {}}), None),
+            (
+                json!({"error": {"code": -32600, "message": "no active turn"}}),
+                Some("no active turn"),
+            ),
+            (json!({}), Some("turn/interrupt failed")),
+        ] {
+            let mut a = in_turn();
+            let mut line = answer;
+            line["id"] = one_write(a.encode(Command::Interrupt).expect("stop"))["id"].clone();
+            let id = a.interrupt_request().expect("an exposed id");
+            let out = a.feed(&line.to_string());
+            assert_eq!(out.len(), 1, "{out:?}");
+            assert_eq!(out[0].request.as_ref(), Some(&id));
+            assert!(
+                matches!(&out[0].event, Event::ControlResult { ok, error }
+                    if ok.is_some() == refusal.is_none() && error.as_deref() == refusal),
+                "{out:?}"
+            );
+            assert!(a.turn_open, "the answer alone does not end the turn");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_id_belongs_to_the_newest_stop_of_the_running_turn() {
+        let mut a = in_turn();
+        a.encode(Command::Interrupt).expect("stop");
+        let first = a.interrupt_request();
+        assert!(first.is_some());
+        let asked = json!({"network": {"enabled": true}});
+        let (request, ..) = card(&a.feed(&permissions_frame(4, asked)));
+        a.encode(approve_cmd(&request, Decision::Cancel))
+            .expect("stop from a card that interrupts");
+        let second = a.interrupt_request();
+        assert!(second.is_some() && second != first);
+
+        let command = approval_request("5", "item/commandExecution/requestApproval");
+        let request = a.feed(&command)[0].request.clone().expect("a card");
+        a.encode(approve_cmd(&request, Decision::Cancel))
+            .expect("stop from a card with no interrupt of its own");
+        assert_eq!(a.interrupt_request(), None);
+
+        a.encode(Command::Interrupt).expect("stop");
+        assert!(a.interrupt_request().is_some());
+        a.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"interrupted"}}}"#);
+        assert_eq!(a.interrupt_request(), None, "its turn ended");
+
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2"}}}"#);
+        a.encode(Command::Interrupt).expect("stop");
+        a.handshake();
+        assert_eq!(
+            a.interrupt_request(),
+            None,
+            "a new process was asked nothing"
+        );
     }
 
     fn approval_request(id: &str, method: &str) -> String {

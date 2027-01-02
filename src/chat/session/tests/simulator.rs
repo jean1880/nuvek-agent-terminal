@@ -1024,6 +1024,20 @@ impl<'a> Replay<'a> {
         }
     }
 
+    /// Prints `line` as the running agent, also when the agent is hung.
+    pub(super) fn print(&self, line: &str) {
+        (self.agent().1.print)(line);
+        self.settle();
+    }
+
+    /// The agent's bare answer to the newest Stop it has not read, without the end of the turn.
+    pub(super) fn answer_to_stop(&self) -> Value {
+        let (_, agent) = self.agent();
+        let unread = agent.unread.borrow();
+        let stop = unread.iter().rev().find(|line| is_interrupt(line));
+        reply_to(stop.expect("an unread Stop")).swap_remove(0)
+    }
+
     /// Plays on through every fault, with a user who tries again, until all is at rest.
     fn live_through(&self) {
         let mut stopped = None;

@@ -1,5 +1,11 @@
 # Third-party notices
 
+## Docker's default seccomp profile (tests only)
+
+`.config/sandbox-seccomp.json` is the default profile of `github.com/moby/profiles`
+(`seccomp/v0.3.0`, Apache-2.0) with three rules added at its end. Only `make test-sandbox` uses it;
+it is in no package.
+
 ## Model Context Protocol Rust SDK
 
 The headless `--cross-agent-mcp` mode and the Local agent's MCP client

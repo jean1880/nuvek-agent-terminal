@@ -2,7 +2,7 @@ use super::*;
 use agent_core::event::{Decision, Envelope, Event, ResponseCapability};
 use agent_kit::merge_queue::{join, Ask, Reply, Resolver, RunEnd, Runner, Sandbox};
 use agent_kit::store::{MergeEntry, MergeQueueSettings, MergeState};
-use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+use agent_kit::test_support::{git, git_or_skip, init_repo_at, sandbox_required};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender, TryRecvError};
@@ -128,7 +128,8 @@ fn a_conflict_goes_to_an_agent_and_its_second_answer_is_proven_and_merged() {
         return;
     }
     let Ok(sandbox) = Sandbox::find() else {
-        assert!(!crate::testutil::in_ci(), "bubblewrap is not installed");
+        let must = crate::testutil::in_ci() || sandbox_required();
+        assert!(!must, "bubblewrap is not installed");
         return;
     };
     in_context(async {
@@ -201,6 +202,7 @@ fn a_conflict_goes_to_an_agent_and_its_second_answer_is_proven_and_merged() {
         let ended = run.join().unwrap();
         if let Err(why) = &ended {
             if why.contains("The sandbox for the tests does not start here") {
+                assert!(!sandbox_required(), "{why}");
                 eprintln!("SKIPPED: {why}");
                 return stop(&sup).await;
             }

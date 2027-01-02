@@ -60,6 +60,11 @@ pub fn git_or_skip() -> bool {
     installed
 }
 
+/// Returns whether this run exists to test the merge queue's sandbox, so that none may skip it.
+pub fn sandbox_required() -> bool {
+    std::env::var_os("AGENT_TERMINAL_SANDBOX_REQUIRED").is_some_and(|v| !v.is_empty())
+}
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

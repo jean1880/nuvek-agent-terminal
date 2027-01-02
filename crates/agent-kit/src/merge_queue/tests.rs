@@ -1,5 +1,7 @@
 use super::*;
-use crate::test_support::{git as sh, git_or_skip, git_output as sh_output, init_repo_at};
+use crate::test_support::{
+    git as sh, git_or_skip, git_output as sh_output, init_repo_at, sandbox_required,
+};
 use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -1342,10 +1344,13 @@ fn working_bubblewrap() -> Result<Sandbox, String> {
     }
 }
 
-/// Returns the system's bubblewrap when it starts here, else says so.
+/// Returns the system's bubblewrap when it starts here, else says so, or fails where it must start.
 fn bubblewrap_or_skip() -> Option<Sandbox> {
     working_bubblewrap()
-        .inspect_err(|why| eprintln!("SKIPPED, the test sandbox does not start here: {why}"))
+        .inspect_err(|why| {
+            assert!(!sandbox_required(), "the test sandbox must start: {why}");
+            eprintln!("SKIPPED, the test sandbox does not start here: {why}");
+        })
         .ok()
 }
 
@@ -1353,7 +1358,10 @@ fn bubblewrap_or_skip() -> Option<Sandbox> {
 fn sandbox_tests_say_whether_they_ran() {
     match working_bubblewrap() {
         Ok(_) => println!("merge queue sandbox tests: RUN, bubblewrap starts here"),
-        Err(why) => println!("merge queue sandbox tests: SKIPPED, nothing was confined: {why}"),
+        Err(why) => {
+            assert!(!sandbox_required(), "the test sandbox must start: {why}");
+            println!("merge queue sandbox tests: SKIPPED, nothing was confined: {why}");
+        }
     }
     let in_ci = std::env::var("CI").is_ok_and(|ci| !matches!(ci.trim(), "" | "0" | "false"));
     assert!(
@@ -1497,12 +1505,22 @@ fn a_cargo_project_is_tested_offline_with_the_toolchain_shown_to_it() {
         return;
     };
     let Some(home) = home() else { return };
-    let tools = [home.join(".cargo"), home.join(".rustup")];
+    let places = [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")];
+    let tools = places.map(|(variable, folder)| {
+        std::env::var_os(variable).map_or_else(|| home.join(folder), PathBuf::from)
+    });
     if !tools[0].join("bin/cargo").exists() || !tools[1].is_dir() {
+        assert!(!sandbox_required(), "no rustup toolchain: {tools:?}");
         eprintln!("no rustup toolchain in the home folder; skipping");
         return;
     }
-    let Some(mut f) = fixture("cargo test --offline") else {
+    let mut command = "cargo test --offline".to_owned();
+    for ((variable, folder), dir) in places.iter().zip(&tools) {
+        if *dir != home.join(folder) {
+            command = format!("{variable}='{}' {command}", dir.display());
+        }
+    }
+    let Some(mut f) = fixture(&command) else {
         return;
     };
     f.queue.settings.readable = tools.to_vec();

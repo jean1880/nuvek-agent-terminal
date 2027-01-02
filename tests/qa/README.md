@@ -13,6 +13,7 @@ Everything runs through the Makefile, with standard tools: `cargo nextest` for t
 | `make coverage` | The suite and the display tests instrumented; HTML and lcov in `target/qa-artifacts/coverage`; fails under `COVERAGE_FLOOR` (Makefile) | CI on every push to master; a release requires it on the release commit |
 | `make test-one T=<name>` | The tests whose names contain `<name>`, display tests included, one at a time | You, rerunning one test |
 | `make test-ci T=<name>` | The same as `test-one`, in a container standing for CI's system (docker or podman; [building.md](../../docs/building.md)) | You, checking a test against CI's git and missing tools |
+| `make test-sandbox` | The merge queue's tests in a container that may start its sandbox; fails when the sandbox does not start ([rights and risks](../../docs/building.md#the-merge-queues-sandbox-tests)) | CI on the forge, after `make coverage`; you, after changing the merge queue's sandbox |
 | `make test-stress T=<name> [N=30]` | The tests whose names contain `<name>`, `N` times over, no retries, failures summarised at the end. Tests in each pass run in parallel, as in `make test`, so they load each other | You, proving a flaky test fixed (a fix needs a clean stress run, not one green CI) |
 | `make bench T=<name>` | The benchmarks and measurements whose names contain `<name>`, optimised build (`measure` profile: release without LTO), output shown, the `default-filter` exclusions included, one at a time | You, measuring a cost (`resize_cost`, `append_bench`, `stream_cost`) |
 | `make test-gdb T=<name>` | The test whose name contains `<name>` under gdb in batch mode: on a crash, the backtrace, the faulting instructions and the library (or JIT code) holding them, with the GTK renderer named | CI, when a gate or coverage run fails; you, when a test dies by a signal with no panic text |
@@ -111,6 +112,9 @@ comments, absolute paths (no `~` or `$HOME`).
 | `BENCH_PROFILE` | `make bench`'s cargo profile: `measure` (default, release without LTO), `release` (exactly what ships, slow to build) or `dev` |
 | `NEXTEST_PROFILE` | The `.config/nextest.toml` profile (`default`; CI uses `ci`) |
 | `COVERAGE_FLOOR` | `make coverage`'s minimum line coverage |
+
+`make test-sandbox` sets `AGENT_TERMINAL_SANDBOX_REQUIRED=1`: a merge queue test that would skip for
+want of a sandbox fails instead.
 
 **Never set these yourself.** The app sets them for the agent processes it starts, and tests
 check that it does: `AGENT_TERMINAL_DELEGATION_ENDPOINT`, `_INSTANCE`, `_CAP` and

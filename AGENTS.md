@@ -1990,6 +1990,9 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    to master, under coverage (`make coverage` holds `COVERAGE_FLOOR`). Nothing reports a red run
    there, so whoever merges looks at master's run afterwards (a newer merge replaces a run that
    has not ended), and master must be green before a release. The release runs the whole suite (`make check`) and coverage again on its own commit.
+   On the forge that run also does `make test-sandbox`: the merge queue's tests in a container of
+   their own where bubblewrap must start. Its rights are listed in `docs/building.md`; never widen them
+   there, and never give them to a whole job.
    A test that reads the source tree is a guard test: it goes in `tests/` or in `SOURCE_GUARDS`,
    so that every pull request runs it. Never run a test script by hand. GTK tests refuse to run
    outside the make targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`

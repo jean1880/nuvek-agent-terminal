@@ -65,6 +65,14 @@ jobs:
         run: |
           make coverage
           echo "tested_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # The job's own container may not start a sandbox, so these tests get a second one on the same
+      # engine, from the same image, with the rights docs/building.md lists. Forge only: GitHub's
+      # runners refuse the sandbox, so there these tests skip and say so.
+      - name: The merge queue's tests, where its sandbox must start
+        if: github.server_url != 'https://github.com'
+        run: |
+          image=$(docker inspect --format '{{.Config.Image}}' "$(hostname)")
+          make test-sandbox CONTAINER=docker CI_IMAGE="$image" SANDBOX_ARCHIVER='cargo llvm-cov nextest-archive --no-clean'
       - name: Save the build cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -27,6 +27,7 @@ pub(super) struct Readback {
     note: Option<String>,
     sandboxed: bool,
     sandbox_network: bool,
+    files_only: bool,
     plan_turns: PlanTurns,
 }
 
@@ -101,6 +102,12 @@ impl Readback {
             && matches!(self.driver, Some(Driver::Claude | Driver::Codex))
             && self.mode.is_some();
         self.sandbox_network = self.sandboxed && sandboxed.is_some_and(|s| s.network);
+        self
+    }
+
+    /// Sets whether the worker was launched with no tool but those for files.
+    pub(super) fn with_files_only(mut self, files_only: bool) -> Self {
+        self.files_only = files_only;
         self
     }
 
@@ -192,13 +199,18 @@ impl Readback {
                         .zip(tools)
                         .zip(servers)
                         .is_some_and(|((m, t), s)| {
-                            agent_core::delegation::launch::claude_child_init_ok_with_grants(
-                                m,
-                                self.sandboxed,
-                                &t,
-                                &s,
-                                &self.child_mcp,
-                            )
+                            use agent_core::delegation::launch;
+                            if self.files_only {
+                                launch::claude_files_child_init_ok(&t, &s)
+                            } else {
+                                launch::claude_child_init_ok_with_grants(
+                                    m,
+                                    self.sandboxed,
+                                    &t,
+                                    &s,
+                                    &self.child_mcp,
+                                )
+                            }
                         });
                     if !self.init {
                         return self.stop(

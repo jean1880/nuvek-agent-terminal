@@ -97,6 +97,7 @@ pub(crate) struct BindingRequest {
     pub child_mcp: ChildMcpGrants,
     pub inherit_mcp: Option<InheritMcpSource>,
     pub sandboxed: Option<SandboxedCommands>,
+    pub files_only: bool,
 }
 
 /// A fully prepared, immutable binding.
@@ -205,6 +206,7 @@ pub(crate) struct AuthorityParams {
     pub live: Rc<dyn Fn() -> LiveAuthority>,
     pub child_mcp: Rc<RefCell<ChildMcpGrants>>,
     pub sandboxed: Option<SandboxedCommands>,
+    pub files_only: bool,
     pub sandbox_live: Rc<dyn Fn() -> bool>,
     pub claude_sandbox_broken: Rc<dyn Fn() -> bool>,
 }

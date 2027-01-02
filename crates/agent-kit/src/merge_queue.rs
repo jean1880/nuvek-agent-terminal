@@ -1,6 +1,12 @@
+mod answer;
 mod claim;
 mod confine;
+mod kept_tests;
+mod own_worktree;
 mod repo;
+mod resolve;
+mod rust_items;
+mod rust_tokens;
 mod scratch;
 #[cfg(test)]
 mod tests;
@@ -11,7 +17,10 @@ use std::time::{Duration, Instant};
 
 pub use confine::Sandbox;
 use confine::{check_readable, secret_folders, View};
+pub use own_worktree::OwnWorktree;
 use repo::{NotMoved, Repo};
+pub use resolve::{Ask, Reply, Resolver, RESOLVE_TIME, RESOLVE_TRIES};
+use resolve::{Place, Trouble};
 use scratch::{clear, sweep, Made, Scratch};
 
 use crate::exec::{run_command_tailed, TailedEnd};
@@ -68,6 +77,8 @@ pub enum Step {
     TestsPassed,
     BranchMoved,
     Finished,
+    AgentStarting,
+    AnswerKept,
 }
 
 /// Why a run of the queue ended without an error.
@@ -84,6 +95,7 @@ pub struct Runner<'a, S> {
     pub sandbox: Sandbox,
     pub cancel: &'a AtomicBool,
     pub on_step: &'a dyn Fn(i64, Step),
+    pub resolver: Option<&'a dyn Resolver>,
 }
 
 /// Checks what the user chose for a queue, and that its collecting branch may be moved.
@@ -279,8 +291,32 @@ impl<S: QueueStore> Runner<'_, S> {
             }
             Err(why) => return self.aside(entry, MergeState::Unmergeable, &before, None, why),
         }
+        let at = Place {
+            queue,
+            repo,
+            root,
+            entry,
+            before: &before,
+        };
+        if let (Some(answer), Some(_)) = (&entry.resolution.answer, self.resolving(queue)) {
+            if scratch.has_commit(answer)? && scratch.merges(answer, &before, &entry.branch_tip)? {
+                self.probe(settings, repo, &scratch)?;
+                return self.try_answer(at, answer);
+            }
+        }
         let merge = match scratch.merge(&before, &entry.branch_tip, &entry.branch)? {
             Made::Commit(merge) => merge,
+            Made::Aside(MergeState::Conflict, output) => {
+                if self.resolving(queue).is_some() {
+                    self.probe(settings, repo, &scratch)?;
+                }
+                let trouble = Trouble {
+                    state: MergeState::Conflict,
+                    exit_code: None,
+                    output,
+                };
+                return self.resolve(at, trouble);
+            }
             Made::Aside(state, why) => return self.aside(entry, state, &before, None, why),
         };
         (self.on_step)(entry.id, Step::MergeMade);
@@ -288,7 +324,7 @@ impl<S: QueueStore> Runner<'_, S> {
         if let Some(why) = scratch.checkout(&before, &merge)? {
             return self.aside(entry, MergeState::Unmergeable, &before, None, why);
         }
-        self.test(settings, repo, &scratch, entry, &before, &merge)
+        self.test(at, &scratch, &merge)
     }
 
     fn view<'v>(
@@ -330,15 +366,14 @@ impl<S: QueueStore> Runner<'_, S> {
         }
     }
 
-    fn test(
-        &self,
-        settings: &MergeQueueSettings,
-        repo: &Repo,
-        scratch: &Scratch<'_>,
-        entry: &MergeEntry,
-        before: &str,
-        merge: &str,
-    ) -> Result<(), String> {
+    fn test(&self, at: Place<'_>, scratch: &Scratch<'_>, merge: &str) -> Result<(), String> {
+        let Place {
+            repo,
+            entry,
+            before,
+            ..
+        } = at;
+        let settings = &at.queue.settings;
         let id = entry.id;
         let record = (
             before.to_owned(),
@@ -367,13 +402,14 @@ impl<S: QueueStore> Runner<'_, S> {
                 (self.on_step)(id, Step::TestsPassed);
                 self.land(settings, repo, entry, before, merge)
             }
-            TailedEnd::Exited(status) => self.aside(
-                entry,
-                MergeState::TestsFailed,
-                before,
-                status.code(),
-                output,
-            ),
+            TailedEnd::Exited(status) => {
+                let trouble = Trouble {
+                    state: MergeState::TestsFailed,
+                    exit_code: status.code(),
+                    output,
+                };
+                self.after_failed_tests(at, merge, trouble)
+            }
             TailedEnd::TimedOut => self.aside(entry, MergeState::TimedOut, before, None, output),
             TailedEnd::Cancelled => self.requeue(entry),
         }

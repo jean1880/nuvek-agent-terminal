@@ -374,8 +374,10 @@ Agents on another machine, sub-agents, and the other agents are not locked.
   [Merging back](reference.md#merging-back).
 - **Merge queue**: hand over finished worker branches and go on working. Each is merged into a
   branch you choose and tested there in a sandbox, one at a time; the ones that conflict or fail
-  are set aside with the end of their output, and the queue goes on. Your default branch and your
-  checkout are never changed. See [The merge queue](reference.md#the-merge-queue).
+  are set aside with the end of their output, and the queue goes on. If you choose an agent for it,
+  that agent first tries to resolve a conflict, and its answer must keep every test and pass them
+  all. Your default branch and your checkout are never changed. See
+  [The merge queue](reference.md#the-merge-queue).
 - **Work report**: what became of every task since yesterday evening, or since any hour you choose,
   with what needs you first. See [The work report](reference.md#the-work-report).
 

@@ -503,7 +503,17 @@ pub fn remove(main_toplevel: &Path, path: &Path) -> Result<(), String> {
         "--".into(),
         path.as_os_str().to_os_string(),
     ];
-    git_raw(main_toplevel, args, &[], WORKTREE_TIMEOUT_SECS)
+    let settings = crate::git::settings_in(path);
+    let quiet = if settings.is_empty() {
+        Vec::new()
+    } else {
+        crate::merge::config_env(&settings)
+    };
+    let env: Vec<(&str, &std::ffi::OsStr)> = quiet
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_ref()))
+        .collect();
+    git_raw(main_toplevel, args, &env, WORKTREE_TIMEOUT_SECS)
         .map(|_| ())
         .map_err(with_prune_hint)
 }

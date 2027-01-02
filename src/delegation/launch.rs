@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use agent_core::adapter::Driver;
 use agent_core::delegation::launch::{
-    claude_child_args, claude_parent_args, merge_inherited_mcp_servers, overlay_file_name,
-    overlay_sweep_candidate, parse_claude_json_mcp_servers, parse_mcp_json_servers, ChildMcpGrants,
-    InheritedMcpServer,
+    claude_child_args, claude_files_child_args, claude_files_child_overlay, claude_parent_args,
+    merge_inherited_mcp_servers, overlay_file_name, overlay_sweep_candidate,
+    parse_claude_json_mcp_servers, parse_mcp_json_servers, ChildMcpGrants, InheritedMcpServer,
 };
 use agent_core::delegation::{CapabilityToken, DelegationBinding};
 
@@ -173,6 +173,9 @@ fn prepare_with(
     if !req.bridge_command.is_absolute() || !req.endpoint.is_absolute() {
         return Err("the bridge command and the endpoint must be absolute paths".to_owned());
     }
+    if req.files_only && (req.driver, req.role) != (Driver::Claude, Role::Child) {
+        return Err("only a Claude child can be limited to files".to_owned());
+    }
     let token = CapabilityToken::from_random(random);
     let binding = DelegationBinding {
         command: utf8(&req.bridge_command, "bridge command")?,
@@ -219,6 +222,7 @@ fn prepare_with(
             let argv_for = |path: &str| -> Result<Vec<String>, String> {
                 match req.role {
                     Role::Root => Ok(claude_parent_args(path)),
+                    Role::Child if req.files_only => Ok(claude_files_child_args(path)),
                     Role::Child => req
                         .task_mode
                         .map(|mode| claude_child_args(mode, path, req.sandboxed))
@@ -231,6 +235,7 @@ fn prepare_with(
             let argv = argv_for(&path_str)?;
             let overlay_value = match req.role {
                 Role::Root => binding.claude_overlay(req.app_pid),
+                Role::Child if req.files_only => claude_files_child_overlay(),
                 Role::Child => binding.claude_child_overlay(req.app_pid, &applied_child_mcp),
             };
             let body = serde_json::to_vec(&overlay_value)
@@ -350,6 +355,28 @@ mod tests {
             inherit_mcp: None,
             mcp_folder: Some("/root/thread".to_owned()),
             sandboxed: None,
+            files_only: false,
+        }
+    }
+
+    #[test]
+    fn a_child_for_files_only_launches_without_any_other_tool() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut req = request(Driver::Claude, Role::Child, private_rundir(tmp.path()));
+        req.files_only = true;
+        req.task_mode = Some(TaskMode::AcceptEdits);
+        let p = prepare_with(&req, [3; 32], 40).expect("child");
+        let args = &p.launch.argv_tail;
+        let at = args.iter().position(|a| a == "--tools").expect("tools");
+        assert_eq!(args[at + 1], "Read,Glob,Grep,Edit,Write,NotebookEdit");
+        assert!(args.contains(&"--restricted".to_owned()));
+        assert!(!args.contains(&"--settings".to_owned()));
+        let overlay = std::fs::read(p.overlay.as_ref().expect("overlay")).expect("read");
+        let overlay: Value = serde_json::from_slice(&overlay).expect("json");
+        assert_eq!(overlay, serde_json::json!({ "mcpServers": {} }));
+        for driver in [Driver::Agy, Driver::Codex, Driver::Local] {
+            req.driver = driver;
+            assert!(prepare_with(&req, [3; 32], 41).is_err(), "{driver:?}");
         }
     }
 

@@ -938,6 +938,8 @@ pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "WebFetch",
     "WebSearch",
 ];
+pub const CLAUDE_CHILD_TOOLS_FILES: &[&str] =
+    &["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit"];
 
 const CLAUDE_OWN_TOOL_PREFIX: &str = "mcp__agent_terminal__";
 
@@ -1054,6 +1056,17 @@ pub fn claude_child_args(
     overlay_path: &str,
     sandbox: Option<super::sandbox::SandboxedCommands>,
 ) -> Vec<String> {
+    let settings = sandbox.map(|s| super::sandbox::claude_sandbox_settings(s, mode).to_string());
+    child_args(overlay_path, settings, child_tools(mode, sandbox.is_some()))
+}
+
+/// Returns the launch arguments of a Claude child that may only read and change files.
+pub fn claude_files_child_args(overlay_path: &str) -> Vec<String> {
+    child_args(overlay_path, None, CLAUDE_CHILD_TOOLS_FILES)
+}
+
+/// Returns the launch arguments of a Claude child with these settings and no tool but `tools`.
+fn child_args(overlay_path: &str, settings: Option<String>, tools: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = [
         "--restricted",
         "--strict-mcp-config",
@@ -1067,12 +1080,12 @@ pub fn claude_child_args(
     .iter()
     .map(|s| (*s).to_owned())
     .collect();
-    if let Some(sandbox) = sandbox {
+    if let Some(settings) = settings {
         args.push("--settings".to_owned());
-        args.push(super::sandbox::claude_sandbox_settings(sandbox, mode).to_string());
+        args.push(settings);
     }
     args.push("--tools".to_owned());
-    args.push(child_tools(mode, sandbox.is_some()).join(","));
+    args.push(tools.join(","));
     args
 }
 
@@ -1133,8 +1146,7 @@ pub fn claude_child_init_ok_with_grants(
     init_mcp_servers: &[String],
     grants: &ChildMcpGrants,
 ) -> bool {
-    let expected = child_tools(mode, sandboxed);
-    let required = child_core(mode, sandboxed);
+    let (expected, required) = (child_tools(mode, sandboxed), child_core(mode, sandboxed));
     let tool_allowed = |t: &str| {
         if expected.contains(&t) {
             return true;
@@ -1160,6 +1172,21 @@ pub fn claude_child_init_ok_with_grants(
             .all(|name| unique_servers.contains(name));
 
     tools_ok && servers_ok
+}
+
+/// Checks the `system/init` of a Claude child that may only read and change files.
+pub fn claude_files_child_init_ok(init_tools: &[String], init_mcp_servers: &[String]) -> bool {
+    init_mcp_servers.is_empty()
+        && init_tools
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            == CLAUDE_CHILD_TOOLS_FILES.iter().copied().collect()
+}
+
+/// Returns the `--mcp-config` overlay of a Claude child that may only read and change files: no server.
+pub fn claude_files_child_overlay() -> Value {
+    json!({ "mcpServers": {} })
 }
 
 /// Returns whether a Codex child started exactly the bridge server.

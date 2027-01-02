@@ -12,6 +12,7 @@ use crate::git::failure_message;
 use crate::merge::config_env;
 
 pub(super) const REPO_TIMEOUT_SECS: u64 = 30;
+const LAY_OUT_SECS: u64 = 600;
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 const LONGEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
@@ -72,6 +73,15 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Returns what git said on its output, or as an error why it failed.
+fn answered(out: Output) -> Result<Vec<u8>, String> {
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(failure_message(&out.stderr))
     }
 }
 
@@ -155,14 +165,28 @@ impl Repo {
         self.run_with(args, clean_env())
     }
 
+    /// Runs git as [`Self::run`] does, but on the files of a linked worktree whose settings folder is `admin`.
+    pub fn ask_in(&self, worktree: &Path, admin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut env = clean_env();
+        for (name, at) in [
+            ("GIT_DIR", self.view.0.as_path()),
+            ("GIT_OBJECT_DIRECTORY", &self.objects),
+            ("GIT_WORK_TREE", worktree),
+            ("GIT_INDEX_FILE", &admin.join("index")),
+        ] {
+            env.push(pair(name, &at.to_string_lossy()));
+        }
+        answered(run(worktree, args, &env, LAY_OUT_SECS)?)
+    }
+
+    /// Returns the folder that holds the settings folders of linked worktrees.
+    pub fn worktrees(&self) -> PathBuf {
+        self.git_dir.join("worktrees")
+    }
+
     /// Runs git as [`Self::run`] does and returns its output, failing when git does.
     pub fn ask(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let out = self.run(args)?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(failure_message(&out.stderr))
-        }
+        answered(self.run(args)?)
     }
 
     /// Looks something up in the repository's settings file, which git reads as plain data.

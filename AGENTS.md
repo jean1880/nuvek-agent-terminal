@@ -218,7 +218,8 @@ Architectural mandates, standards, and workflows for this codebase.
     Squash and commit or Rebase and merge: the read-only `preflight`/`preflight_branch`, the one
     `commands_for` list the preview shows and the merge runs, and the abort-only
     `merge_with_method`), `merge_queue` (finished branches merged one at a time
-    behind the project's tests), `github` (a branch's pull-request state, the compare URL, the unforced push; it also gives
+    behind the project's tests, and the answers of agents to their conflicts), `github` (a branch's
+    pull-request state, the compare URL, the unforced push; it also gives
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
@@ -302,7 +303,9 @@ Architectural mandates, standards, and workflows for this codebase.
     `delegation_workers.wake` and `woken_seq` (existing workers start at the newest event, so an
     upgrade wakes nobody for old messages) and `delegation_messages_unread`, the partial index the
     inbox reads through. Schema v15 (`store/schema_v15.rs`) adds `merge_queues` and
-    `merge_queue_entries` (`store/merge_queue.rs`). Schema v11 adds `threads.pin_rank` and the
+    `merge_queue_entries` (`store/merge_queue.rs`), and schema v16 (`store/schema_v16.rs`) their
+    columns for the agent that resolves conflicts (`resolver`, `resolve_*`, `resolving`). Schema v11
+    adds `threads.pin_rank` and the
     `thread_tags`, `search_items`, `search_state`, `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
@@ -819,6 +822,34 @@ Architectural mandates, standards, and workflows for this codebase.
   recovered or read then shows why. A branch is checked for work going on or not committed when it
   is asked for and again right before it joins. No wait holds a window: what is said afterwards
   goes to the window if it is open still, or else to another open one.
+- **An agent's answer to a conflict is files, never a commit or a word**: off unless the user chose
+  an agent for the queue (`MergeQueueSettings::resolver`). `merge_queue/resolve.rs` asks a
+  `Resolver` for a conflict, or for failures that both sides do not have alone, at most
+  `RESOLVE_TRIES` times, each counted in the store before the agent starts, so a crash spends the
+  try and never starts a second agent for it; only `Reply::NotStarted`, for an agent that never got
+  its task, gives the try back. The app's resolver (`delegation/queue_agent.rs`) starts a sub-agent
+  with `accept_edits` and the `edit` capability under a root thread without a process; an open
+  request, a time limit, Stop or the app's end stops it, and nothing waits for a user.
+  `ChildSpec::for_merge` limits it to file tools at launch, at its startup check and in
+  `ChildAuthority`, without the bridge or any other MCP server, and it starts no agent. The launch record keeps the limit; a record with one that
+  cannot be read is limited. `queue_agent::keeps_to_files` admits only Claude: offer another driver
+  only once its every call, reads included, passes the app's gate. The worktree is made, checked and
+  removed by `merge_queue::OwnWorktree` through the queue's own git directory, never with
+  `git worktree`. Its settings folder holds the mark `git/own.rs` looks for, and git that the app
+  runs in a marked worktree gets settings that start no hook, file monitor or filter.
+  `merge_queue/answer.rs` reads the worktree into a tree with the queue's own git directory, and the
+  queue makes the merge commit. The rule for tests trusts nothing the agent says. `kept_tests.rs`
+  holds the lines of test files that are not Rust to those git itself merges. Rust is never judged
+  by lines: `rust_tokens.rs` takes a file apart, and `rust_items.rs` merges what decides its tests
+  from the three versions (tests, test modules whole, `mod`, `use`, macros, attributes). The answer
+  must hold exactly that; only ordinary code is free, by a list of what is free, and a file, an item
+  or an attribute it does not know is refused or kept as a test. When both sides changed the same
+  part and git does not settle it, no agent is asked. Two texts that Rust's lexer or a macro can tell
+  apart are never written alike (`Tokens::written`), doubt counts as different, and the limits on
+  length, bracket depth and work bound every recursion over these files. Add a trick to the table in
+  `rust_items/tests.rs`, or to the list in `docs/reference.md` of what the rule cannot see. A kept answer is tested in the same
+  sandbox as any merge and lands by the same `land`; a red tree never lands, also when a side alone
+  is as red. `resolve_tests` and `queue_agent_tests` prove these.
 - **Hand-off briefs are the terminal's, not the CLI's**: a CLI out of quota
   cannot summarize itself, so briefs are built from disk. Every brief goes
   through `agent_core::redact::redact` and is written `0600` in a `0700` directory outside

@@ -9,12 +9,15 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 mod fork;
+mod own;
 mod worktree_base;
 pub use fork::{
     drop_fork_baseline, fork_changes, fork_ref, is_fork_ref, keep_fork_baseline,
     lay_in_fork_worktree, take_fork_baseline, BaselineOutcome, ForkBaseline, ForkChanges, LaidIn,
     FORK_REF_ROOT,
 };
+pub use own::quiet_env;
+pub(crate) use own::{settings_in, OWN_MARK};
 pub use worktree_base::{
     take_worktree_baseline, take_worktree_snapshot, worktree_base_ref, worktree_changes,
     worktree_commit_at, worktree_diff, WORKTREE_BASE_REF_ROOT,
@@ -115,6 +118,7 @@ where
     for (name, value) in env {
         cmd.env(name, value);
     }
+    own::add(&mut cmd, env, &settings_in(dir));
     #[cfg(test)]
     GIT_CALLS.with(|n| n.set(n.get() + 1));
     cmd

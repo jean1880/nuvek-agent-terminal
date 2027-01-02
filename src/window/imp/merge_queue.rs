@@ -4,12 +4,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use agent_core::redact::redact;
-use agent_kit::merge_queue::{check_settings, join, recover, RunEnd, Runner, Sandbox};
+use agent_kit::merge_queue::{
+    check_settings, join, recover, Ask, Reply, Resolver, RunEnd, Runner, Sandbox,
+};
 use agent_kit::store::{MergeEntry, MergeQueue, MergeQueueSettings, Store};
 use gtk4::glib;
 use tracing::{info, warn};
@@ -20,12 +24,14 @@ use super::threads::{off_main, store_job, store_writer, write_job};
 use super::{present_message_over, AgentTerminalWindow};
 use crate::window::diff_panel::SectionMergeAsk;
 use crate::window::merge_queue_model::{
-    entry_words, listed, project_label, project_name, queue_words, sandbox_missing, Activity,
-    QueueForm, COMMAND_NOTE, MAX_MINUTES, SANDBOX_NOTE,
+    agent_was_asked, entry_details, entry_words, listed, project_label, project_name, queue_words,
+    resolver_choices, resolver_note, sandbox_missing, Activity, QueueForm, COMMAND_NOTE,
+    MAX_MINUTES, RESOLVER_GONE, SANDBOX_NOTE,
 };
 
 const WINDOW_WAIT_SECS: u32 = 2;
 const REFRESH_SECS: u32 = 1;
+const STOP_POLL: Duration = Duration::from_millis(200);
 const OUTPUT_HEIGHT: i32 = 220;
 const CANNOT_ADD: &str = "Can't Add to Merge Queue";
 const CANNOT_CHANGE: &str = "Could Not Change the Merge Queue";
@@ -134,6 +140,61 @@ fn say_it_could_not_go_on() {
     }
 }
 
+/// The app's sub-agents as what resolves a queue's conflicts, asked from the queue's own thread.
+struct SubAgents;
+
+impl Resolver for SubAgents {
+    fn ask(&self, ask: &Ask, cancel: &AtomicBool) -> Result<Reply, String> {
+        let (told, answer) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ask, stops) = (ask.clone(), stop.clone());
+        glib::idle_add_once(move || {
+            glib::spawn_future_local(async move {
+                let reply = match crate::delegation::ready().await {
+                    Some(agents) => {
+                        show_new_thread();
+                        agents.resolve_merge(&ask, &stops).await
+                    }
+                    None => Ok(Reply::NotStarted("Sub-agents cannot run now.".to_owned())),
+                };
+                let _ = told.send(reply);
+            });
+        });
+        loop {
+            match answer.recv_timeout(STOP_POLL) {
+                Ok(reply) => return reply,
+                Err(RecvTimeoutError::Timeout) => {
+                    stop.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("The app stopped waiting for the agent.".to_owned());
+                }
+            }
+        }
+    }
+
+    fn done(&self, worktree: &Path) {
+        let worktree = worktree.to_path_buf();
+        glib::idle_add_once(move || {
+            if let Some(agents) = crate::delegation::supervisor() {
+                agents.merge_worktree_read(&worktree);
+            }
+        });
+    }
+}
+
+/// Shows the thread of an agent that has just started in the sidebars.
+fn show_new_thread() {
+    glib::timeout_add_seconds_local_once(REFRESH_SECS, || {
+        let app = gtk4::gio::Application::default().and_downcast::<adw::Application>();
+        for window in app.iter().flat_map(|app| app.windows()) {
+            if let Some(window) = window.downcast_ref::<Window>() {
+                window.imp().refresh_sidebar();
+            }
+        }
+    });
+}
+
 /// Runs a queue until it is empty, or once more when it is running already.
 fn start(queue: &str) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -172,6 +233,7 @@ fn start(queue: &str) {
                 sandbox: sandbox?,
                 cancel: &cancel,
                 on_step: &|_, _| {},
+                resolver: Some(&SubAgents),
             }
             .run(&id)
         }))
@@ -553,6 +615,22 @@ impl AgentTerminalWindow {
             .text(&form.readable)
             .activates_default(true)
             .build();
+        let offered = self.config.borrow();
+        let offered = offered.profiles.iter();
+        let offered = offered
+            .filter(|p| crate::delegation::can_resolve(p))
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let (choices, chosen) = resolver_choices(offered, form.resolver.as_deref());
+        let names: Vec<&str> = choices.iter().map(|(_, name)| name.as_str()).collect();
+        let resolver = adw::ComboRow::builder()
+            .title("Resolve conflicts with")
+            .model(&gtk4::StringList::new(&names))
+            .selected(chosen as u32)
+            .build();
+        if chosen == 0 && form.resolver.is_some() {
+            resolver.set_subtitle(RESOLVER_GONE);
+        }
 
         let error = note("", "error");
         error.set_visible(false);
@@ -580,10 +658,15 @@ impl AgentTerminalWindow {
         tests.add(&command);
         tests.add(&minutes);
         tests.add(&readable);
+        let conflicts = adw::PreferencesGroup::builder()
+            .title("Conflicts")
+            .description(resolver_note())
+            .build();
+        conflicts.add(&resolver);
         let about = adw::PreferencesGroup::new();
         about.add(&notes);
         let page = adw::PreferencesPage::new();
-        for group in [&about, &branches, &tests] {
+        for group in [&about, &branches, &tests, &conflicts] {
             page.add(group);
         }
         let toolbar = adw::ToolbarView::new();
@@ -617,6 +700,9 @@ impl AgentTerminalWindow {
                 command: command.text().into(),
                 minutes: minutes.value() as u64,
                 readable: readable.text().into(),
+                resolver: choices
+                    .get(resolver.selected() as usize)
+                    .and_then(|(profile, _)| profile.clone()),
             };
             let (saved, window, dialog) = (saved.clone(), window.clone(), weak.clone());
             let closed = closed.clone();
@@ -1129,7 +1215,8 @@ impl Manager {
         from: Option<&String>,
     ) -> gtk4::Widget {
         let words = entry_words(entry, doing);
-        if entry.output_tail.trim().is_empty() {
+        let details = entry_details(entry);
+        if details.is_empty() {
             let row = adw::ActionRow::builder()
                 .use_markup(false)
                 .title(&entry.branch)
@@ -1161,13 +1248,23 @@ impl Manager {
             .left_margin(10)
             .right_margin(10)
             .build();
+        let by_agent = agent_was_asked(entry);
+        let what = if by_agent {
+            "What an agent did, and the end of the test output"
+        } else {
+            "End of the test output"
+        };
         output.update_property(&[gtk4::accessible::Property::Label(&format!(
-            "End of the test output of {}",
+            "{what} of {}",
             entry.branch
         ))]);
         let buffer = output.buffer();
-        buffer.set_text(entry.output_tail.trim_end());
-        buffer.place_cursor(&buffer.end_iter());
+        buffer.set_text(&details);
+        buffer.place_cursor(&if by_agent {
+            buffer.start_iter()
+        } else {
+            buffer.end_iter()
+        });
         output.connect_map(|view| {
             view.scroll_to_mark(&view.buffer().get_insert(), 0.0, false, 0.0, 0.0);
         });
@@ -1371,6 +1468,7 @@ cd \"$dir\" && exec \"$@\"
                 test_command: command.into(),
                 timeout_secs: 60,
                 readable: Vec::new(),
+                resolver: None,
             };
             let id = store.save_merge_queue(&settings).unwrap();
             store.merge_queue(&id).unwrap().unwrap()
@@ -1546,6 +1644,171 @@ cd \"$dir\" && exec \"$@\"
         crate::testutil::capture_window(window.upcast_ref(), "merge-queue-list");
         assert!(crate::testutil::icon_only_without_label(root).is_empty());
 
+        dialog.force_close();
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn an_agent_for_conflicts_is_chosen_by_the_user_and_the_list_tells_what_it_did() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let app = test_app("org.test.MergeQueueAgent", true);
+        let ctx = glib::MainContext::default();
+        let window = test_window(&app, &ctx);
+        window.present();
+        let imp = window.imp();
+        for (id, command, offered) in [
+            ("helper", "claude", true),
+            ("private", "claude", false),
+            ("runner", "codex", true),
+            ("starter", "agy", true),
+            ("homemade", "agent-terminal-local", true),
+        ] {
+            imp.config
+                .borrow_mut()
+                .profiles
+                .push(crate::config::Profile {
+                    id: id.into(),
+                    name: id.into(),
+                    command: command.into(),
+                    available_for_delegation: offered,
+                    ..Default::default()
+                });
+        }
+        let queue = project.queue("true");
+        let store = &project.installed.reader;
+        let settings = || store.merge_queue(&queue.id).unwrap().unwrap().settings;
+        imp.open_queue_settings(project.main.clone(), Some(settings()), |_, _| {});
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let row = find_all::<adw::ComboRow>(root).remove(0);
+        assert_eq!(
+            (row.title().as_str(), row.selected()),
+            ("Resolve conflicts with", 0)
+        );
+        let names = row.model().and_downcast::<gtk4::StringList>().unwrap();
+        let names: Vec<String> = (0..names.n_items())
+            .filter_map(|at| names.string(at).map(Into::into))
+            .collect();
+        assert_eq!(names[0], "Off");
+        for other in ["private", "runner", "starter", "homemade"] {
+            assert!(!names.contains(&other.to_owned()), "{other}");
+        }
+        let helper = names.iter().position(|name| name == "helper").unwrap();
+        row.set_selected(helper as u32);
+        row.grab_focus();
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "merge-queue-agent-setting");
+        button_labelled(root, "Save").unwrap().emit_clicked();
+        assert!(pump_until(&ctx, 10, || settings().resolver.as_deref()
+            == Some("helper")));
+        assert!(pump_until(&ctx, 10, || window.visible_dialog().is_none()));
+
+        let writer = &project.installed.writer;
+        for branch in ["good", "bad"] {
+            join(writer, &queue, branch).unwrap();
+        }
+        let ids: Vec<i64> = store
+            .merge_entries(&queue.id)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        store.start_resolution(ids[0], 2).unwrap();
+        store
+            .refuse_answer(ids[0], "The agent removed a test.", Some("- fn kept()"))
+            .unwrap();
+        store
+            .finish_unmoved(ids[0], MergeState::Conflict, "b", None, "CONFLICT")
+            .unwrap();
+        store.start_resolution(ids[1], 2).unwrap();
+        RUNS.with(|runs| {
+            runs.borrow_mut()
+                .insert(queue.id.clone(), Run::over(Activity::Running));
+        });
+        imp.show_merge_queue();
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let working = "An agent is resolving it (try 1 of 2)".to_owned();
+        assert!(pump_until(&ctx, 10, || label_texts(root).contains(&working)));
+        let aside = find_all::<adw::ExpanderRow>(root).remove(0);
+        aside.set_expanded(true);
+        let buffer = find_all::<gtk4::TextView>(root).remove(0).buffer();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        for part in ["The agent removed a test.", "- fn kept()", "CONFLICT"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "merge-queue-agent-resolving");
+        RUNS.with(|runs| runs.borrow_mut().remove(&queue.id));
+        dialog.force_close();
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "needs a display; run through make test-one"]
+    fn a_conflict_no_agent_can_take_is_set_aside_and_the_queue_goes_on() {
+        crate::testutil::gtk_init().expect("GTK");
+        let Some(project) = Project::new() else {
+            return;
+        };
+        let ctx = glib::MainContext::default();
+        for (name, text) in [("good", "one\n"), ("bad", "two\n")] {
+            let at = project.root.join(name);
+            std::fs::write(at.join("a.txt"), text).unwrap();
+            git(&at, &["commit", "-q", "-a", "-m", "change"]);
+        }
+        let store = &project.installed.reader;
+        let mut queue = project.queue("true");
+        queue.settings.resolver = Some("gone".into());
+        store.save_merge_queue(&queue.settings).unwrap();
+        for branch in ["good", "bad"] {
+            join(&project.installed.writer, &queue, branch).unwrap();
+        }
+        start(&queue.id);
+        assert!(pump_until(&ctx, 60, || project.states(&queue.id)
+            == [MergeState::Merged, MergeState::Conflict]
+            && idle(&queue.id)));
+        let aside = store.merge_entries(&queue.id).unwrap().remove(1);
+        assert_eq!(aside.resolution.tries, 0);
+        assert!(aside.resolution.note.contains("Sub-agents cannot run now"));
+
+        let app = test_app("org.test.MergeQueueNoAgent", true);
+        let window = test_window(&app, &ctx);
+        window.present();
+        window.imp().show_merge_queue();
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let rows = || find_all::<adw::ExpanderRow>(root);
+        assert!(pump_until(&ctx, 10, || !rows().is_empty()));
+        rows()[0].set_expanded(true);
+        let output = find_all::<gtk4::TextView>(root).remove(0);
+        let label = "End of the test output of bad";
+        assert!(crate::testutil::has_accessible_label(
+            output.upcast_ref(),
+            label
+        ));
+        dialog.force_close();
+        assert!(pump_until(&ctx, 10, || window.visible_dialog().is_none()));
+
+        window.imp().open_queue_settings(
+            project.main.clone(),
+            Some(queue.settings.clone()),
+            |_, _| {},
+        );
+        let dialog = next_dialog(&ctx, &window, None);
+        let root = dialog.upcast_ref::<gtk4::Widget>();
+        let row = find_all::<adw::ComboRow>(root).remove(0);
+        assert_eq!(row.selected(), 0);
+        assert_eq!(row.subtitle().as_deref(), Some(RESOLVER_GONE));
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "merge-queue-agent-gone");
+        button_labelled(root, "Save").unwrap().emit_clicked();
+        let stored = || store.merge_queue(&queue.id).unwrap().unwrap().settings;
+        assert!(pump_until(&ctx, 10, || stored().resolver.is_none()));
         dialog.force_close();
         window.destroy();
     }

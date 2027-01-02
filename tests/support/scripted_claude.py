@@ -22,6 +22,16 @@ def sandbox_settings():
     return False
 
 
+def own_server():
+    """The app's MCP server as `init` lists it, unless the command line names no server at all."""
+    if "--mcp-config" in sys.argv:
+        overlay = json.loads(Path(sys.argv[sys.argv.index("--mcp-config") + 1]).read_text())
+        if overlay.get("mcpServers") == {}:
+            return []
+    return [{"name": "agent_terminal", "status": "connected"}]
+
+
+servers = own_server()
 sandbox = sandbox_settings()
 with (root / "launches.ndjson").open("a") as launches:
     launches.write(json.dumps({"sandbox": sandbox}) + "\n")
@@ -61,11 +71,16 @@ for line in sys.stdin:
         bootstrap = "startup check" in text
         if not bootstrap and (root / "silent-task").exists():
             continue
+        if not bootstrap and (root / "task-edits").exists():
+            for name, edited in json.loads((root / "task-edits").read_text()).items():
+                Path(name).write_text(edited)
         init_tools = tools + (["Agent"] if (root / "bad-init").exists() else [])
+        if (root / "bridge-tool").exists():
+            init_tools = init_tools + ["mcp__agent_terminal__cross_agent_capabilities"]
         emit({"type": "system", "subtype": "init", "session_id": "synthetic-session",
               "model": model, "cwd": str(root), "tools": init_tools,
               "sandbox_enabled": sandbox,
-              "mcp_servers": [{"name": "agent_terminal", "status": "connected"}]})
+              "mcp_servers": servers})
         emit({"type": "user", "isReplay": True, "message": {"role": "user", "content": text}})
         if bootstrap and (root / "bootstrap-tool").exists():
             emit({"type": "assistant", "message": {"id": f"a-{turn}", "role": "assistant",
@@ -89,7 +104,7 @@ for line in sys.stdin:
             time.sleep(0.01)
         while "[until go]" in text and not bootstrap and not (root / "go").exists():
             time.sleep(0.01)
-        if "hold" not in text or bootstrap:
+        if bootstrap or not re.search(r"\bhold\b", text):
             done = {"type": "result", "subtype": "success", "is_error": False,
                     "session_id": "synthetic-session",
                     "result": "OK" if bootstrap else result_text()}

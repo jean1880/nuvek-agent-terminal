@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+mod resolve_tests;
+
 /// A repository on `main` with a collecting branch `sprint`, its store and a scratch folder.
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -42,6 +44,7 @@ fn fixture(test_command: &str) -> Option<Fixture> {
         test_command: test_command.into(),
         timeout_secs: 60,
         readable: Vec::new(),
+        resolver: None,
     };
     let id = store.save_merge_queue(&settings).unwrap();
     let queue = MergeQueue {
@@ -96,6 +99,7 @@ impl Fixture {
             sandbox,
             cancel,
             on_step,
+            resolver: None,
         }
         .run(&self.queue.id)
     }
@@ -707,6 +711,7 @@ fn run_what_is_left(root: &Path) {
         sandbox: Sandbox::Open,
         cancel: &AtomicBool::new(false),
         on_step: &|_, _| {},
+        resolver: None,
     }
     .run(&queue.id);
 }
@@ -1308,6 +1313,7 @@ fn a_queue_runs_through_the_store_writer() {
         sandbox: Sandbox::Open,
         cancel: &AtomicBool::new(false),
         on_step: &|_, _| {},
+        resolver: None,
     }
     .run(&f.queue.id);
     assert_eq!(end, Ok(RunEnd::Empty));

@@ -15,6 +15,7 @@ mod launch;
 pub(crate) mod managed;
 mod ops;
 mod publish;
+mod queue_agent;
 mod readback;
 mod reconcile;
 mod release;
@@ -30,6 +31,7 @@ mod workspace;
 pub(crate) use authority::withdraw_worker_sandboxes;
 #[cfg(test)]
 pub(crate) use authority::ChildAuthority;
+pub(crate) use queue_agent::can_resolve;
 pub(crate) use services::AppServices;
 pub(crate) use supervisor::Supervisor;
 pub(crate) use workspace::WorktreeLease;

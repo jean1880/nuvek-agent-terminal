@@ -39,7 +39,7 @@ pub(super) fn text(bytes: &[u8]) -> String {
 }
 
 /// Returns everything a git command said.
-fn said(out: &Output) -> String {
+pub(super) fn said(out: &Output) -> String {
     let both = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
     tail_text(&both, false)
 }
@@ -94,16 +94,28 @@ impl<'a> Scratch<'a> {
         Ok(scratch)
     }
 
-    fn git_dir(&self) -> PathBuf {
+    pub fn git_dir(&self) -> PathBuf {
         self.tree.join(".git")
     }
 
     /// Runs git in the scratch repository.
-    fn run(&self, args: &[&str], more: &[(String, String)]) -> Result<Output, String> {
+    pub fn run(&self, args: &[&str], more: &[(String, String)]) -> Result<Output, String> {
         let mut env = clean_env();
         env.push(pair("GIT_DIR", &self.git_dir().to_string_lossy()));
         env.extend_from_slice(more);
         run(&self.tree, args, &env, SCRATCH_TIMEOUT_SECS)
+    }
+
+    /// Returns the setting with which git writes new objects into the real repository.
+    pub fn writes_to_repo(&self) -> (String, String) {
+        pair("GIT_OBJECT_DIRECTORY", &self.repo.objects.to_string_lossy())
+    }
+
+    /// Returns whether `commit` merges exactly `before` and `tip`, in that order.
+    pub fn merges(&self, commit: &str, before: &str, tip: &str) -> Result<bool, String> {
+        let out = self.run(&["rev-list", "--parents", "-n", "1", commit, "--"], &[])?;
+        let wanted = format!("{commit} {before} {tip}");
+        Ok(out.status.success() && text(&out.stdout) == wanted)
     }
 
     /// Returns whether commit `id` can be read.
@@ -133,10 +145,9 @@ impl<'a> Scratch<'a> {
                 "The branch has no commit in common with the collecting branch.".to_owned(),
             ));
         }
-        let into_repo = pair("GIT_OBJECT_DIRECTORY", &self.repo.objects.to_string_lossy());
         let merged = self.run(
             &["merge-tree", "--write-tree", "--name-only", before, tip],
-            &[into_repo.clone(), pair("GIT_ATTR_SOURCE", before)],
+            &[self.writes_to_repo(), pair("GIT_ATTR_SOURCE", before)],
         )?;
         let out = String::from_utf8_lossy(&merged.stdout).into_owned();
         let (tree, told) = out.split_once('\n').unwrap_or((&out, ""));
@@ -150,6 +161,18 @@ impl<'a> Scratch<'a> {
             }
             _ => return Ok(Made::Aside(MergeState::Unmergeable, said(&merged))),
         }
+        let message = format!("Merge branch '{branch}'");
+        self.commit(tree, before, tip, &message).map(Made::Commit)
+    }
+
+    /// Commits `tree` as a merge of `before` and `tip`, moving no branch.
+    pub fn commit(
+        &self,
+        tree: &str,
+        before: &str,
+        tip: &str,
+        message: &str,
+    ) -> Result<String, String> {
         let name = self.repo.setting("user.name");
         let email = self.repo.setting("user.email");
         let (name, email) = match (&name, &email) {
@@ -157,18 +180,9 @@ impl<'a> Scratch<'a> {
             _ => (AUTHOR_NAME, AUTHOR_EMAIL),
         };
         let commit = self.run(
+            &["commit-tree", tree, "-p", before, "-p", tip, "-m", message],
             &[
-                "commit-tree",
-                tree,
-                "-p",
-                before,
-                "-p",
-                tip,
-                "-m",
-                &format!("Merge branch '{branch}'"),
-            ],
-            &[
-                into_repo,
+                self.writes_to_repo(),
                 pair("GIT_AUTHOR_NAME", name),
                 pair("GIT_AUTHOR_EMAIL", email),
                 pair("GIT_COMMITTER_NAME", name),
@@ -177,7 +191,7 @@ impl<'a> Scratch<'a> {
         )?;
         let id = text(&commit.stdout);
         if commit.status.success() && crate::filediff::is_object_id(&id) {
-            Ok(Made::Commit(id))
+            Ok(id)
         } else {
             Err(failure_message(&commit.stderr))
         }
@@ -248,7 +262,7 @@ pub(super) fn sweep(dir: &Path) {
 }
 
 /// Removes a folder however deep it is and whatever permissions tests left in it, following no link.
-fn remove_tree(dir: &Path) -> Result<(), String> {
+pub(super) fn remove_tree(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(found) if found.is_dir() => {}
         Ok(_) => return std::fs::remove_file(dir).map_err(|e| e.to_string()),

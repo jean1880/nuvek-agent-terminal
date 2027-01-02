@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::io::Read;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -9,8 +8,8 @@ use std::time::Instant;
 use crate::filediff::is_object_id;
 use crate::git::{git_output_with_app, QUERY_TIMEOUT_SECS};
 use crate::merge::config_env;
+use crate::worktree::{leads_back, named_by, read_small};
 
-const LINK_FILE_CAP: u64 = 4096;
 const MOST_ASKED: usize = 200;
 const NO_HEAD: &str = "ref: refs/heads/none\n";
 
@@ -75,37 +74,6 @@ pub(super) struct Reader {
     view: View,
     settings: Settings,
     until: Instant,
-}
-
-/// Reads a small regular file of git's own, never through a link.
-fn read_small(path: &Path) -> Option<OsString> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > LINK_FILE_CAP {
-        return None;
-    }
-    let mut held = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
-    file.take(LINK_FILE_CAP).read_to_end(&mut held).ok()?;
-    while held.last().is_some_and(|b| b"\r\n".contains(b)) {
-        held.pop();
-    }
-    Some(OsString::from_vec(held))
-}
-
-/// Returns the folder a linked worktree's `.git` file names.
-fn named_by(file: &Path) -> Option<PathBuf> {
-    let held = read_small(file)?;
-    let named = held.as_bytes().strip_prefix(b"gitdir: ")?;
-    let at = file.parent()?.join(OsStr::from_bytes(named));
-    at.canonicalize().ok()
-}
-
-/// Returns whether git's folder for a linked worktree says it is the one at `worktree`.
-fn leads_back(admin: &Path, worktree: &Path) -> bool {
-    let back = read_small(&admin.join("gitdir")).map(|at| admin.join(at));
-    let top = back.as_deref().and_then(Path::parent);
-    top.and_then(|top| top.canonicalize().ok())
-        .is_some_and(|top| worktree.canonicalize().is_ok_and(|real| real == top))
 }
 
 /// Finds the shared git folder of the repository `dir` is in, from files alone.
@@ -242,12 +210,29 @@ impl Reader {
         (admin.parent() == Some(ours.as_path()) && leads_back(&admin, worktree)).then_some(admin)
     }
 
-    /// Returns whether a linked worktree has something other than `branch` checked out.
-    pub fn is_elsewhere(&self, worktree: &Path, branch: &str) -> bool {
+    /// Returns whether a worktree is off `branch`, on commits the branch may not have.
+    pub fn is_elsewhere(
+        &self,
+        worktree: &Path,
+        branch: &str,
+        tips: &HashMap<String, String>,
+    ) -> bool {
         let head = self
             .admin_of(worktree)
-            .and_then(|admin| read_small(&admin.join("HEAD")));
-        head.is_some_and(|head| head != *format!("ref: refs/heads/{branch}"))
+            .and_then(|admin| read_small(&admin.join("HEAD")))
+            .and_then(|head| head.into_string().ok());
+        let Some(head) = head else {
+            return false;
+        };
+        let on = head.strip_prefix("ref: refs/heads/");
+        if on == Some(branch) {
+            return false;
+        }
+        let at = on.map_or(Some(&head), |name| tips.get(name));
+        match (tips.get(branch), at.filter(|at| is_object_id(at))) {
+            (Some(tip), Some(at)) => self.is_ahead(tip, at) != Some(false),
+            _ => true,
+        }
     }
 
     /// Returns whether a worktree holds changes or new files that no commit does, if that is certain.

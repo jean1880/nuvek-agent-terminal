@@ -455,6 +455,8 @@ fn agent_standing(task: &WorkTask, heard_at: i64, clock: &Clock) -> Option<(Stan
     }
 }
 
+const LEFT_BRANCH: &str = "; its folder left its own branch, so look there for more work";
+
 /// Says what became of a finished agent's work that is in no merge queue.
 fn unqueued_standing(task: &WorkTask) -> (Standing, String) {
     let ended = if task.run == TaskRun::Interrupted {
@@ -462,14 +464,16 @@ fn unqueued_standing(task: &WorkTask) -> (Standing, String) {
     } else {
         "finished"
     };
-    let (standing, rest) = match task.branch.as_ref().map(|branch| branch.work) {
+    let branch = task.branch.as_ref();
+    let elsewhere = branch.is_some_and(|branch| branch.elsewhere);
+    let (standing, rest) = match branch.map(|branch| branch.work) {
         None => (Standing::NothingToMerge, "without a branch of its own"),
-        Some(BranchWork::Empty) => (Standing::NothingToMerge, "without a change"),
-        Some(BranchWork::Gone) => (Standing::NothingToMerge, "and its branch is gone"),
-        Some(BranchWork::Elsewhere) => (
+        Some(BranchWork::Empty | BranchWork::Gone) if elsewhere => (
             Standing::NotQueued,
             "but its folder left its own branch; look there for its work",
         ),
+        Some(BranchWork::Empty) => (Standing::NothingToMerge, "without a change"),
+        Some(BranchWork::Gone) => (Standing::NothingToMerge, "and its branch is gone"),
         Some(BranchWork::Uncommitted) => (Standing::NotQueued, "with changes it did not commit"),
         Some(BranchWork::Committed) => (Standing::NotQueued, "but not added to a merge queue"),
         Some(BranchWork::Unbased) => (
@@ -481,7 +485,9 @@ fn unqueued_standing(task: &WorkTask) -> (Standing, String) {
             "but not added to a merge queue; its branch could not be read",
         ),
     };
-    (standing, format!("{ended} {rest}"))
+    let said = branch.is_some_and(|b| matches!(b.work, BranchWork::Empty | BranchWork::Gone));
+    let more = if elsewhere && !said { LEFT_BRANCH } else { "" };
+    (standing, format!("{ended} {rest}{more}"))
 }
 
 /// Returns a task with what the app knows of its agent now.
@@ -557,7 +563,9 @@ fn queued_standing(
     clock: &Clock,
 ) -> (Standing, String) {
     let (standing, reason) = entry_standing(queue, entry, clock);
-    match task.branch.as_ref().map(|branch| branch.work) {
+    let elsewhere = task.branch.as_ref().is_some_and(|branch| branch.elsewhere);
+    let more = if elsewhere { LEFT_BRANCH } else { "" };
+    let (standing, reason) = match task.branch.as_ref().map(|branch| branch.work) {
         Some(BranchWork::Uncommitted) if standing == Standing::Merged => (
             Standing::NotQueued,
             "its commits were merged, but its folder has changes it did not commit".to_owned(),
@@ -566,8 +574,13 @@ fn queued_standing(
             standing,
             format!("{reason}; its folder could not be checked for later changes"),
         ),
+        _ if elsewhere && standing == Standing::Merged => (
+            Standing::NotQueued,
+            format!("its branch was merged ({reason})"),
+        ),
         _ => (standing, reason),
-    }
+    };
+    (standing, format!("{reason}{more}"))
 }
 
 fn task_items(
@@ -911,6 +924,7 @@ pub(crate) mod tests {
                 worktree: PathBuf::from("/wt").join(id),
                 base: Some("abc".into()),
                 work: BranchWork::Committed,
+                elsewhere: false,
             }),
             recent: true,
         }
@@ -1208,7 +1222,6 @@ pub(crate) mod tests {
             (None, Standing::NothingToMerge),
             (Some(BranchWork::Empty), Standing::NothingToMerge),
             (Some(BranchWork::Gone), Standing::NothingToMerge),
-            (Some(BranchWork::Elsewhere), Standing::NotQueued),
             (Some(BranchWork::Unbased), Standing::NotQueued),
             (Some(BranchWork::Committed), Standing::NotQueued),
             (Some(BranchWork::Uncommitted), Standing::NotQueued),
@@ -1317,6 +1330,57 @@ pub(crate) mod tests {
         );
         for work in [BranchWork::Committed, BranchWork::Empty, BranchWork::Gone] {
             assert_eq!(of(work).reason, "into sprint at 03:10");
+        }
+    }
+
+    #[test]
+    fn work_off_the_branch_is_told_beside_what_became_of_the_branch() {
+        let of = |work: BranchWork, state: Option<&str>| {
+            let mut task = worker("w_a");
+            task.branch = task.branch.map(|b| TaskBranch {
+                work,
+                elsewhere: true,
+                ..b
+            });
+            let entries = state.map(|state| queue(vec![entry(&worker_branch("w_a"), state)]));
+            let queues = entries.into_iter().collect();
+            let report = told(vec![task], queues, &Live::default());
+            let mut items = report.sections.into_iter().flat_map(|s| s.items);
+            items
+                .find(|item| item.title == "Task w_a")
+                .expect("the task")
+        };
+        for (work, state, standing, also) in [
+            (BranchWork::Empty, None, Standing::NotQueued, "finished"),
+            (BranchWork::Gone, None, Standing::NotQueued, "finished"),
+            (BranchWork::Committed, None, Standing::NotQueued, "added"),
+            (
+                BranchWork::Committed,
+                Some("merged"),
+                Standing::NotQueued,
+                "its branch was merged (into sprint at 03:10)",
+            ),
+            (
+                BranchWork::Committed,
+                Some("queued"),
+                Standing::NotStarted,
+                "it waits in the merge queue",
+            ),
+            (
+                BranchWork::Committed,
+                Some("conflict"),
+                Standing::SetAside,
+                "conflicts",
+            ),
+        ] {
+            let item = of(work, state);
+            assert_eq!(item.standing, standing, "{work:?} {state:?}");
+            assert!(item.reason.contains(also), "{}", item.reason);
+            assert!(
+                item.reason.contains("left its own branch"),
+                "{}",
+                item.reason
+            );
         }
     }
 

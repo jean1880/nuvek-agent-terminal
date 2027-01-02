@@ -90,16 +90,11 @@ fn read_with(work: &mut WorkSince, until: Instant, user_settings: Option<&Path>)
         let Some(Repository { reader, tips }) = repositories.of(&branch.repo) else {
             continue;
         };
-        let found = match tips.get(&branch.name) {
+        branch.work = match tips.get(&branch.name) {
             None => BranchWork::Gone,
             Some(tip) => work_on(branch, tip, reader),
         };
-        let nothing = matches!(found, BranchWork::Gone | BranchWork::Empty);
-        branch.work = if nothing && reader.is_elsewhere(&branch.worktree, &branch.name) {
-            BranchWork::Elsewhere
-        } else {
-            found
-        };
+        branch.elsewhere = reader.is_elsewhere(&branch.worktree, &branch.name, tips);
     }
 }
 
@@ -133,6 +128,7 @@ mod tests {
                 worktree: repo.join("..").join(name),
                 base: Some(base.into()),
                 work: BranchWork::Unread,
+                elsewhere: false,
             }),
             recent: true,
         }
@@ -209,6 +205,11 @@ mod tests {
 
         /// Reads the worker's branch with the user's settings in `user_settings`, if given.
         fn read_as(&self, user_settings: Option<&Path>) -> BranchWork {
+            self.branch_as(user_settings).work
+        }
+
+        /// Returns the worker's branch as it is read with the settings in `user_settings`, if given.
+        fn branch_as(&self, user_settings: Option<&Path>) -> TaskBranch {
             let mut work = WorkSince {
                 tasks: vec![task(&self.main, "w", &self.base)],
                 queues: Vec::new(),
@@ -216,25 +217,36 @@ mod tests {
             let until = Instant::now() + Duration::from_secs(60);
             read_with(&mut work, until, user_settings);
             assert!(!self.mark().exists(), "a program of the repository ran");
-            work.tasks[0].branch.as_ref().expect("branch").work
+            work.tasks.remove(0).branch.expect("branch")
         }
     }
 
     #[test]
-    fn a_worktree_off_its_branch_is_never_called_empty_or_gone() {
+    fn commits_off_the_branch_are_noticed_whatever_the_branch_holds() {
         let Some(planted) = Planted::new() else {
             return;
         };
         let at = planted.worktree();
-        assert_eq!(planted.read(), BranchWork::Empty);
+        let read = || {
+            let branch = planted.branch_as(None);
+            (branch.work, branch.elsewhere)
+        };
+        let commit = || git(&at, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        assert_eq!(read(), (BranchWork::Empty, false));
         git(&at, &["checkout", "-q", "-b", "other"]);
-        assert_eq!(planted.read(), BranchWork::Elsewhere);
-        git(&at, &["checkout", "-q", "--detach"]);
-        assert_eq!(planted.read(), BranchWork::Elsewhere);
+        assert_eq!(read(), (BranchWork::Empty, false), "nothing is there yet");
+        commit();
+        assert_eq!(read(), (BranchWork::Empty, true));
         git(&at, &["checkout", "-q", "w"]);
-        assert_eq!(planted.read(), BranchWork::Empty);
+        commit();
+        assert_eq!(read(), (BranchWork::Committed, false));
+        git(&at, &["checkout", "-q", "--detach"]);
+        assert_eq!(read(), (BranchWork::Committed, false));
+        commit();
+        assert_eq!(read(), (BranchWork::Committed, true));
+        git(&at, &["checkout", "-q", "w"]);
         git(&at, &["branch", "-m", "w", "renamed"]);
-        assert_eq!(planted.read(), BranchWork::Elsewhere);
+        assert_eq!(read(), (BranchWork::Gone, true));
     }
 
     #[test]

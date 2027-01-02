@@ -1032,12 +1032,18 @@ Architectural mandates, standards, and workflows for this codebase.
   one app-written `failure` that replies to it (`Store::report_undelivered_message`), unless that
   sender is the parent and the worker's own failure just said so. Only a parent's counts as unread
   and wakes; another sender sees it on its next read or wait. Nothing is sent while the app quits.
-- **A worker starts again wherever it left its worktree**: a restart checks the folder, its links,
-  its location and its repository (`workspace::verify_place`), not what is checked out, so a worker
-  that changed branch or detached HEAD goes on there and nothing is moved. A merge's agent and the
+- **A worker starts again wherever it left its worktree**: a worker that changed branch or detached
+  HEAD goes on there and nothing is moved. A launch checks the folder, its links, its location, its
+  repository and that the folder and its own git folder name each other (`workspace::verify_place`),
+  and refuses a branch that is another worker's or is checked out in another worktree too
+  (`verify_launch`; its own branch is always allowed). `recheck_lease` does so before the launch is
+  prepared and again right before the process starts. The git folder is recorded when the worktree
+  is made (`WorktreeLease::admin`, `launch_json.worktree_admin`). A lease without a record takes the
+  one entry of the repository's own worktree list that leads back to its folder, never what its
+  `.git` file says, and is refused when there is none or more than one. A merge's agent and the
   clean-up need the lease's own branch too (`verify_lease`): a worktree off it is kept. Merges act
-  on the lease's branch alone, and the work report says when a folder left it
-  (`BranchWork::Elsewhere`).
+  on the lease's branch alone, and the work report says beside their result when a folder is off it
+  with commits the branch does not have (`TaskBranch::elsewhere`).
 - **Closing or losing one worker never leaves its siblings stale**: a `Close` or
   `GenerationExited` bumps the tree's authority epoch to fence what was in flight and revokes
   only that subtree; `commit_revoke` moves every other worker's token from the replaced epoch to

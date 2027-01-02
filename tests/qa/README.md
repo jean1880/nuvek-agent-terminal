@@ -114,7 +114,7 @@ comments, absolute paths (no `~` or `$HOME`).
 | `COVERAGE_FLOOR` | `make coverage`'s minimum line coverage |
 
 `make test-sandbox` sets `AGENT_TERMINAL_SANDBOX_REQUIRED=1`: a merge queue test that would skip for
-want of a sandbox fails instead.
+want of a sandbox, git, a home folder or a Rust toolchain fails instead.
 
 **Never set these yourself.** The app sets them for the agent processes it starts, and tests
 check that it does: `AGENT_TERMINAL_DELEGATION_ENDPOINT`, `_INSTANCE`, `_CAP` and

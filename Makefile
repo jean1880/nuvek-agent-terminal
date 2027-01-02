@@ -44,7 +44,7 @@ help:
 	@echo "  make test-one T=<name>    - Tests matching <name>, display tests included (.env overrides: see .env.example)"
 	@echo "  make test-ci T=<name>     - Tests matching <name> in a container standing for CI's (docker or podman; CI_IMAGE=$(CI_IMAGE))"
 	@echo "  make test-sandbox         - The merge queue's tests in a container where its sandbox must start (see docs/building.md)"
-	@echo "  make ci-clean          - Remove test-ci's image and build volumes"
+	@echo "  make ci-clean             - Remove test-ci's image and build volumes"
 	@echo "  make test-stress T=<name> [N=30] - Tests matching <name>, run N times under a display, to prove a flaky test fixed"
 	@echo "  make test-faults [N=1000] [FROM=1] - A recorded session under faults chosen from N seeds"
 	@echo "  make bench T=<name>       -Benchmarks/measurements matching <name>: optimised build, output shown"
@@ -188,42 +188,22 @@ CI_TAG = localhost/agent-terminal-ci
 CONTAINER ?= $(shell command -v docker 2>/dev/null || command -v podman 2>/dev/null)
 CI_TARGET_VOLUME = agent-terminal-ci-target-$(shell printf %s '$(CURDIR)' | cksum | cut -d' ' -f1)
 CI_CARGO_VOLUME = agent-terminal-ci-cargo
-define BUILD_CI_IMAGE
-$(CONTAINER) build -t $(CI_TAG) --build-arg CI_IMAGE=$(CI_IMAGE) --build-arg NEXTEST_VERSION=$(NEXTEST_VERSION) \
-	- < .config/ci.Containerfile
-endef
 
-SANDBOX_BINARIES = binary_id(agent-kit) + binary_id(agent-terminal::bin/agent-terminal)
-SANDBOX_TESTS = test(/(^|::)merge_queue::/) + test(/::queue_agent_tests::/)
 SANDBOX_ARCHIVER ?= cargo nextest archive
-SANDBOX_ARCHIVE = target/sandbox-tests.tar.zst
-SANDBOX_RIGHTS = --network none --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
-	--security-opt seccomp=.config/sandbox-seccomp.json --security-opt systempaths=unconfined
-ENGINE_ARGS ?=
 
 .PHONY: test-sandbox
-# Runs the merge queue's tests in a container where its sandbox must start; fails when it does not.
 test-sandbox:
 	@test -n "$(CONTAINER)" || { echo "test-sandbox needs a container engine: install docker or podman"; exit 2; }
-	$(BUILD_CI_IMAGE)
-	$(SANDBOX_ARCHIVER) --locked --workspace --all-targets -E '$(SANDBOX_BINARIES)' --archive-file $(SANDBOX_ARCHIVE)
-	box=$$($(CONTAINER) create --init $(SANDBOX_RIGHTS) $(ENGINE_ARGS) -w '$(CURDIR)' \
-		-e AGENT_TERMINAL_SANDBOX_REQUIRED=1 -e LLVM_PROFILE_FILE=/dev/null \
-		-e GIT_CONFIG_NOSYSTEM=1 -e GIT_CONFIG_GLOBAL=/dev/null $(CI_TAG) \
-		cargo-nextest nextest run --archive-file /tests.tar.zst --no-fail-fast --hide-progress-bar \
-			-E '$(SANDBOX_TESTS)') || exit; \
-	trap '$(CONTAINER) rm -f '$$box' >/dev/null; rm -f $(SANDBOX_ARCHIVE)' EXIT; \
-	tar -C / --exclude='$(CURDIR:/%=%)/target' --exclude='$(CURDIR:/%=%)/fuzz/target' --exclude='$(CURDIR:/%=%)/.git' \
-		--exclude='$(CURDIR:/%=%)/.env' -cf - '$(CURDIR:/%=%)' | $(CONTAINER) cp - $$box:/ \
-		&& $(CONTAINER) cp $(SANDBOX_ARCHIVE) $$box:/tests.tar.zst \
-		&& $(CONTAINER) start -a $$box
+	exec python3 tools/sandbox_tests.py --engine "$(CONTAINER)" --image "$(CI_IMAGE)" --nextest "$(NEXTEST_VERSION)" \
+		-- $(SANDBOX_ARCHIVER)
 
 .PHONY: test-ci ci-clean
 # Runs the tests matching T in a container that stands for CI's, on a copy of the read-only source.
 test-ci:
 	@test -n "$(T)" || { echo "usage: make test-ci T=<test name> [CI_IMAGE=<image>] [ARGS=<nextest flags>]"; exit 2; }
 	@test -n "$(CONTAINER)" || { echo "test-ci needs a container engine: install docker or podman"; exit 2; }
-	$(BUILD_CI_IMAGE)
+	$(CONTAINER) build -t $(CI_TAG) --build-arg CI_IMAGE=$(CI_IMAGE) --build-arg NEXTEST_VERSION=$(NEXTEST_VERSION) \
+		- < .config/ci.Containerfile
 	$(CONTAINER) run --rm --init --security-opt label=disable \
 		-v "$(CURDIR):/src:ro" -v $(CI_TARGET_VOLUME):/target -v $(CI_CARGO_VOLUME):/usr/local/cargo/registry \
 		-e CARGO_TARGET_DIR=/target -e T -e ARGS $(CI_TAG) \

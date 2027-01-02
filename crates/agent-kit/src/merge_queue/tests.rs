@@ -1,7 +1,8 @@
 use super::*;
 use crate::test_support::{
-    git as sh, git_or_skip, git_output as sh_output, init_repo_at, sandbox_required,
+    git as sh, git_or_skip, git_output as sh_output, init_repo_at, sandbox_required, skip,
 };
+use agent_core::remote::sh_quote;
 use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -1348,10 +1349,43 @@ fn working_bubblewrap() -> Result<Sandbox, String> {
 fn bubblewrap_or_skip() -> Option<Sandbox> {
     working_bubblewrap()
         .inspect_err(|why| {
-            assert!(!sandbox_required(), "the test sandbox must start: {why}");
-            eprintln!("SKIPPED, the test sandbox does not start here: {why}");
+            skip(&format!("the test sandbox does not start here: {why}"));
         })
         .ok()
+}
+
+/// Runs one test of this program where none may be skipped, and returns what it printed and whether it passed.
+fn required(test: &str, change: impl Fn(&mut std::process::Command)) -> (String, bool) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "--nocapture", test])
+        .env("AGENT_TERMINAL_SANDBOX_REQUIRED", "1");
+    change(&mut command);
+    let out = command.output().unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    (
+        String::from_utf8_lossy(&said).into_owned(),
+        out.status.success(),
+    )
+}
+
+#[test]
+fn a_test_without_git_or_a_home_fails_where_none_may_be_skipped() {
+    let broken = tempfile::tempdir().unwrap();
+    let git = broken.path().join("git");
+    fs::write(&git, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let needs_git = "merge_queue::tests::a_queue_runs_through_the_store_writer";
+    let (said, passed) = required(needs_git, |c| {
+        c.env("PATH", broken.path());
+    });
+    assert!(!passed && said.contains("git is not installed"), "{said}");
+    let needs_home =
+        "merge_queue::tests::a_cargo_project_is_tested_offline_with_the_toolchain_shown_to_it";
+    let (said, passed) = required(needs_home, |c| {
+        c.env_remove("HOME");
+    });
+    assert!(!passed && said.contains("HOME names no home"), "{said}");
 }
 
 #[test]
@@ -1501,23 +1535,24 @@ fn confined_tests_end_when_what_started_them_dies() {
 
 #[test]
 fn a_cargo_project_is_tested_offline_with_the_toolchain_shown_to_it() {
+    let Some(home) = home() else {
+        return skip("HOME names no home folder");
+    };
     let Some(sandbox) = bubblewrap_or_skip() else {
         return;
     };
-    let Some(home) = home() else { return };
     let places = [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")];
     let tools = places.map(|(variable, folder)| {
         std::env::var_os(variable).map_or_else(|| home.join(folder), PathBuf::from)
     });
     if !tools[0].join("bin/cargo").exists() || !tools[1].is_dir() {
-        assert!(!sandbox_required(), "no rustup toolchain: {tools:?}");
-        eprintln!("no rustup toolchain in the home folder; skipping");
-        return;
+        return skip(&format!("no rustup toolchain: {tools:?}"));
     }
     let mut command = "cargo test --offline".to_owned();
     for ((variable, folder), dir) in places.iter().zip(&tools) {
         if *dir != home.join(folder) {
-            command = format!("{variable}='{}' {command}", dir.display());
+            let dir = sh_quote(dir.to_str().unwrap());
+            command = format!("{variable}={dir} {command}");
         }
     }
     let Some(mut f) = fixture(&command) else {

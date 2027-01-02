@@ -69,29 +69,57 @@ make test-sandbox                   # needs docker or podman
 The merge queue tests a branch inside a bubblewrap sandbox, and an ordinary CI container may not
 start one. In the normal runs the tests that need it therefore skip and say so. `make test-sandbox`
 builds the test programs as usual, then runs all of the merge queue's tests in a container of their
-own that may start it. There nothing may skip: `AGENT_TERMINAL_SANDBOX_REQUIRED=1` turns a sandbox
-that does not start into a failure, and the log says `merge queue sandbox tests: RUN`.
+own that may start it (`tools/sandbox_tests.py`). `AGENT_TERMINAL_SANDBOX_REQUIRED=1` turns a
+missing sandbox, git, home folder or Rust toolchain there into a failure, and the log says
+`merge queue sandbox tests: RUN`. One test still skips, and says so, where git is older than 2.54:
+that git runs no hook from its settings, so there is nothing to test.
 
-CI runs it on the forge after every full run (`coverage.yml`), never for a pull request. GitHub's
-runners do not run it. The job's own container gets no new right.
+CI runs it on the forge after every full run (`coverage.yml`), never for a pull request. The job's
+own container may not start a sandbox and gets no new right: it starts this second container on the
+same engine, from the same image. GitHub's runners do not run it, so there the tests skip.
 
 That one container may do more than a CI job's in two ways:
 
 | Right | Why | Risk |
 |---|---|---|
 | Five more system calls: `clone` with a new user namespace, `unshare` for a user namespace alone, `mount`, `umount2` and `pivot_root` (`.config/sandbox-seccomp.json`, otherwise Docker's default list) | bubblewrap makes the sandbox with them | A user namespace lets a program reach parts of the kernel that are otherwise closed to it. A flaw in those parts would be easier to use from this container |
-| The container's `/proc` is shown whole (`systempaths=unconfined`) | The kernel lets a sandbox have a `/proc` of its own only where none of the outer one is covered | Programs in it can read more about the machine, such as kernel settings. They still cannot change them: they are not root |
+| The engine covers no system path (`systempaths=unconfined`). This lifts two protections: the paths it hides (such as `/proc/kcore`, `/proc/keys`, `/proc/timer_list` and `/sys/firmware`) and the ones it makes read-only (`/proc/sys`, `/proc/sysrq-trigger`, `/proc/irq`, `/proc/bus` and `/proc/fs`) | The kernel lets a sandbox have a `/proc` of its own only where none of the outer one is covered | Only the kernel's own permission checks are left on these files. They refuse an ordinary user most of them, but what any user may read there can be read, and what any user may write can be written. A mistake in those checks is no longer caught by a second barrier |
 
-In everything else it may do less than a CI job: no network, an ordinary user instead of root, no
-capabilities and no way to gain any, nothing mounted from the machine. It gets a copy of the source
-without `.git` and `.env`, and is removed after the run. It is never privileged.
+Capabilities: the container starts with none, and `no-new-privileges` keeps a set-user-ID program
+from giving any. But a program that makes a user namespace has every capability inside it. That is
+how bubblewrap may mount. Those capabilities count only for what belongs to that namespace, such as
+its own mounts, and not for the container or the machine. They do reach the kernel code in the first
+row of the table.
 
-Docker on a system with AppArmor, such as Ubuntu, adds its own profile, which refuses every `mount`,
-so there the run fails with `Failed to make / slave: Permission denied`. The forge's engine has no
-such profile. On your own computer you can leave it out for this one container:
-`make test-sandbox ENGINE_ARGS='--security-opt apparmor=unconfined'`. Ubuntu also limits user
-namespaces themselves; the profile it ships for `/usr/bin/bwrap` allows them to bubblewrap. Podman
-on Fedora needs `ENGINE_ARGS='--security-opt label=disable'` for the same reason.
+In everything else the container may do less than a CI job: no network, an ordinary user instead of
+root, nothing mounted from the machine. It gets a copy of the source without `.git` and `.env`. It is
+never privileged.
+
+It is held to 2 GiB of memory with no swap, 256 processes and 20 minutes. A run needs about 210 MiB
+beside the file cache, which the kernel takes back when it must, and 70 processes, with the 8 tests at
+a time that the target allows. The container checks the first two limits before it runs anything, and
+fails when the engine does not enforce them, as a rootless engine may not.
+
+**Where it does not work.** The target fails, and is meant to, on a machine whose own security
+module refuses the sandbox its mounts:
+
+- Docker on a system with AppArmor, such as Ubuntu and Debian: its profile for containers refuses
+  every `mount`, and the run says `Failed to make / slave: Permission denied`.
+- Docker or podman with SELinux separating the containers, such as podman on Fedora.
+
+The forge's engine has no AppArmor. On a machine the target refuses, run the tests outside a container, with
+`make test-one T=merge_queue::` on a system where bubblewrap starts.
+
+**What a run leaves.** Each run has its own image, container and folder in `target/`, all with one
+name, and removes them when it ends, fails or is stopped with INT, TERM or HUP. A clean-up that fails
+makes the run fail. A run that is killed outright, as when a CI job's container is removed, cannot clean
+up after itself. Then:
+
+- The container ends by itself and the engine removes it: at once while it still waits for its files,
+  otherwise after the 20 minutes at most. Only one that was made but not yet started stays.
+- The image stays, and so does the folder if `target/` does.
+  `docker images --filter label=ca.nuvek.agent-terminal.sandbox-run` lists such images.
+- The engine's build cache and the base image stay after every run.
 
 When Docker's default list changes, take the new one, add the same three rules at its end and update
 the sum in `tests/qa/test_sandbox_profile.py`, which checks that nothing else was added.

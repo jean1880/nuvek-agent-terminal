@@ -51,13 +51,19 @@ pub fn init_repo_at(dir: &Path, files: &[(&str, &[u8])]) {
     git(dir, &["commit", "-q", "-m", "init"]);
 }
 
-/// Returns whether git is installed.
+/// Returns whether git is installed, or fails where no test may be skipped.
 pub fn git_or_skip() -> bool {
     let installed = crate::git::git_installed();
     if !installed {
-        eprintln!("git not installed; skipping");
+        skip("git is not installed");
     }
     installed
+}
+
+/// Says why a test is skipped, or fails where none may be.
+pub fn skip(why: &str) {
+    assert!(!sandbox_required(), "this run may skip no test: {why}");
+    eprintln!("SKIPPED: {why}");
 }
 
 /// Returns whether this run exists to test the merge queue's sandbox, so that none may skip it.

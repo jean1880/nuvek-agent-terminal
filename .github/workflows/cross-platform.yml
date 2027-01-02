@@ -13,6 +13,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   apple-silicon:
     name: Apple silicon (${{ matrix.package }})
@@ -42,11 +46,15 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-zigbuild@0.24.1
+      - name: Name Cargo's folder
+        id: cargo
+        run: echo "home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.cargo.outputs.home }}/registry/index
+            ${{ steps.cargo.outputs.home }}/registry/cache
+            ${{ steps.cargo.outputs.home }}/git/db
             target
           key: ${{ runner.os }}-apple-${{ matrix.package }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-apple-${{ matrix.package }}-
@@ -64,19 +72,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the Windows linker and Wine
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+        run: make ci-packages PACKAGES='gcc-mingw-w64-x86-64 wine wine64'
       - name: Install the Rust target
         run: rustup target add "$CARGO_BUILD_TARGET"
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
+      - name: Name Cargo's folder
+        id: cargo
+        run: echo "home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.cargo.outputs.home }}/registry/index
+            ${{ steps.cargo.outputs.home }}/registry/cache
+            ${{ steps.cargo.outputs.home }}/git/db
             target
           key: ${{ runner.os }}-windows-agent-core-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-windows-agent-core-

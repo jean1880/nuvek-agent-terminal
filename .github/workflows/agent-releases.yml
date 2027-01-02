@@ -30,9 +30,7 @@ jobs:
           node-version: 24
       - name: Install the sandbox Claude's workers need
         if: matrix.agent == 'claude'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap socat
+        run: make ci-packages PACKAGES='bubblewrap socat'
       - name: Build the checker
         run: cargo build --locked -p agent-kit --example agent_fit
       - name: Close root's home and the git data to the user that runs the release

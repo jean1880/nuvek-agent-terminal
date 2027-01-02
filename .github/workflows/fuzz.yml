@@ -4,6 +4,7 @@ name: Fuzzing
 # fuzz/fuzz_targets must take any input without a panic, and the tag target also checks that an
 # accepted tag is one short word redaction leaves alone. Weekly for 5 minutes a target, and for
 # 30 seconds on a pull request that touches agent-core or the targets; it reports, never gates.
+# One job builds once and runs every target `cargo fuzz list` names, also after one failed.
 # A crash's input is uploaded: reproduce with `cargo +<nightly> fuzz run <target> <file>`.
 # Fuzzing runs here only, never on a developer machine: a fuzzer can allocate without bound, so
 # every run is held to 2 GiB of RSS.
@@ -29,43 +30,58 @@ env:
   CARGO_TERM_COLOR: always
   # cargo-fuzz needs nightly (sanitizers); a dated one, so a run is repeatable.
   NIGHTLY: nightly-2026-11-29
+  CARGO_FUZZ_VERSION: 0.13.2
 
 jobs:
   fuzz:
-    name: Fuzz (${{ matrix.target }})
+    name: Fuzz every target
     # A draft is fuzzed once it is marked ready for review.
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [redact, search_query, thread_tag, remote, saved_prompts, commands, activity, line_split]
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the nightly toolchain and cargo-fuzz
-        run: |
-          rustup toolchain install "$NIGHTLY" --profile minimal
-          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Name Cargo's folder
+        id: cargo
+        run: echo "home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.cargo.outputs.home }}/registry/index
+            ${{ steps.cargo.outputs.home }}/registry/cache
+            ${{ steps.cargo.outputs.home }}/git/db
             fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-fuzz-${{ matrix.target }}-
-      - name: Fuzz ${{ matrix.target }}
+          key: ${{ runner.os }}-fuzz-${{ env.NIGHTLY }}-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('fuzz/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-fuzz-${{ env.NIGHTLY }}-${{ env.CARGO_FUZZ_VERSION }}-
+      - name: Install the nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked --root "$PWD/fuzz/target/tools"
+          echo "$PWD/fuzz/target/tools/bin" >> "$GITHUB_PATH"
+      - name: Build every target
+        run: cargo "+$NIGHTLY" fuzz build
+      - name: Fuzz every target
         env:
-          TARGET: ${{ matrix.target }}
           SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '30' || '300' }}
         run: |
-          cargo "+$NIGHTLY" fuzz run "$TARGET" -- \
-            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -max_len=65536
+          targets=$(cargo "+$NIGHTLY" fuzz list)
+          test -n "$targets"
+          failed=
+          for target in $targets; do
+            echo "::group::$target"
+            cargo "+$NIGHTLY" fuzz run "$target" -- \
+              -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -max_len=65536 || failed="$failed $target"
+            echo "::endgroup::"
+          done
+          echo "Ran: $(echo $targets)"
+          if [ -n "$failed" ]; then
+            echo "::error::Fuzzing failed:$failed"
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: fuzz-crash-${{ matrix.target }}-${{ github.sha }}
+          name: fuzz-crash-${{ github.sha }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 30

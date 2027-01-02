@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   cache:
     name: Dependencies (${{ matrix.cache }})
@@ -21,26 +25,25 @@ jobs:
             target: build-tests
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Name the compiler
+      - name: Name the compiler and Cargo's folder
         id: toolchain
-        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "cargo=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       - name: Look for the cache
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.toolchain.outputs.cargo }}/registry/index
+            ${{ steps.toolchain.outputs.cargo }}/registry/cache
+            ${{ steps.toolchain.outputs.cargo }}/git/db
             target
           key: ${{ runner.os }}-${{ matrix.cache }}-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
           lookup-only: true
       - name: Install the development libraries
         if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
-            libgtksourceview-5-dev libglib2.0-dev-bin python3
+        run: make ci-packages
       - name: Install Rust checks
         if: steps.cache.outputs.cache-hit != 'true'
         run: rustup component add rustfmt clippy
@@ -56,7 +59,8 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.toolchain.outputs.cargo }}/registry/index
+            ${{ steps.toolchain.outputs.cargo }}/registry/cache
+            ${{ steps.toolchain.outputs.cargo }}/git/db
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}

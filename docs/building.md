@@ -136,7 +136,8 @@ These change together:
 | What | Places |
 |---|---|
 | Runner system | `runs-on:` in `.github/workflows/`, and `CI_IMAGE` in the Makefile |
-| Native packages | the install step of `quality-gate.yml`, `coverage.yml` and the other workflows that run tests, and `.config/ci.Containerfile` |
+| Native packages | `CI_BUILD_PACKAGES`, `CI_LINT_PACKAGES` and `CI_TEST_PACKAGES` in the Makefile, and `.config/ci.Containerfile`. `make ci-packages` installs only what the CI machine lacks, so an image that has them all never calls `apt-get` |
+| Build settings on CI | `env:` in `coverage.yml`, `quality-gate.yml`, `build-cache.yml` and `cross-platform.yml`: no incremental files, and only line tables as debug information. `quality-gate.yml` uses what `build-cache.yml` built, so the two must be the same |
 | cargo-nextest version | `tool:` in the workflows, and `NEXTEST_VERSION` in the Makefile |
 
 ## Project structure

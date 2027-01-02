@@ -64,6 +64,27 @@ deps:
 	@echo "Installing system dependencies..."
 	sudo apt update && sudo apt install -y libvte-2.91-gtk4-dev libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libglib2.0-dev-bin
 
+CI_BUILD_PACKAGES = libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev libgtksourceview-5-dev libglib2.0-dev-bin python3
+CI_LINT_PACKAGES = $(CI_BUILD_PACKAGES) xvfb xauth dbus-x11
+CI_TEST_PACKAGES = $(CI_LINT_PACKAGES) mesa-utils gdb libxtst6 bubblewrap
+PACKAGES ?= $(CI_BUILD_PACKAGES)
+
+.PHONY: ci-packages ci-packages-lint ci-packages-test
+# Installs the PACKAGES this CI machine does not have yet, and nothing when it has them all.
+ci-packages:
+	@missing=; for package in $(PACKAGES); do \
+		dpkg-query -W -f='$${Status}' "$$package" 2>/dev/null | grep -q 'ok installed$$' || missing="$$missing $$package"; \
+	done; \
+	if [ -z "$$missing" ]; then echo "ci-packages: all installed"; exit 0; fi; \
+	echo "ci-packages: installing$$missing"; \
+	sudo apt-get update && sudo apt-get install -y --no-install-recommends $$missing
+
+ci-packages-lint:
+	@$(MAKE) --no-print-directory ci-packages PACKAGES='$(CI_LINT_PACKAGES)'
+
+ci-packages-test:
+	@$(MAKE) --no-print-directory ci-packages PACKAGES='$(CI_TEST_PACKAGES)'
+
 build:
 	@echo "Building $(APP_NAME) in release mode..."
 	cargo build --release

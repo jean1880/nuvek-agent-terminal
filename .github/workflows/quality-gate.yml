@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -22,22 +26,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the development libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
-            libgtksourceview-5-dev libglib2.0-dev-bin xvfb xauth dbus-x11 python3
+        run: make ci-packages-lint
       - name: Install Rust checks
         run: rustup component add rustfmt clippy
-      - name: Name the compiler
+      - name: Name the compiler and Cargo's folder
         id: toolchain
-        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "cargo=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       - name: Restore the dependencies master built (build-cache.yml)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.toolchain.outputs.cargo }}/registry/index
+            ${{ steps.toolchain.outputs.cargo }}/registry/cache
+            ${{ steps.toolchain.outputs.cargo }}/git/db
             target
           key: ${{ runner.os }}-lint-deps-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-lint-deps-rustc-${{ steps.toolchain.outputs.rustc }}-
@@ -55,12 +58,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install native test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
-            libgtksourceview-5-dev libglib2.0-dev-bin xvfb xauth dbus-x11 python3 \
-            mesa-utils gdb libxtst6 bubblewrap
+        run: make ci-packages-test
       # A test that dies by SIGILL on some runners and passes on others, same commit: record
       # the CPU and the GL renderer the display tests get, to tell the runners apart.
       - name: Describe the runner
@@ -70,15 +68,18 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
-      - name: Name the compiler
+      - name: Name the compiler and Cargo's folder
         id: toolchain
-        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "cargo=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       - name: Restore the dependencies master built (build-cache.yml)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.toolchain.outputs.cargo }}/registry/index
+            ${{ steps.toolchain.outputs.cargo }}/registry/cache
+            ${{ steps.toolchain.outputs.cargo }}/git/db
             target
           key: ${{ runner.os }}-test-deps-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-test-deps-rustc-${{ steps.toolchain.outputs.rustc }}-

@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   coverage:
     runs-on: ubuntu-24.04
@@ -23,12 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install native test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
-            libgtksourceview-5-dev libglib2.0-dev-bin xvfb xauth dbus-x11 python3 \
-            mesa-utils gdb libxtst6 bubblewrap
+        run: make ci-packages-test
       # See quality-gate.yml: tells apart runners where a display test dies by SIGILL.
       - name: Describe the runner
         run: |
@@ -43,9 +42,11 @@ jobs:
       # rustc have other file names, are left beside the new ones by `llvm-cov clean --workspace`,
       # and are counted in the report as code that never ran. So the key, and every key it may
       # fall back to, names the compiler.
-      - name: Name the compiler
+      - name: Name the compiler and Cargo's folder
         id: toolchain
-        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "cargo=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
       # Restored and saved apart, so a failed run still leaves its build for the next one
       # (`actions/cache` saves only after a successful job).
       - name: Restore the build cache
@@ -53,9 +54,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
+            ${{ steps.toolchain.outputs.cargo }}/registry/index
+            ${{ steps.toolchain.outputs.cargo }}/registry/cache
+            ${{ steps.toolchain.outputs.cargo }}/git/db
+            target/llvm-cov-target
           key: ${{ runner.os }}-coverage-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-coverage-rustc-${{ steps.toolchain.outputs.rustc }}-
       - name: make coverage
@@ -70,15 +72,6 @@ jobs:
         run: |
           image=$(docker inspect --format '{{.Config.Image}}' "$(hostname)")
           make test-sandbox CONTAINER=docker CI_IMAGE="$image" SANDBOX_ARCHIVER='cargo llvm-cov nextest-archive --no-clean'
-      - name: Save the build cache
-        if: always() && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
       # Diagnosis only, as in quality-gate.yml. An uninstrumented build: a crash here too means
       # the runner, not the instrumentation.
       - name: Rerun the crashing test under gdb
@@ -95,3 +88,18 @@ jobs:
           path: target/qa-artifacts/coverage/
           if-no-files-found: warn
           retention-days: 30
+      # The app's own build is made again on every run, so only its dependencies are worth keeping.
+      - name: Keep only the dependencies for the cache
+        id: trim
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        run: cargo llvm-cov clean --workspace
+      - name: Save the build cache
+        if: always() && steps.trim.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.toolchain.outputs.cargo }}/registry/index
+            ${{ steps.toolchain.outputs.cargo }}/registry/cache
+            ${{ steps.toolchain.outputs.cargo }}/git/db
+            target/llvm-cov-target
+          key: ${{ steps.cache.outputs.cache-primary-key }}

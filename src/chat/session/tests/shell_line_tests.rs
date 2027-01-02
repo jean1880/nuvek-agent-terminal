@@ -606,6 +606,65 @@ fn a_line_gets_the_agents_environment_without_the_apps_secrets() {
 }
 
 #[test]
+fn a_secret_in_a_failure_is_masked_before_it_is_stored_shown_or_sent() {
+    in_loop(|ctx| {
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let b = Bench::new();
+        let folder = format!("/nonexistent/{secret}/\u{1b}[31mred\nline");
+        b.session.inner.open.borrow_mut().cwd = folder;
+        let id = b.run(ctx, "true");
+        b.session.send_input(&typed("hello"));
+        let (status, _, error) = b.ends(&id).pop().expect("ended");
+        let error = error.expect("a reason");
+        assert_eq!(status, ItemStatus::Failed);
+        let shown = serde_json::to_string(&*b.seen.borrow()).expect("json");
+        for place in [&error, &shown, &b.sent()[0]] {
+            assert!(place.contains("the thread's folder"), "{place}");
+            assert!(!place.contains(&secret), "{place}");
+            assert!(!place.contains('\u{1b}') && !place.contains("u001b"));
+        }
+        assert!(!error.contains('\n'), "{error:?}");
+        b.session.shutdown(false);
+    });
+}
+
+#[test]
+fn a_queued_command_the_next_agent_lacks_waits_and_is_never_sent_as_words() {
+    in_loop(|ctx| {
+        let b = Bench::new();
+        b.session.send_input(&typed("first"));
+        let inner = &b.session.inner;
+        inner.emit(Envelope::new(Event::TurnStarted { model: None }));
+        b.session.queue_input(&typed("/compact notes"));
+        b.session.queue_input(&typed("plain after"));
+        b.session.switch(Driver::Local, Some("other".into()), None);
+        let sent = |text: &str| b.sent().iter().any(|p| p.contains(text));
+        let drained = || {
+            if b.session.status().driver == Driver::Local && b.session.status().running_turn {
+                b.turn(TurnState::Completed);
+            }
+            sent("plain after")
+        };
+        assert!(pump_until(ctx, WAIT, drained), "{:?}", b.sent());
+        assert!(!b.sent().iter().any(|p| p.ends_with("/compact notes")));
+        let told = || {
+            let seen = b.seen.borrow();
+            let named = |e: &&Envelope| {
+                matches!(&e.event, Event::Notice { text }
+                if text.contains("has no command /compact"))
+            };
+            seen.iter().filter(named).count()
+        };
+        assert_eq!(told(), 1);
+        b.turn(TurnState::Completed);
+        assert_eq!(told(), 1, "told once");
+        let (_, back) = b.session.pop_queued_input().expect("still queued");
+        assert_eq!(back.text, "/compact notes");
+        b.session.shutdown(false);
+    });
+}
+
+#[test]
 fn a_secret_is_masked_before_it_is_stored_shown_or_sent() {
     in_loop(|ctx| {
         let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));

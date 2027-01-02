@@ -330,6 +330,25 @@ pub fn unknown_command<'a>(
     (!known).then_some(name)
 }
 
+/// Returns the command name in `text` that would reach this agent as words, not as a command.
+pub fn missing_command<'a>(
+    text: &'a str,
+    driver: Driver,
+    caps: &Capabilities,
+    reported: &[AgentCommand],
+) -> Option<&'a str> {
+    let name = slash_name(text)?;
+    let wanted = normalize_name(name);
+    if reported.iter().any(|c| normalize_name(&c.name) == wanted) {
+        return None;
+    }
+    let takes = match compact_arguments(text) {
+        Some(args) => compact_text(caps, args).is_some(),
+        None => parses_commands(driver) && unavailable_builtin(name, caps).is_none(),
+    };
+    (!takes).then_some(name)
+}
+
 /// Where a completion comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CompletionKind {
@@ -795,6 +814,28 @@ mod tests {
             "/é",
         ] {
             assert_eq!(slash_name(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_missing_where_it_would_be_read_as_words() {
+        let review = [cmd("Review", AgentCommandKind::Command)];
+        let missing = |text: &'static str, driver| {
+            missing_command(text, driver, &Capabilities::of(driver), &review)
+        };
+        for (driver, compacts, parses) in [
+            (Driver::Claude, true, true),
+            (Driver::Codex, true, false),
+            (Driver::Local, false, false),
+            (Driver::Agy, false, true),
+        ] {
+            let compact = missing("/compact notes", driver);
+            assert_eq!(compact, (!compacts).then_some("compact"), "{driver:?}");
+            let other = missing("/nope x", driver);
+            assert_eq!(other, (!parses).then_some("nope"), "{driver:?}");
+            for plain in ["/review 4", "/home/me/file.rs", "hello", "! ls"] {
+                assert_eq!(missing(plain, driver), None, "{plain}");
+            }
         }
     }
 

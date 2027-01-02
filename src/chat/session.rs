@@ -251,6 +251,7 @@ struct Inner {
     show_image_calls: RefCell<std::collections::VecDeque<String>>,
     reply_texts: RefCell<std::collections::HashMap<String, String>>,
     image_waits_told: RefCell<std::collections::HashSet<String>>,
+    command_waits_told: RefCell<std::collections::HashSet<(Driver, String)>>,
     codex_permissions: RefCell<HashMap<String, PermissionCard>>,
     codex_grants: RefCell<Vec<String>>,
     held_permissions: RefCell<HashMap<String, (serde_json::Value, u64)>>,
@@ -921,6 +922,7 @@ impl ChatSession {
             show_image_calls: RefCell::new(std::collections::VecDeque::new()),
             reply_texts: RefCell::default(),
             image_waits_told: RefCell::default(),
+            command_waits_told: RefCell::default(),
             codex_permissions: RefCell::new(HashMap::new()),
             codex_grants: RefCell::new(Vec::new()),
             held_permissions: RefCell::new(HashMap::new()),
@@ -4785,14 +4787,55 @@ impl Inner {
         }
     }
 
+    /// Returns whether a message is a command the thread's agent does not have.
+    fn lacks_command(&self, text: &str) -> bool {
+        let adapter = self.adapter.borrow();
+        let commands = self.state.borrow().commands.clone();
+        self.child.is_none()
+            && agent_core::commands::missing_command(
+                text,
+                adapter.driver(),
+                adapter.capabilities(),
+                &commands,
+            )
+            .is_some()
+    }
+
+    /// Says once for each agent that a queued command it does not have waits.
+    fn tell_waiting_commands(&self) {
+        let driver = self.adapter.borrow().driver();
+        let waiting: Vec<(String, String)> = self
+            .queued_prompts
+            .borrow()
+            .iter()
+            .filter(|q| self.lacks_command(&q.text))
+            .filter_map(|q| {
+                let name = agent_core::commands::slash_name(&q.text)?;
+                Some((q.item_id.clone(), name.to_owned()))
+            })
+            .collect();
+        for (id, name) in waiting {
+            if self.command_waits_told.borrow_mut().insert((driver, id)) {
+                self.emit(Envelope::new(Event::Notice {
+                    text: format!(
+                        "{} has no command /{name}, so it was not sent and waits in the queue. \
+                         Press Up in the composer to edit it, or switch to an agent that has it.",
+                        driver.info().label
+                    ),
+                }));
+            }
+        }
+    }
+
     /// Takes the first queued message the agent can take out of the queue.
     fn next_sendable_queued(&self) -> Option<QueuedPrompt> {
+        self.tell_waiting_commands();
         let takes_images = self.takes_images();
         let at = {
             let queue = self.queued_prompts.borrow();
-            let at = queue
-                .iter()
-                .position(|q| takes_images || q.images.is_empty());
+            let at = queue.iter().position(|q| {
+                (takes_images || q.images.is_empty()) && !self.lacks_command(&q.text)
+            });
             let waiting: Vec<String> = queue
                 .iter()
                 .filter(|q| !takes_images && !q.images.is_empty())

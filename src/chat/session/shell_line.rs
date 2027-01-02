@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, TurnState};
 use agent_core::shell_line::{
-    item_input, outside_lock_input, shown_command, shown_output, ShellResult, CLOSED, STOPPED,
+    item_input, outside_lock_input, shown_command, shown_error, shown_output, ShellResult, CLOSED,
+    STOPPED,
 };
 use agent_kit::shell_run::{ShellEnd, ShellKiller, ShellOutcome, ShellRun, ShellSpec};
 use agent_kit::store::TranscriptMessage;
@@ -224,6 +225,7 @@ impl Inner {
                 Some("the command's result was lost".to_owned()),
             ),
         };
+        let error = error.map(|why| shown_error(&why));
         let output = outcome.and_then(|o| shown_output(&o.output, o.earlier));
         self.record_shell(Envelope::item_completed(
             id,

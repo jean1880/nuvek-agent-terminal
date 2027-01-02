@@ -52,6 +52,11 @@ pub fn shown_command(command: &str) -> String {
     redact(&strip_controls(command))
 }
 
+/// Why a command failed, on one line, as it is stored, shown and sent.
+pub fn shown_error(why: &str) -> String {
+    redact(&strip_controls(why).replace(['\n', '\r'], " "))
+}
+
 /// The input a shell line's transcript item holds.
 pub fn item_input(shown: &str) -> Value {
     json!({ "command": shown })

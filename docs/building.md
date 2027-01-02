@@ -92,13 +92,17 @@ its own mounts, and not for the container or the machine. They do reach the kern
 row of the table.
 
 In everything else the container may do less than a CI job: no network, an ordinary user instead of
-root, nothing mounted from the machine. It gets a copy of the source without `.git` and `.env`. It is
-never privileged.
+root, nothing mounted from the machine. It is never privileged.
+
+It gets a copy of the files that git tracks, as they are in the working tree. An untracked file is not
+in the copy, whether git ignores it or not: `git add` a new file that the tests need. The target
+therefore needs git and a checkout.
 
 It is held to 2 GiB of memory with no swap, 256 processes and 20 minutes. A run needs about 210 MiB
 beside the file cache, which the kernel takes back when it must, and 70 processes, with the 8 tests at
 a time that the target allows. The container checks the first two limits before it runs anything, and
-fails when the engine does not enforce them, as a rootless engine may not.
+fails when the engine does not enforce them, as a rootless engine may not. Disk use has no limit of its
+own, as in the CI jobs: only the 20 minutes bound it.
 
 **Where it does not work.** The target fails, and is meant to, on a machine whose own security
 module refuses the sandbox its mounts:
@@ -111,12 +115,15 @@ The forge's engine has no AppArmor. On a machine the target refuses, run the tes
 `make test-one T=merge_queue::` on a system where bubblewrap starts.
 
 **What a run leaves.** Each run has its own image, container and folder in `target/`, all with one
-name, and removes them when it ends, fails or is stopped with INT, TERM or HUP. A clean-up that fails
-makes the run fail. A run that is killed outright, as when a CI job's container is removed, cannot clean
-up after itself. Then:
+name, and removes them when it ends, fails or is stopped with INT, TERM or HUP. A stop during the
+clean-up lets it finish, and the run still fails. A clean-up that fails makes the run fail. Killing only
+`make` outright does not stop the run: it goes on without `make` and cleans up at its end. A run that is
+itself killed outright, as when a CI job's container is removed, cannot clean up after itself. Then:
 
 - The container ends by itself and the engine removes it: at once while it still waits for its files,
-  otherwise after the 20 minutes at most. Only one that was made but not yet started stays.
+  otherwise after the 20 minutes at most. Only one that was made but not yet started stays, and nothing
+  removes it for you:
+  `docker ps -a --filter status=created --filter label=ca.nuvek.agent-terminal.sandbox-run` lists it.
 - The image stays, and so does the folder if `target/` does.
   `docker images --filter label=ca.nuvek.agent-terminal.sandbox-run` lists such images.
 - The engine's build cache and the base image stay after every run.

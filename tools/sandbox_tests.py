@@ -2,6 +2,7 @@
 import argparse
 import os
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -11,7 +12,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LEFT_OUT = {ROOT / name for name in ("target", "fuzz/target", ".git", ".env")}
 LABEL = "ca.nuvek.agent-terminal.sandbox-run"
 ARCHIVE = "/tests.tar.zst"
 HOME = "/home/sandbox-tests"
@@ -53,17 +53,22 @@ class Failed(Exception):
 
 
 class Pipe:
-    """The input of a copy into the container, which a stop signal interrupts."""
+    """The input of a copy into the container, which a stop signal interrupts even when nobody reads it."""
 
     def __init__(self, run, process):
         """Writes to the process's input."""
         self.run = run
-        self.process = process
+        self.end = process.stdin.fileno()
+        os.set_blocking(self.end, False)
 
     def write(self, data):
         """Writes one block."""
-        self.run.check()
-        return self.process.stdin.write(data)
+        left = memoryview(data)
+        while left:
+            self.run.check()
+            if select.select([], [self.end], [], 0.05)[1]:
+                left = left[os.write(self.end, left):]
+        return len(data)
 
 
 class Run:
@@ -77,6 +82,7 @@ class Run:
         self.label = f"{LABEL}={self.name}"
         self.folder = ROOT / "target" / self.name
         self.box = None
+        self.source = []
         self.received = []
 
     def check(self):
@@ -98,7 +104,8 @@ class Run:
             raise Failed(f"{what} failed with status {process.returncode}")
 
     def build(self):
-        """Builds the image and the archive of the test programs."""
+        """Lists the source, and builds the image and the archive of the test programs."""
+        self.source = tracked_files()
         self.folder.mkdir(mode=0o700, parents=True)
         with (ROOT / ".config" / "ci.Containerfile").open("rb") as recipe:
             self.step("building the image", [
@@ -118,7 +125,8 @@ class Run:
             *RIGHTS, *LIMITS, "-w", str(ROOT), *variables, self.image,
             "timeout", "--kill-after=10", str(SECONDS), "sh", "-c", STARTER, "sandbox-tests", str(MEMORY), str(PROCESSES),
             "cargo-nextest", "nextest", "run", "--archive-file", ARCHIVE, "--no-fail-fast", "--hide-progress-bar",
-            "--test-threads", str(THREADS), "-E", TESTS], cwd=ROOT, stdin=subprocess.PIPE, start_new_session=True)
+            "--no-tests=fail", "--test-threads", str(THREADS), "-E", TESTS],
+            cwd=ROOT, stdin=subprocess.PIPE, start_new_session=True)
         while self.ask("inspect", "--format", "{{.State.Running}}", self.name) != "true":
             self.check()
             if self.box.poll() is not None:
@@ -144,7 +152,7 @@ class Run:
                 home.type, home.mode = tarfile.DIRTYPE, 0o700
                 tar.addfile(theirs(home))
                 tar.add(self.folder / "tests.tar.zst", ARCHIVE, filter=theirs)
-                add_source(tar, ROOT)
+                add_source(tar, self.source)
             copying.stdin.close()
             while copying.poll() is None:
                 self.check()
@@ -178,11 +186,11 @@ class Run:
                 self.box.stdin.close()
             except OSError:
                 pass
-        if not self.removed(("ps", "-aq", "--no-trunc"), ("rm", "-f", "-v")):
+        if not self.removed(("ps", "-aq", "--filter", f"label={self.label}"), ("rm", "-f", "-v", self.name)):
             left.append(f"the container {self.name}")
         if self.box and self.box.poll() is None:
             end_group(self.box)
-        if not self.removed(("images", "-q", "--no-trunc"), ("image", "rm", "-f")):
+        if not self.removed(("images", "-q", "--filter", f"reference={self.image}"), ("image", "rm", self.image)):
             left.append(f"the image {self.image}")
         try:
             if self.folder.exists():
@@ -192,15 +200,15 @@ class Run:
         return left
 
     def removed(self, listing, removal):
-        """Removes what the engine lists under this run's label, until nothing is listed or the time is up."""
+        """Repeats the removal until the engine lists nothing or the time is up."""
         deadline = time.monotonic() + CLEAN_UP_TIME
         while True:
             starting = self.box is not None and self.box.poll() is None
-            found = self.ask(*listing, "--filter", f"label={self.label}")
+            found = self.ask(*listing)
             if found == "" and not starting:
                 return True
-            for item in set((found or "").split()):
-                self.ask(*removal, item)
+            if found:
+                self.ask(*removal)
             if time.monotonic() > deadline:
                 return False
             time.sleep(0.2)
@@ -230,14 +238,28 @@ def theirs(member):
     return member
 
 
-def add_source(tar, path):
-    """Adds the source at its own path, without what the tests must not see."""
-    if path in LEFT_OUT:
-        return
-    tar.add(path, str(path), recursive=False, filter=theirs)
-    if path.is_dir() and not path.is_symlink():
-        for child in sorted(path.iterdir()):
-            add_source(tar, child)
+def tracked_files():
+    """Returns the files git tracks, also in a folder that belongs to another user."""
+    listed = subprocess.run(["git", "-c", f"safe.directory={ROOT}", "ls-files", "-z"], cwd=ROOT,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    if listed.returncode:
+        raise Failed(f"git could not list the source: status {listed.returncode}")
+    return sorted({ROOT / os.fsdecode(name) for name in listed.stdout.split(b"\0") if name})
+
+
+def add_source(tar, files):
+    """Adds the files that are not deleted, and their folders, at their own paths."""
+    added = set()
+    for file in files:
+        try:
+            file.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        folders = [folder for folder in file.parents if folder == ROOT or ROOT in folder.parents]
+        for path in (*reversed(folders), file):
+            if path not in added:
+                tar.add(path, str(path), recursive=False, filter=theirs)
+                added.add(path)
 
 
 def parse(arguments):
@@ -268,6 +290,11 @@ def main(arguments=None):
         status, problem = getattr(why, "status", 1), str(why)
     finally:
         left = run.clean_up()
+    if not status:
+        try:
+            run.check()
+        except Failed as why:
+            status, problem = why.status, str(why)
     if problem:
         print(f"test-sandbox: {problem}", file=sys.stderr)
     for thing in left:

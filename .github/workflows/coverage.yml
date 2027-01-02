@@ -69,7 +69,7 @@ jobs:
         if: github.server_url != 'https://github.com'
         run: |
           image=$(docker inspect --format '{{.Config.Image}}' "$(hostname)")
-          make test-sandbox CONTAINER=docker CI_IMAGE="$image" SANDBOX_ARCHIVER='cargo llvm-cov nextest-archive --no-clean'
+          make test-sandbox CONTAINER=docker CI_IMAGE="$image" SANDBOX_LIMITS=wanted SANDBOX_ARCHIVER='cargo llvm-cov nextest-archive --no-clean'
       - name: Save the build cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

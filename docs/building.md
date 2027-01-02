@@ -104,6 +104,11 @@ a time that the target allows. The container checks the first two limits before 
 fails when the engine does not enforce them, as a rootless engine may not. Disk use has no limit of its
 own, as in the CI jobs: only the 20 minutes bound it.
 
+`SANDBOX_LIMITS=wanted` lets the run go on without those two limits, and the log says so. Use it only
+where something around the engine holds memory and processes, because nothing else does then. CI on the
+forge sets it: that engine is rootless and cannot limit one container, and runs under limits of its own
+that all jobs share.
+
 **Where it does not work.** The target fails, and is meant to, on a machine whose own security
 module refuses the sandbox its mounts:
 

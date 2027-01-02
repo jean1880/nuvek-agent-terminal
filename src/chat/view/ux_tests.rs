@@ -191,7 +191,21 @@ fn native_the_header_is_fitted_while_the_main_loop_is_busy() {
         view.apply(&Envelope::new(Event::ModeChanged {
             mode: Mode::AcceptEdits,
         }));
+        let font = || {
+            let font = header.mode.pango_context().font_description();
+            f64::from(font.expect("the picker's font").size())
+        };
+        let unscaled = font();
+        let drawn_at = |scale: f64| (font() / unscaled - scale).abs() < 0.01;
         view.set_text_scale(from.1);
+        assert!(
+            crate::testutil::pump_until(&ctx, 20, || {
+                header.bin.width() == from.0 && drawn_at(from.1)
+            }),
+            "{at}: starts {} wide, font {} of {unscaled}",
+            header.bin.width(),
+            font()
+        );
         settle(&ctx);
         let drawn = Rc::new(Cell::new(0));
         window.add_tick_callback({
@@ -210,7 +224,7 @@ fn native_the_header_is_fitted_while_the_main_loop_is_busy() {
         };
         let busy =
             glib::idle_add_local_full(glib::Priority::from(150), || glib::ControlFlow::Continue);
-        let before = (header.mode.height(), header.bin.current_breakpoint());
+        let before = header.bin.current_breakpoint();
         if resized == WhileHidden {
             pages.set_visible_child_name("other");
             frames(5);
@@ -229,12 +243,12 @@ fn native_the_header_is_fitted_while_the_main_loop_is_busy() {
             crate::testutil::pump_until(&ctx, 20, || {
                 header.bin.is_mapped()
                     && header.bin.width() == to.0
-                    && header.mode.height() != before.0
-                    && (from.0 == 360 && to.0 == 360 || header.bin.current_breakpoint() != before.1)
+                    && drawn_at(to.1)
+                    && (from.0 == 360 && to.0 == 360 || header.bin.current_breakpoint() != before)
             }),
-            "{at}: {} wide, mode picker {} to {}",
+            "{at}: {} wide, font {} of {unscaled}, mode picker {} high",
             header.bin.width(),
-            before.0,
+            font(),
             header.mode.height()
         );
         frames(12);

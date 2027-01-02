@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod agent_lock;
 pub mod attachments;
+pub mod branch_work;
 pub mod codex_docs;
 pub mod commit;
 pub mod delegation_client;

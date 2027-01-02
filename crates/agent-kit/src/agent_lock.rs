@@ -15,7 +15,7 @@ mod repository;
 
 pub use helper::main;
 pub use names::Names;
-pub use program::{program, Program};
+pub use program::{program, program_outside, Program};
 
 const BWRAP_PLACES: [&str; 3] = [
     "/usr/bin/bwrap",

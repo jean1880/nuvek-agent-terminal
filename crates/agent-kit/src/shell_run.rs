@@ -187,7 +187,7 @@ fn beside_lock(spec: &ShellSpec) -> Result<Option<(String, String)>, String> {
     let search = given
         .map(|(_, path)| path.clone())
         .or_else(|| std::env::var("PATH").ok());
-    let found = crate::agent_lock::program("bash", search.as_deref(), &spec.cwd, config)
+    let found = crate::agent_lock::program_outside("bash", search.as_deref(), &spec.cwd, config)
         .map_err(|why| format!("bash was not started: {why}"))?;
     Ok(Some((found.path, found.search)))
 }
@@ -196,6 +196,19 @@ fn beside_lock(spec: &ShellSpec) -> Result<Option<(String, String)>, String> {
 #[cfg(not(target_os = "linux"))]
 fn beside_lock(_spec: &ShellSpec) -> Result<Option<(String, String)>, String> {
     Ok(None)
+}
+
+/// Returns whether a variable makes bash or the program loader run or load something by itself.
+fn steers_bash(name: &str) -> bool {
+    const NAMES: [&str; 6] = [
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "GCONV_PATH",
+    ];
+    NAMES.contains(&name) || name.starts_with("BASH_FUNC_") || name.starts_with("LD_")
 }
 
 /// Starts bash as the leader of a new session tied to this app.
@@ -212,6 +225,7 @@ fn spawn(spec: &ShellSpec) -> Result<(Child, std::io::PipeReader), String> {
     let bash = checked.as_ref().map_or("bash", |(bash, _)| bash);
     let mut command = Command::new(bash);
     command
+        .args(checked.is_some().then_some("-p"))
         .arg("-c")
         .arg(&spec.command)
         .current_dir(&spec.cwd)
@@ -225,7 +239,14 @@ fn spawn(spec: &ShellSpec) -> Result<(Child, std::io::PipeReader), String> {
         command.env_remove(key);
     }
     if let Some((_, search)) = &checked {
-        command.env("PATH", search).env_remove("BASH_ENV");
+        command.env("PATH", search);
+        let inherited = std::env::vars_os().map(|(name, _)| name);
+        let given = spec.env.iter().map(|(name, _)| name.into());
+        for name in inherited.chain(given) {
+            if steers_bash(&name.to_string_lossy()) {
+                command.env_remove(name);
+            }
+        }
     }
     let app = std::process::id();
     unsafe {
@@ -483,12 +504,60 @@ mod tests {
         };
         assert!(run(false).output.starts_with("sourced\nplanted\n"));
         assert_eq!(run(true).output, "env.sh\n/usr/bin:/bin\n");
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        plant("tool");
+        std::os::unix::fs::symlink(bin.join("tool"), tools.join("tool")).unwrap();
+        let linked = |locked: bool| {
+            let mut s = spec(&project, "tool");
+            s.env = vec![("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()))];
+            s.locked_config = locked.then(|| dir.path().join("config"));
+            finish(s)
+        };
+        assert_eq!(linked(false).output, "planted\n");
+        assert_eq!(linked(true).end, ShellEnd::Exited(127));
         plant("bash");
         let refused = run(true);
         assert!(
             matches!(&refused.end, ShellEnd::NotStarted(why) if why.contains("a locked agent can write to")),
             "{refused:?}"
         );
+    }
+
+    /// Checks that beside a locked agent no variable puts something before or around the command.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_beside_a_lock_takes_no_functions_or_options_from_its_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let run = |locked: bool, command: &str| {
+            let mut s = spec(&project, command);
+            s.env = [
+                ("PATH", "/usr/bin:/bin"),
+                ("BASH_FUNC_id%%", "() { echo function; }"),
+                ("SHELLOPTS", "xtrace"),
+                ("BASHOPTS", "extdebug"),
+                ("PS4", "$(echo traced >&2)+ "),
+                ("ENV", "/nonexistent/env"),
+                ("LD_LIBRARY_PATH", "/nonexistent/lib"),
+                ("KEPT", "kept"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .to_vec();
+            s.locked_config = locked.then(|| dir.path().join("config"));
+            finish(s).output
+        };
+        let open = run(false, "id");
+        assert!(
+            open.contains("function") && open.contains("traced"),
+            "{open}"
+        );
+        let names = "id -u >/dev/null; bash -c 'id -u' >/dev/null; \
+                     env | grep -E '^(BASH_FUNC|SHELLOPTS|BASHOPTS|PS4|ENV|LD_|KEPT)'";
+        assert_eq!(run(true, names), "KEPT=kept\n");
+        let own = run(true, "set -x; true");
+        assert!(own.contains("+ true") && !own.contains("traced"), "{own}");
     }
 
     #[test]

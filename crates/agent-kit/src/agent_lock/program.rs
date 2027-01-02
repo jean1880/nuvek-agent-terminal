@@ -57,6 +57,49 @@ fn runs(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+/// Returns whether a folder can be listed and no link in it leads through one of the folders.
+fn leads_nowhere_near(dir: &Path, folders: &[PathBuf]) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().all(|entry| {
+        entry.is_ok_and(|entry| {
+            entry.file_type().is_ok_and(|kind| {
+                !kind.is_symlink() || !goes_through(&dir.join(entry.file_name()), folders)
+            })
+        })
+    })
+}
+
+/// Returns the folders a locked agent in `folder` can write to, with every link followed.
+fn writable(folder: &Path, config: &Path) -> [PathBuf; 2] {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    [real(folder), real(config).join("projects")]
+}
+
+/// Finds a program as [`program`] does, with a `PATH` whose folders link to nothing it can change.
+pub fn program_outside(
+    name: &str,
+    search: Option<&str>,
+    folder: &Path,
+    config: &Path,
+) -> Result<Program, String> {
+    let found = program(name, search, folder, config)?;
+    let folders = writable(folder, config);
+    let kept: Vec<PathBuf> = std::env::split_paths(&found.search)
+        .filter(|dir| dir.is_absolute() && leads_nowhere_near(dir, &folders))
+        .collect();
+    if kept.is_empty() {
+        return Err("every folder on its PATH leads to files a locked agent can write".to_owned());
+    }
+    let kept = std::env::join_paths(kept).map_err(|e| format!("PATH cannot be used: {e}"))?;
+    Ok(Program {
+        path: found.path,
+        search: kept.to_string_lossy().into_owned(),
+    })
+}
+
 /// Finds the program an agent in `folder` is started with, refusing one a locked agent can change.
 pub fn program(
     name: &str,
@@ -64,9 +107,8 @@ pub fn program(
     folder: &Path,
     config: &Path,
 ) -> Result<Program, String> {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let base = real(folder);
-    let folders = [base.clone(), real(config).join("projects")];
+    let folders = writable(folder, config);
+    let base = &folders[0];
     let search: Vec<PathBuf> = std::env::split_paths(search.unwrap_or(DEFAULT_SEARCH)).collect();
     let found = if name.contains('/') {
         Some(base.join(name))
@@ -152,6 +194,32 @@ mod tests {
         ] {
             assert!(place.find(name, search).is_err(), "{name} in {search}");
         }
+    }
+
+    #[test]
+    fn a_search_outside_leaves_out_folders_that_link_to_what_the_agent_can_write() {
+        let place = Place::new();
+        for dir in ["clean", "linked", "later", "chain"] {
+            std::fs::create_dir_all(place.root.join(dir)).expect("dir");
+        }
+        place.tool("bin/bash");
+        place.tool("app/bin/tool");
+        symlink("bash", place.root.join("bin/sh")).expect("link");
+        symlink("../app/bin/tool", place.root.join("linked/tool")).expect("link");
+        symlink("../app/bin/not-yet", place.root.join("later/tool")).expect("link");
+        symlink("../linked/tool", place.root.join("chain/tool")).expect("link");
+        let at = |name: &str| place.root.join(name).to_string_lossy().into_owned();
+        let find = |search: &[&str]| {
+            let search: Vec<String> = search.iter().map(|name| at(name)).collect();
+            let (app, config) = (place.root.join("app"), place.root.join("config"));
+            program_outside("bash", Some(&search.join(":")), &app, &config)
+        };
+        let found = find(&["linked", "bin", "later", "chain", "missing", "clean"]).expect("found");
+        assert_eq!(found.path, at("bin/bash"));
+        let kept = [at("bin"), at("missing"), at("clean")].join(":");
+        assert_eq!(found.search, kept);
+        symlink("../app/bin/tool", place.root.join("bin/tool")).expect("link");
+        assert!(find(&["bin", "linked"]).is_err(), "no folder is left");
     }
 
     #[test]

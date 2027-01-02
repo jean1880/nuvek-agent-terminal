@@ -294,6 +294,7 @@ struct Inner {
     lifecycle_listener: RefCell<Option<crate::chat::LifecycleListener>>,
     prompted: Cell<bool>,
     stopped_by_user: Cell<bool>,
+    stop_asked: RefCell<Option<StopAsked>>,
     provider_session_up: Cell<Option<u64>>,
     limit_waiting: Cell<bool>,
     limit_hit: RefCell<Option<limit::LimitHit>>,
@@ -311,6 +312,12 @@ struct Inner {
     remote_deny_only: RefCell<HashSet<String>>,
     remote_bypass_told: Cell<bool>,
     lock: lock::LockState,
+}
+
+/// A Stop the agent has not answered: when it was first asked for, and each request's id.
+struct StopAsked {
+    since: std::time::Instant,
+    requests: Vec<String>,
 }
 
 /// What a thread on another machine starts its agent with.
@@ -953,6 +960,7 @@ impl ChatSession {
             lifecycle_listener: RefCell::new(None),
             prompted: Cell::new(false),
             stopped_by_user: Cell::new(false),
+            stop_asked: RefCell::new(None),
             provider_session_up: Cell::new(None),
             limit_waiting: Cell::new(false),
             limit_hit: RefCell::new(None),
@@ -1525,6 +1533,7 @@ impl Inner {
             self.limit_waiting.set(false);
         }
         self.observe_limit(&env.event);
+        self.note_stop_answer(env);
         match &env.event {
             Event::SessionStarted {
                 native_id, model, ..
@@ -3584,7 +3593,7 @@ impl Inner {
             self.generation.set(generation + 1);
             self.clear_agy_read();
             self.adapter.borrow_mut().discard_queued_prompts();
-            self.finish_process(None, false, Some(&message));
+            self.finish_process(None, false, Some((TurnState::Failed, &message)));
         }
         if !self.roll_back_unstarted(&message) {
             self.error(message);
@@ -3727,8 +3736,8 @@ impl Inner {
         true
     }
 
-    /// Closes out the current process.
-    fn finish_process(&self, code: Option<i32>, deliberate: bool, failed_turn: Option<&str>) {
+    /// Closes out the current process, its open turn ending as `turn` says when it is given.
+    fn finish_process(&self, code: Option<i32>, deliberate: bool, turn: Option<(TurnState, &str)>) {
         self.provider_session_up.set(None);
         let mut unsent = self.take_unwritten();
         let held = self.starting.borrow_mut().take();
@@ -3753,9 +3762,10 @@ impl Inner {
         if deliberate {
             envelopes.iter_mut().for_each(as_deliberate_stop);
         }
-        if let Some(why) = failed_turn {
-            fail_open_turn(&mut envelopes, self.state.borrow().running_turn, why);
+        if let Some((state, why)) = turn {
+            end_open_turn(&mut envelopes, self.state.borrow().running_turn, state, why);
         }
+        *self.stop_asked.borrow_mut() = None;
         {
             let mut state = self.state.borrow_mut();
             state.alive = false;
@@ -3805,15 +3815,66 @@ impl Inner {
         self.agy_deferred_exit.set(None);
     }
 
+    /// Notes that the user asked the running turn to stop.
+    fn note_stop(&self) {
+        if self.child.is_some() || !self.state.borrow().running_turn {
+            return;
+        }
+        let request = self.adapter.borrow().interrupt_request();
+        {
+            let mut asked = self.stop_asked.borrow_mut();
+            let stop = asked.get_or_insert_with(|| StopAsked {
+                since: std::time::Instant::now(),
+                requests: Vec::new(),
+            });
+            stop.requests.extend(request);
+        }
+        self.notify_lifecycle();
+    }
+
+    /// Forgets the Stop once the agent answers it or its turn ends.
+    fn note_stop_answer(&self, env: &Envelope) {
+        let answered = match &env.event {
+            Event::TurnCompleted { .. } => true,
+            Event::ControlResult { .. } => {
+                let asked = self.stop_asked.borrow();
+                asked
+                    .as_ref()
+                    .zip(env.request.as_ref())
+                    .is_some_and(|(stop, id)| stop.requests.contains(id))
+            }
+            _ => false,
+        };
+        if answered {
+            *self.stop_asked.borrow_mut() = None;
+        }
+    }
+
+    /// Ends the agent that did not answer a Stop, and its turn as stopped.
+    fn end_unanswered(&self) {
+        if self.stop_asked.borrow().is_none() {
+            return;
+        }
+        let agent = self.adapter.borrow().driver().info().label;
+        let why = format!("You ended {agent} because it had not answered Stop.");
+        info!(agent, "the user ended an agent that had not answered Stop");
+        self.stop_with(Some((TurnState::Interrupted, &why)));
+    }
+
     /// Stops the process on purpose.
     fn stop_current(&self) {
+        self.stop_with(None);
+    }
+
+    /// Stops the process on purpose, its open turn ending as `turn` says when it is given.
+    fn stop_with(&self, turn: Option<(TurnState, &str)>) {
         self.end_pending_switch();
         let _stopping = ScopedFlag::set(&self.stopping);
         self.queued_dispatch_pending.set(false);
         self.generation.set(self.generation.get() + 1);
         self.clear_agy_read();
         self.adapter.borrow_mut().discard_queued_prompts();
-        self.finish_process(None, true, None);
+        self.finish_process(None, true, turn);
     }
 
     /// Returns the session machinery at work, if any.
@@ -3835,7 +3896,11 @@ impl Inner {
     fn lifecycle(&self) -> crate::chat::Lifecycle {
         let alive = self.state.borrow().alive;
         let starting = alive && !self.reported.get();
-        crate::chat::Lifecycle { alive, starting }
+        crate::chat::Lifecycle {
+            alive,
+            starting,
+            stop_asked: self.stop_asked.borrow().as_ref().map(|stop| stop.since),
+        }
     }
 
     /// The current process is up (see `reported`).
@@ -4931,6 +4996,7 @@ impl Inner {
         if let Some(hooks) = &self.hooks {
             hooks.root_stopped();
         }
+        self.note_stop();
     }
 
     fn set_mode(self: &Rc<Self>, mode: Mode) {
@@ -7086,9 +7152,14 @@ impl ChatBackend for ChatSession {
             .map(|c| c.driver);
         self.inner.switch_interrupted.set(false);
         self.interrupt_for_switch();
+        self.inner.note_stop();
         if let Some(to) = owed {
             self.inner.hold_carried_after_stop(to);
         }
+    }
+
+    fn end_unanswered(&self) {
+        self.inner.end_unanswered();
     }
 
     fn respond_approval(&self, request: &str, decision: Decision) {
@@ -7172,18 +7243,18 @@ impl ChatBackend for ChatSession {
     }
 }
 
-/// Makes the exit envelopes end the open turn as failed.
-fn fail_open_turn(envelopes: &mut Vec<Envelope>, running: bool, why: &str) {
+/// Makes the exit envelopes end the open turn in `end`, because of `why`.
+fn end_open_turn(envelopes: &mut Vec<Envelope>, running: bool, end: TurnState, why: &str) {
     let mut ended = false;
     for env in envelopes.iter_mut() {
         if let Event::TurnCompleted { state, error, .. } = &mut env.event {
-            *state = TurnState::Failed;
+            *state = end;
             *error = Some(why.to_owned());
             ended = true;
         }
     }
     if running && !ended {
-        envelopes.insert(0, Envelope::turn_completed(TurnState::Failed, Some(why)));
+        envelopes.insert(0, Envelope::turn_completed(end, Some(why)));
     }
 }
 

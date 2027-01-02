@@ -1,9 +1,8 @@
 use super::faults::{chosen, Fault, FaultKind};
-use super::simulator::{
-    keep_panics, panics_elsewhere, steps, Replay, Run, Step, STOP_DOES_NOTHING,
-};
+use super::simulator::{keep_panics, panics_elsewhere, steps, Replay, Run, Step};
 use super::*;
 use crate::testutil::seeds::{fewest, number, Failure};
+use serde_json::json;
 
 const RECORDING: &str =
     include_str!("../../../../crates/agent-core/tests/fixtures/claude-turn-approval.ndjson");
@@ -134,15 +133,163 @@ fn a_message_sent_before_the_codex_thread_starts_outlives_a_restart() {
     }
 }
 
-#[test]
-fn known_failure_stop_does_nothing_to_an_agent_that_does_not_answer() {
+/// Calls `body` with a Claude and a Codex session whose agent hangs in the middle of its turn.
+fn with_hung_agents(body: impl Fn(&Replay)) {
     let codex = codex_recording();
     let codex_step = place(&codex, |step| step.line().contains("summaryTextDelta"));
     for (recording, step) in [(RECORDING, step_of(&["text_delta"])), (&codex, codex_step)] {
-        let run = played(recording, step, FaultKind::Hang);
-        let broken: Vec<String> = run.broken.iter().map(Failure::to_string).collect();
-        assert_eq!(broken, [STOP_DOES_NOTHING]);
+        let hang = Fault {
+            launch: 0,
+            step,
+            kind: FaultKind::Hang,
+        };
+        in_loop(|ctx| {
+            let replay = Replay::with_faults(ctx, recording, &[hang]);
+            replay.play_until_silent();
+            assert!(replay.session.status().running_turn);
+            assert_eq!(replay.session.lifecycle().stop_asked, None);
+            body(&replay);
+        });
     }
+}
+
+#[test]
+fn an_agent_that_does_not_answer_stop_runs_until_the_user_ends_it() {
+    with_hung_agents(|replay| {
+        let asked = || replay.session.lifecycle().stop_asked;
+        replay.session.interrupt();
+        replay.settle();
+        let first = asked();
+        assert!(first.is_some(), "the app says that Stop was asked for");
+        replay.session.interrupt();
+        assert_eq!(asked(), first, "a second Stop keeps the time of the first");
+        replay.advance(Duration::from_secs(60 * 60 * 24 * 30));
+        let status = replay.session.status();
+        assert!(status.alive && status.running_turn, "the app ends nothing");
+        assert_eq!(replay.launches().len(), 1);
+        assert_eq!(asked(), first);
+
+        replay.session.end_unanswered();
+        replay.settle();
+        let status = replay.session.status();
+        assert!(!status.alive && !status.running_turn);
+        assert_eq!(asked(), None);
+        let agent = replay.session.driver().info().label;
+        let why = format!("You ended {agent} because it had not answered Stop.");
+        let end = Some((TurnState::Interrupted, Some(why)));
+        assert_eq!(replay.newest_turn_end(), end);
+        replay.advance(Duration::from_secs(60 * 60));
+        assert_eq!(replay.launches().len(), 1, "nothing starts it again");
+    });
+}
+
+#[test]
+fn a_message_after_an_unanswered_stop_goes_on_in_the_same_conversation() {
+    with_hung_agents(|replay| {
+        replay.session.interrupt();
+        replay.session.end_unanswered();
+        let native = replay.session.inner.state.borrow().native_id.clone();
+        assert!(native.is_some());
+        let text = replay.say("Go on.");
+        replay.play_to_end();
+        assert_eq!(replay.launches().len(), 2);
+        assert_eq!(replay.session.inner.open.borrow().resume, native);
+        assert_eq!(replay.session.inner.state.borrow().native_id, native);
+        assert_eq!(replay.deliveries(&text), 1);
+        let end = replay.newest_turn_end();
+        assert_eq!(end, Some((TurnState::Completed, None)));
+    });
+}
+
+#[test]
+fn only_the_answer_to_a_stop_takes_it_back() {
+    in_loop(|ctx| {
+        let hang = Fault {
+            launch: 0,
+            step: step_of(&["text_delta"]),
+            kind: FaultKind::Hang,
+        };
+        let replay = Replay::with_faults(ctx, RECORDING, &[hang]);
+        replay.play_until_silent();
+        replay.session.interrupt();
+        let asked = || replay.session.lifecycle().stop_asked.is_some();
+        let request = replay.session.inner.adapter.borrow().interrupt_request();
+        let request = request.expect("the id of the interrupt");
+        let answer = |id: &str| {
+            let (ok, error) = (None, Some("not now".to_owned()));
+            let answer = Envelope::new(Event::ControlResult { ok, error });
+            replay.session.inner.emit(answer.request(id));
+        };
+        answer("another-request");
+        assert!(asked());
+        answer(&request);
+        assert!(!asked());
+        replay.session.end_unanswered();
+        replay.settle();
+        assert!(
+            replay.session.status().alive,
+            "an agent that answered is not ended"
+        );
+    });
+}
+
+#[test]
+fn an_answer_to_stop_takes_it_back_while_the_turn_goes_on() {
+    for refused in [false, true] {
+        with_hung_agents(|replay| {
+            replay.session.interrupt();
+            replay.settle();
+            assert!(replay.session.lifecycle().stop_asked.is_some());
+            let mut answer = replay.answer_to_stop();
+            if refused && answer["id"].is_number() {
+                answer = json!({"id": answer["id"], "error": {"code": -32600, "message": "no"}});
+            } else if refused {
+                answer["response"]["subtype"] = json!("error");
+                answer["response"]["error"] = json!("no");
+            }
+            replay.print(&answer.to_string());
+            assert_eq!(replay.session.lifecycle().stop_asked, None, "{answer}");
+            let status = replay.session.status();
+            assert!(status.alive && status.running_turn);
+        });
+    }
+}
+
+#[test]
+fn a_late_answer_to_an_older_stop_leaves_a_stop_from_a_card_unanswered() {
+    in_loop(|ctx| {
+        let hang = Fault {
+            launch: 0,
+            step: step_of(&["text_delta"]),
+            kind: FaultKind::Hang,
+        };
+        let replay = Replay::with_faults(ctx, RECORDING, &[hang]);
+        replay.play_until_silent();
+        let asked = || replay.session.lifecycle().stop_asked.is_some();
+        replay.session.interrupt();
+        replay.settle();
+        let late = replay.answer_to_stop();
+        let ended =
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        replay.print(&ended.to_string());
+        assert!(!asked() && !replay.session.status().running_turn);
+
+        replay.say("Go on.");
+        let recorded = steps(RECORDING);
+        replay.print(&recorded[step_of(&["\"subtype\":\"init\""])].line());
+        let card = json!({"type": "control_request", "request_id": "card", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit", "tool_use_id": "edit",
+            "input": {"file_path": "/work/repo/calc.py", "old_string": "a", "new_string": "b"}}});
+        replay.print(&card.to_string());
+        assert!(replay.session.status().running_turn && !asked());
+        replay.session.respond_approval("card", Decision::Cancel);
+        replay.settle();
+        assert!(asked());
+        replay.print(&late.to_string());
+        assert!(asked(), "the answer was to the older Stop");
+        replay.print(&ended.to_string());
+        assert!(!asked());
+    });
 }
 
 /// The first step of `recording` that `fits`.
@@ -169,7 +316,9 @@ fn stop_ends_the_turn_of_an_agent_that_answers() {
             replay.play_to_end();
             assert!(replay.session.status().running_turn);
             replay.session.interrupt();
+            assert!(replay.session.lifecycle().stop_asked.is_some());
             replay.settle();
+            assert_eq!(replay.session.lifecycle().stop_asked, None);
             assert!(!replay.session.status().running_turn);
             let ended = r#""state":"interrupted""#;
             assert!(replay.transcript().contains(ended));

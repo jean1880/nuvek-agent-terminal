@@ -125,6 +125,36 @@ impl Replay<'_> {
         }
     }
 
+    /// How the newest stored turn ended, and why.
+    pub(in super::super) fn newest_turn_end(&self) -> Option<(TurnState, Option<String>)> {
+        let mut stored = self.stored().into_iter().rev();
+        stored.find_map(|(_, shown)| match shown.event {
+            Event::TurnCompleted { state, error, .. } => Some((state, error)),
+            _ => None,
+        })
+    }
+
+    /// Ends an agent that did not answer Stop, and checks that the app says so before and after.
+    pub(super) fn an_unanswered_stop_can_be_ended(&self) {
+        if self.session.lifecycle().stop_asked.is_none() {
+            give_up("Stop goes unanswered", "and the app does not say so");
+        }
+        self.session.end_unanswered();
+        self.settle();
+        let status = self.session.status();
+        let ended = self.newest_turn_end();
+        let said = matches!(&ended, Some((TurnState::Interrupted, Some(why))) if why.contains("had not answered Stop"));
+        if status.alive || status.running_turn || !said {
+            give_up(
+                "ending an agent that did not answer Stop leaves its turn",
+                format!(
+                    "alive {}, in a turn {}, the last end {ended:?}",
+                    status.alive, status.running_turn
+                ),
+            );
+        }
+    }
+
     /// Checks that a session which needs the user's help met a fault that explains it.
     pub(super) fn a_stuck_session_has_a_cause(&self) {
         let (launch, agent) = self.agent();

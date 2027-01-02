@@ -489,6 +489,10 @@ pub trait Adapter {
     fn active_turn(&self) -> Option<String> {
         None
     }
+    /// Returns the id the agent answers the newest interrupt with, if it answers them.
+    fn interrupt_request(&self) -> Option<String> {
+        None
+    }
     /// Sets whether the next process asks before every command, whatever rules allow it.
     fn ask_every_command(&mut self, _on: bool) {}
     /// Marks this adapter as driving a supervised delegation child.

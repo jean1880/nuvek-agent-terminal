@@ -14,8 +14,6 @@ use std::task::{Poll, Waker};
 
 mod rules;
 
-pub(super) const STOP_DOES_NOTHING: &str =
-    "Stop does nothing: the turn goes on with an agent that does not answer";
 const WRITE_FAILURE_GRACE: Duration = Duration::from_secs(1);
 const MOST_ACTS: usize = 40;
 const MOST_WAITS: u64 = 20_000;
@@ -733,12 +731,11 @@ pub(super) struct Run {
 }
 
 impl Run {
-    /// The first rule it broke in a way that is neither Stop's known failure nor in `known`.
+    /// The first rule it broke in a way that is not in `known`.
     pub(super) fn unknown(&self, known: &[&str]) -> Option<&Failure> {
-        self.broken.iter().find(|failure| {
-            let whole = failure.to_string();
-            whole != STOP_DOES_NOTHING && !known.contains(&whole.as_str())
-        })
+        self.broken
+            .iter()
+            .find(|failure| !known.contains(&failure.to_string().as_str()))
     }
 }
 
@@ -770,7 +767,11 @@ impl<'a> Replay<'a> {
     }
 
     /// Starts a session whose agent plays `recording` under `faults`.
-    fn with_faults(ctx: &'a glib::MainContext, recording: &'a str, faults: &[Fault]) -> Self {
+    pub(super) fn with_faults(
+        ctx: &'a glib::MainContext,
+        recording: &'a str,
+        faults: &[Fault],
+    ) -> Self {
         keep_panics();
         let home = tempfile::tempdir().expect("a private home");
         let clock = Rc::new(SimulatedClock::default());
@@ -994,7 +995,7 @@ impl<'a> Replay<'a> {
     }
 
     /// Sends `text` as the user, numbered so that no two messages are the same.
-    fn say(&self, text: &str) -> String {
+    pub(super) fn say(&self, text: &str) -> String {
         let number = self.sent.borrow().len() + 1;
         let text = match number {
             1 => text.to_owned(),
@@ -1010,6 +1011,31 @@ impl<'a> Replay<'a> {
         while let Some(ask) = self.next_ask() {
             self.answer(&ask);
         }
+    }
+
+    /// Plays on with the recorded user's own answers until the agent says nothing more.
+    pub(super) fn play_until_silent(&self) {
+        loop {
+            match self.next_pause() {
+                Pause::Ask { frame, .. } => self.answer(&frame),
+                Pause::Silent => return,
+                Pause::Finished => panic!("the agent never fell silent"),
+            }
+        }
+    }
+
+    /// Prints `line` as the running agent, also when the agent is hung.
+    pub(super) fn print(&self, line: &str) {
+        (self.agent().1.print)(line);
+        self.settle();
+    }
+
+    /// The agent's bare answer to the newest Stop it has not read, without the end of the turn.
+    pub(super) fn answer_to_stop(&self) -> Value {
+        let (_, agent) = self.agent();
+        let unread = agent.unread.borrow();
+        let stop = unread.iter().rev().find(|line| is_interrupt(line));
+        reply_to(stop.expect("an unread Stop")).swap_remove(0)
     }
 
     /// Plays on through every fault, with a user who tries again, until all is at rest.
@@ -1064,7 +1090,7 @@ impl<'a> Replay<'a> {
         !inner.state.borrow().running_turn && inner.starting.borrow().is_none() && open.is_empty()
     }
 
-    /// Does what a user does with an agent that is gone or silent: send again, stop, then restart.
+    /// Does what a user does with an agent that is gone or silent: send again, stop, then end it.
     fn try_again(&self, stopped: &mut Option<usize>) {
         self.helped.set(self.helped.get() + 1);
         self.a_deaf_agent_is_noticed();
@@ -1078,13 +1104,11 @@ impl<'a> Replay<'a> {
         } else if status.running_turn && *stopped != Some(launch) {
             *stopped = Some(launch);
             self.session.interrupt();
+        } else if status.running_turn && !agent.answers() {
+            self.an_unanswered_stop_can_be_ended();
         } else {
             if status.running_turn {
-                let goes_on = if agent.answers() {
-                    "the turn goes on with an agent that answers"
-                } else {
-                    "the turn goes on with an agent that does not answer"
-                };
+                let goes_on = "the turn goes on with an agent that answers";
                 self.broke("Stop does nothing", goes_on);
             }
             self.session.reload_session();

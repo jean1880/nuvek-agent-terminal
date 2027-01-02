@@ -778,6 +778,17 @@ Secrets are masked by pattern before anything is shown, stored or sent, but mask
 best-effort: a credential that does not look like one can still go, as it would if you
 typed it.
 
+### Stopping a turn
+
+**Stop** (or `Esc` in the message box) asks the agent to stop. If the agent has not answered
+after two minutes, the thread says so above the message box and counts the time since you asked.
+The note goes away when the agent answers.
+
+**End Claude** in that note (it names the thread's own agent) ends the agent's process and the
+commands still in its process group. The turn is marked as stopped, with the reason. Your next
+message starts the agent again in the same conversation. There is no time limit: until you
+choose **End Claude**, the agent keeps running.
+
 ### Undoing a turn
 
 With the diff panel on **Last turn** or **This thread**, the undo arrow puts the

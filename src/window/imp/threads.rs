@@ -1178,6 +1178,11 @@ impl ChatBackend for SessionSlot {
             window.imp().cancel_limit_wait(thread);
         }
     }
+    fn end_unanswered(&self) {
+        if let Some(s) = self.get() {
+            s.end_unanswered();
+        }
+    }
     fn respond_approval(&self, request: &str, decision: Decision) {
         if let Some(s) = self.get() {
             s.respond_approval(request, decision);
@@ -7165,7 +7170,7 @@ impl AgentTerminalWindow {
         let thread = thread.to_owned();
         Rc::new(move |_| {
             let thread = thread.clone();
-            glib::idle_add_local_once(move || {
+            crate::chat::view::once_beside_redraws(move || {
                 let Some(obj) = thread_owner(&thread) else {
                     return;
                 };
@@ -12722,6 +12727,16 @@ pub(super) mod tests {
         assert!(frames().contains("turn/interrupt"));
         assert!(!imp.row_is_busy(&RowKey::Thread(thread.clone())));
         assert_ne!(badge(), Some(Badge::NeedsApproval));
+
+        slot.send_prompt("approve until ended");
+        assert!(pump_until(&ctx, 15, || state(&|c| c.approval)));
+        slot.interrupt();
+        assert!(slot.lifecycle().stop_asked.is_some());
+        slot.end_unanswered();
+        assert!(!slot.lifecycle().alive, "the thread's own agent is ended");
+        assert!(pump_until(&ctx, 15, || state(
+            &|c| !c.approval && !c.running
+        )));
 
         slot.send_prompt("approve again");
         assert!(

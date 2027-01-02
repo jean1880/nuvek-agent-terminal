@@ -1054,6 +1054,100 @@ fn native_the_context_offer_fits_at_every_width() {
     }
 }
 
+/// Checks that an unanswered Stop is shown with its time and can be ended from the keyboard.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_an_unanswered_stop_is_shown_and_can_be_ended_at_every_width() {
+    use std::time::{Duration, Instant};
+    let ctx = crate::testutil::native_init();
+    for width in [360, 900] {
+        let backend = StubBackend::new(Driver::Claude);
+        backend.status.borrow_mut().running_turn = true;
+        let view = ChatView::new(backend.clone());
+        view.replay(&demo::queue_envelopes());
+        view.apply(&Envelope::new(Event::TurnStarted { model: None }));
+        let window = gtk4::Window::new();
+        window.set_default_size(width, 760);
+        window.set_child(Some(&view));
+        window.present();
+        settle(&ctx);
+        let inner = view.inner().expect("view");
+        let note = || inner.stop_note.shown();
+        let card = || {
+            crate::testutil::descendants(view.upcast_ref())
+                .into_iter()
+                .find(|w| w.has_css_class("stop-note") && w.is_mapped() && w.height() > 0)
+        };
+        assert_eq!(note(), None);
+
+        ComposerHost::interrupt(inner.as_ref());
+        assert_eq!(note(), None, "a fresh Stop shows nothing");
+        let asked_ago = |secs| {
+            let mut lifecycle = backend.lifecycle.get();
+            lifecycle.stop_asked = Instant::now().checked_sub(Duration::from_secs(secs));
+            assert!(lifecycle.stop_asked.is_some());
+            backend.lifecycle.set(lifecycle);
+            view.refresh_status();
+        };
+        asked_ago(117);
+        assert_eq!(note(), None, "nothing is said before two minutes");
+        assert!(crate::testutil::pump_until(&ctx, 10, || card().is_some()));
+        let said = note().expect("the note");
+        assert!(said.starts_with("You asked Claude to stop "), "{said}");
+        assert!(said.ends_with("Claude has not answered yet."), "{said}");
+        assert!(
+            crate::testutil::pump_until(&ctx, 5, || note().is_some_and(|now| now != said)),
+            "the time moves by itself"
+        );
+
+        asked_ago(185);
+        settle(&ctx);
+        crate::testutil::pump_until(&ctx, 1, || false);
+        assert!(note().is_some_and(|said| said.contains(" 3 min ")));
+        let card = card().expect("the note");
+        let bounds = card.compute_bounds(&window).expect("note bounds");
+        assert!(window.width() <= width, "the note widened the window");
+        assert!(
+            bounds.x() >= 0.0
+                && bounds.x() + bounds.width() <= width as f32 + 1.0
+                && bounds.y() + bounds.height() <= window.height() as f32,
+            "the note {bounds:?} spills out of {width}px"
+        );
+        let end: gtk4::Button = crate::testutil::find_first(&card).expect("a button");
+        assert_eq!(end.label().as_deref(), Some("End Claude"));
+        assert!(crate::testutil::has_accessible_label(
+            end.upcast_ref(),
+            "End the Claude process"
+        ));
+        crate::testutil::capture_window(&window, &format!("stop-note-{width}"));
+
+        inner.composer.grab_focus();
+        let reached = (0..4).any(|_| {
+            view.child_focus(gtk4::DirectionType::TabBackward);
+            end.has_focus()
+        });
+        assert!(reached, "Shift+Tab reaches the button from the message box");
+        assert_eq!(backend.ended.get(), 0);
+        end.activate();
+        assert!(crate::testutil::pump_until(&ctx, 5, || backend.ended.get() == 1));
+        assert!(crate::testutil::pump_until(&ctx, 5, || !card.is_mapped()));
+        assert_eq!(note(), None);
+        let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+        assert!(
+            focus.is_some_and(|w| w.is_ancestor(inner.composer.widget())),
+            "the focus returns to the message box"
+        );
+
+        backend.status.borrow_mut().running_turn = true;
+        asked_ago(185);
+        assert!(note().is_some());
+        backend.lifecycle.set(crate::chat::Lifecycle::default());
+        view.refresh_status();
+        assert_eq!(note(), None, "an answer takes the note away");
+        window.destroy();
+    }
+}
+
 /// Checks that the queue stays pinned and inside the viewport.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]

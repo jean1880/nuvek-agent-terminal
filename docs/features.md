@@ -376,6 +376,8 @@ Agents on another machine, sub-agents, and the other agents are not locked.
   branch you choose and tested there in a sandbox, one at a time; the ones that conflict or fail
   are set aside with the end of their output, and the queue goes on. Your default branch and your
   checkout are never changed. See [The merge queue](reference.md#the-merge-queue).
+- **Work report**: what became of every task since yesterday evening, or since any hour you choose,
+  with what needs you first. See [The work report](reference.md#the-work-report).
 
 ### Terminals
 

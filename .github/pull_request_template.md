@@ -27,7 +27,8 @@ alternative you ruled out and why. Point at the files or functions to start from
 
 <!-- What you ran and what you checked by hand, precise enough that a reviewer can repeat it. -->
 
-- [ ] `make check` passes (lint, the suite, the display tests)
+- [ ] `make check-changed` passes (lint and the tests of the changed code, as this pull request
+  runs; the whole suite runs on master after the merge and must be green before a release)
 - [ ] Added or updated tests (a bug fix includes a test that fails without it)
 - New or changed tests: <!-- name them, e.g. `restore::tests::refuses_a_moved_tree` -->
 - Checked by hand: <!-- steps, and the result you saw. Live GUI checks run in an isolated session:
@@ -39,7 +40,7 @@ alternative you ruled out and why. Point at the files or functions to start from
 (the summary line with the counts), not the whole log, and mask anything secret. -->
 
 <details>
-<summary><code>make check</code> on <!-- short commit hash --></summary>
+<summary><code>make check-changed</code> on <!-- short commit hash --></summary>
 
 ```text
 paste the last lines here, ending with the test summary

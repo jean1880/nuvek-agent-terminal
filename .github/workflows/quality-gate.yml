@@ -2,22 +2,58 @@ name: make check
 
 on:
   workflow_call:
+    inputs:
+      base:
+        description: Commit or branch to compare with; empty runs the whole suite
+        type: string
+        default: ""
     outputs:
       tested_commit:
-        description: Exact checkout commit that passed the source and native gate
+        description: Exact checkout commit that passed the whole source and native gate; empty for a partial run
         value: ${{ jobs.check.outputs.tested_commit }}
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libvte-2.91-gtk4-dev libadwaita-1-dev \
+            libgtksourceview-5-dev libglib2.0-dev-bin xvfb xauth dbus-x11 python3
+      - name: Install Rust checks
+        run: rustup component add rustfmt clippy
+      - name: Name the compiler
+        id: toolchain
+        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Restore the dependencies master built (build-cache.yml)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-lint-deps-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-lint-deps-rustc-${{ steps.toolchain.outputs.rustc }}-
+      - name: make lint test-qa
+        run: make lint test-qa
+
+  tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     outputs:
       tested_commit: ${{ steps.gate.outputs.tested_commit }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out with the history the merge base needs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Install native test dependencies
         run: |
           sudo apt-get update
@@ -31,46 +67,39 @@ jobs:
         run: |
           lscpu
           xvfb-run -a glxinfo -B || true
-      - name: Install Rust checks
-        run: rustup component add rustfmt clippy
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
-      # Restored and saved apart, so a failed run still leaves its build for the next one
-      # (`actions/cache` saves only after a successful job).
-      - name: Restore the build cache
-        id: cache
+      - name: Name the compiler
+        id: toolchain
+        run: echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Restore the dependencies master built (build-cache.yml)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-ux-gate-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-ux-gate-
-      - name: make check
+          key: ${{ runner.os }}-test-deps-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-test-deps-rustc-${{ steps.toolchain.outputs.rustc }}-
+      - name: Run the tests
         id: gate
         env:
           NEXTEST_PROFILE: ci
-          # The display tests' parallel parts: two fit a small runner.
-          DISPLAY_PARTS: 2
+          DISPLAY_PARTS: ${{ github.server_url == 'https://github.com' && 2 || 4 }}
+          BASE: ${{ inputs.base }}
         run: |
           tested=$(git rev-parse HEAD)
-          make check
+          if [ -n "$BASE" ]; then
+            make test-changed
+          else
+            make test test-display
+          fi
           # What passed is exactly the commit: nothing was edited or generated in the tree.
           git diff --exit-code
           test -z "$(git status --porcelain --untracked-files=normal)"
           test "$(git rev-parse HEAD)" = "$tested"
-          echo "tested_commit=$tested" >> "$GITHUB_OUTPUT"
-      - name: Save the build cache
-        if: always() && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          if [ -z "$BASE" ]; then echo "tested_commit=$tested" >> "$GITHUB_OUTPUT"; fi
       # Diagnosis only (the job has already failed): where test_window_initialization's SIGILL
       # is raised, if it was the crash. That crash is seen on GitHub's hosted runners only.
       - name: Rerun the crashing test under gdb
@@ -89,3 +118,23 @@ jobs:
             target/nextest/ci/junit*.xml
           if-no-files-found: warn
           retention-days: 14
+
+  check:
+    needs: [lint, tests]
+    if: always() && needs.tests.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tested_commit: ${{ steps.result.outputs.tested_commit }}
+    steps:
+      - name: Both parts passed
+        id: result
+        env:
+          LINT: ${{ needs.lint.result }}
+          TESTS: ${{ needs.tests.result }}
+          TESTED: ${{ needs.tests.outputs.tested_commit }}
+        run: |
+          echo "lint: $LINT, tests: $TESTS"
+          test "$LINT" = success
+          test "$TESTS" = success
+          echo "tested_commit=$TESTED" >> "$GITHUB_OUTPUT"

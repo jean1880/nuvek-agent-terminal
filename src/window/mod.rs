@@ -10,6 +10,7 @@ mod merge_queue_model;
 pub(crate) mod schedule_model;
 pub(crate) mod sidebar_model;
 mod upgrade;
+mod work_report_model;
 pub(crate) use upgrade::{present_running as present_upgrade, when_store_ready};
 
 use gtk4::gio;

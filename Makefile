@@ -48,7 +48,10 @@ help:
 	@echo "  make test-faults [N=1000] [FROM=1] - A recorded session under faults chosen from N seeds"
 	@echo "  make bench T=<name>       -Benchmarks/measurements matching <name>: optimised build, output shown"
 	@echo "  ARGS='<nextest flags>'    - Extra flags for test, test-display, test-one, test-stress, bench"
-	@echo "  make check                - Everything CI and a release run: lint, all tests, display tests"
+	@echo "  make check-changed [BASE=<ref>] - What a pull request runs: lint, the scripts' tests, test-changed"
+	@echo "  make test-changed [BASE=<ref>]  - The tests of the code changed since BASE ($(BASE)), display tests included"
+	@echo "  make test-guards          - The repository-wide tests, which every selection includes"
+	@echo "  make check                - Everything a release runs: lint, all tests, display tests"
 	@echo "  make agent-release AGENT=<claude or codex> - Check its latest release against the adapters"
 	@echo "  make coverage             - Instrumented run, HTML report, fails under COVERAGE_FLOOR ($(COVERAGE_FLOOR)%)"
 	@echo "  make hooks                - Opt in to the pre-commit hook (fmt and clippy)"
@@ -135,13 +138,44 @@ BUILD_FLAGS = --features% -F% --all-features --no-default-features --cargo-profi
 # Builds once, then runs the display tests in parallel parts that never call cargo's build.
 test-display: $(TEST_HOME)
 	$(if $(filter $(BUILD_FLAGS),$(ARGS)),@echo "test-display: put build flags in BUILD_ARGS='...' instead of ARGS: $(filter $(BUILD_FLAGS),$(ARGS))" >&2; exit 2)
-	mkdir -p $(DISPLAY_LOGS)
-	cargo nextest list --locked --workspace --all-targets $(BUILD_ARGS) --list-type binaries-only --message-format json \
-		> $(DISPLAY_LOGS)/binaries.json
-	cargo metadata --locked --format-version 1 > $(DISPLAY_LOGS)/cargo.json
+	$(BUILD_TESTS)
 	env $(DISPLAY_ENV) python3 tools/display_parts.py --parts $(DISPLAY_PARTS) --home $(TEST_HOME) --logs $(DISPLAY_LOGS) \
-		-- cargo nextest run --binaries-metadata $(DISPLAY_LOGS)/binaries.json --cargo-metadata $(DISPLAY_LOGS)/cargo.json \
-		--profile $(NEXTEST_PROFILE) $(ARGS) --run-ignored only --test-threads 1 --no-tests=pass
+		-- $(RUN_BUILT) $(ARGS) --run-ignored only --test-threads 1 --no-tests=pass
+
+define BUILD_TESTS
+mkdir -p $(DISPLAY_LOGS)
+cargo nextest list --locked --workspace --all-targets $(BUILD_ARGS) --list-type binaries-only --message-format json \
+	> $(DISPLAY_LOGS)/binaries.json
+cargo metadata --locked --format-version 1 > $(DISPLAY_LOGS)/cargo.json
+endef
+RUN_BUILT = cargo nextest run --binaries-metadata $(DISPLAY_LOGS)/binaries.json --cargo-metadata $(DISPLAY_LOGS)/cargo.json \
+	--profile $(NEXTEST_PROFILE)
+CHANGED_RUN = env $(DISPLAY_ENV) python3 tools/changed_tests.py --parts $(DISPLAY_PARTS) --home $(TEST_HOME) \
+	--logs $(QA_ARTIFACTS)/changed
+
+.PHONY: build-tests clean-own check-changed test-changed test-guards
+# Builds every test without running any.
+build-tests:
+	$(BUILD_TESTS)
+
+# Removes what was built from this repository's own packages and keeps the dependencies.
+clean-own:
+	cargo clean $(foreach package,$(APP_NAME) agent-core agent-kit,-p $(package))
+
+BASE ?= origin/master
+# The tests of the code changed since the merge base with BASE, normal and display.
+test-changed: $(TEST_HOME)
+	python3 tools/changed_tests.py --base '$(BASE)'
+	$(BUILD_TESTS)
+	$(CHANGED_RUN) --base '$(BASE)' -- $(RUN_BUILT)
+
+# The repository-wide tests, which every selection includes.
+test-guards: $(TEST_HOME)
+	$(BUILD_TESTS)
+	$(CHANGED_RUN) --guards -- $(RUN_BUILT)
+
+# What a pull request runs.
+check-changed: lint test-qa test-changed
 
 test-one: $(TEST_HOME)
 	@test -n "$(T)" || { echo "usage: make test-one T=<test name> [ARGS=<nextest flags>]"; exit 2; }
@@ -230,7 +264,7 @@ lint: lint-docs lint-comments
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo check --locked --no-default-features
 
-# What CI and a release run.
+# The whole suite, as a release runs it.
 check: lint test test-display test-qa
 
 # The same two runs instrumented. COVERAGE_FLOOR only ever goes up.

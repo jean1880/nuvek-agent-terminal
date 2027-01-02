@@ -1,9 +1,5 @@
 name: CI
 
-# One run of the suite per event. A pull request gets the gate (`make check`, the required
-# check); a push to master or a beta branch gets the suite once under coverage, which also
-# proves the merged result and holds COVERAGE_FLOOR. A release runs both on its own commit
-# (release.yml). A draft pull request runs nothing until it is marked ready for review.
 on:
   push:
     branches: [master, "beta/**"]
@@ -11,10 +7,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
-# A newer push to a pull request cancels its older run. Every other run gets a group of its own,
-# so a run on master or a release branch is never cancelled or skipped.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -24,9 +18,15 @@ jobs:
   gate:
     if: github.event_name != 'push' && !github.event.pull_request.draft
     uses: ./.github/workflows/quality-gate.yml
+    with:
+      base: ${{ github.event.pull_request.base.sha }}
 
   # Push or dispatch, written as "not a pull request": Forgejo re-evaluates a caller's `if` inside
   # the called workflow, where the event is `workflow_call`, so naming push there skips the job.
   coverage:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/coverage.yml
+
+  build-cache:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/build-cache.yml

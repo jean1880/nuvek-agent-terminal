@@ -6,7 +6,10 @@ Everything runs through the Makefile, with standard tools: `cargo nextest` for t
 | Command | What it runs | Where it runs |
 |---|---|---|
 | `make test` | The suite, each test in its own process, in parallel (about 35 s) | You, while working |
-| `make check` | fmt, Clippy, the no-default-features build, the suite, the display tests, and these scripts' unit tests | CI on every pull request once it is ready for review (`gate / check`, required), and a release |
+| `make check` | fmt, Clippy, the no-default-features build, the suite, the display tests, and these scripts' unit tests | A release, and CI run by hand |
+| `make check-changed [BASE=<ref>]` | fmt, Clippy, the no-default-features build, these scripts' unit tests and `make test-changed` | CI on every pull request once it is ready for review, in two jobs (`gate / check`, required, passes only when both did); you, before pushing |
+| `make test-changed [BASE=<ref>]` | The tests of the code changed since the merge base with `BASE` (default `origin/master`), uncommitted work included, normal and display; prints what it selects and why | Part of `check-changed` |
+| `make test-guards` | The repository-wide tests: everything in `tests/`, and the tests that read the source tree | Part of every `test-changed` |
 | `make coverage` | The suite and the display tests instrumented; HTML and lcov in `target/qa-artifacts/coverage`; fails under `COVERAGE_FLOOR` (Makefile) | CI on every push to master; a release requires it on the release commit |
 | `make test-one T=<name>` | The tests whose names contain `<name>`, display tests included, one at a time | You, rerunning one test |
 | `make test-ci T=<name>` | The same as `test-one`, in a container standing for CI's system (docker or podman; [building.md](../../docs/building.md)) | You, checking a test against CI's git and missing tools |
@@ -25,7 +28,7 @@ system git config, so no test touches your settings, thread store or keyring. Th
 **Display tests** present windows and measure layout. They are `#[ignore]`d so `make test`
 stays fast, and `make check` runs all of them (`--run-ignored only`). `make test-display`
 splits them into `DISPLAY_PARTS` parts that run at once (`tools/display_parts.py`; default half
-the CPUs, at most 8; CI sets 2). Each part has its own Xvfb display, D-Bus session, XDG
+the CPUs, at most 8; CI sets 2 on GitHub and 4 on the forge). Each part has its own Xvfb display, D-Bus session, XDG
 directories under `target/test-home/part-N` and runtime directory, and runs one test at a time.
 Each part's output is in `target/qa-artifacts/display-parts/part-N.log`, a failing part is
 printed and named with its tests, and interrupting the run ends every part. The parts share your
@@ -36,13 +39,35 @@ automatically; the only ones never run are named in `.config/nextest.toml`'s
 `default-filter`, each with its reason (network, a benchmark, a measurement). Screenshots the
 layout tests take land in `target/qa-artifacts/screenshots`, which CI uploads.
 
+**Changed code** (`tools/changed_tests.py`) selects tests by these rules, and the guard tests
+always run beside them:
+
+| Changed | Selected |
+|---|---|
+| A source file of the window | Its module with everything below it, and its parent module's own tests; with no test in either, the modules that use it |
+| A test module | Itself |
+| A test helper | The tests that use it, through other helpers too; `testutil.rs` selects every window test |
+| A file of `agent-core` or `agent-kit` | The whole package, and the tests of every module above that names its top module (`agent_core::delegation` for anything in `delegation/`) |
+| A stylesheet, fixture or other file the code reads | The modules that name it; the whole suite when none does |
+| `build.rs`, `assets/icons` | The icon tests |
+| `Cargo.toml`, `Cargo.lock` | The whole suite when a dependency or setting already there changes; additions and package details add nothing (a crate's own manifest selects that crate) |
+| `rust-toolchain.toml`, and any file no rule names | The whole suite |
+| `Makefile`, workflows, `tools/`, `tests/qa/`, `packaging/` and other tooling | The guard tests alone; the scripts' own tests run beside them |
+| Documentation | The guard tests alone |
+
+A change where no test matches any of the changed code fails: add a test. When only some of the
+changed files have no test, the run passes and its log ends with `Changed without a test: …`,
+naming them. A run whose count differs from the count selected fails. What these rules cannot see, such as a window module used by another, the
+whole suite finds on master. Logs are in `target/qa-artifacts/changed`.
+
 **Coverage** counts every line llvm-cov instruments. `COVERAGE_FLOOR` only goes up: raise it
 when coverage rises, never lower it to get a change through.
 
 **Releases**: `release.yml` runs `make check` and `make coverage` on its own checkout, and
 Publish requires both to have passed on exactly the release commit, with nothing edited or
 generated in the tree during the run. The distribution packages built by the release
-workflow are built from that same checked commit.
+workflow are built from that same checked commit. Master's own run must be green before a
+release is cut: pull requests run only part of the suite.
 
 ## Environment variables
 

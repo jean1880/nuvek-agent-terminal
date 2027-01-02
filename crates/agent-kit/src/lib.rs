@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod agent_lock;
 pub mod attachments;
+pub mod branch_work;
 pub mod codex_docs;
 pub mod commit;
 pub mod delegation_client;
@@ -27,6 +28,7 @@ pub mod mcp_transport;
 pub mod merge;
 pub mod merge_queue;
 pub mod native;
+mod own_folder;
 pub mod ownership;
 pub mod paths;
 mod platform;

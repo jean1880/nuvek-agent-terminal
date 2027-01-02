@@ -12,9 +12,8 @@ on:
     - cron: "41 5 * * *"
   workflow_dispatch:
 
-# A newer push to a pull request cancels its older run; any other run is never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

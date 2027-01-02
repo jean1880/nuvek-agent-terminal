@@ -455,6 +455,10 @@ pub trait Adapter {
     fn prompt_starts_turn(&self, _text: &str) -> bool {
         true
     }
+    /// Returns how many accepted prompts wait for backend startup, unwritten.
+    fn queued_prompts(&self) -> usize {
+        0
+    }
     /// Discards prompts waiting for backend startup.
     fn discard_queued_prompts(&mut self) {}
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError>;
